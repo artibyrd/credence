@@ -177,46 +177,31 @@ def test_manage_pr_mk1_eyeball_checklist_gate() -> None:
 
     mod = _load_module("manage_pr", MANAGE_PR_PATH)
 
-    all_checked = """
-## 🛡️ Shift-Left Verification & Integrity Matrix
-- [x] Hermetic Unit Suite
-
+    all_checked = """<!-- mk1-eyeball-gate -->
 ## 👥 Review & Approval Gate ("Mk1 Eyeball")
 - [x] **Human Architecture Review**: Verify semantic versioning.
 - [X] **Dev Staging Verification**: Verify live /health telemetry.
-- [x] **Authorized Code Owner Sign-off**: Authorized maintainers: @artibyrd.
+- [x] **Authorized Code Owner Sign-off**: Sovereign human sign-off.
 """
-    assert mod.validate_mk1_eyeball_checklist(all_checked) == []
+    assert mod.validate_mk1_eyeball_comments([{"body": "Unrelated comment"}, {"body": all_checked}]) == []
 
-    partial_unchecked = """
+    partial_unchecked = """<!-- mk1-eyeball-gate -->
 ## 👥 Review & Approval Gate ("Mk1 Eyeball")
 - [x] **Human Architecture Review**: Verify semantic versioning.
 - [ ] **Dev Staging Verification**: Verify live /health telemetry.
-- [ ] **Authorized Code Owner Sign-off**: Authorized maintainers: @artibyrd.
+- [ ] **Authorized Code Owner Sign-off**: Sovereign human sign-off.
 """
-    errs = mod.validate_mk1_eyeball_checklist(partial_unchecked)
+    errs = mod.validate_mk1_eyeball_comments([{"body": partial_unchecked}])
     assert len(errs) == 2
     assert any("Dev Staging Verification" in e for e in errs)
     assert any("Authorized Code Owner Sign-off" in e for e in errs)
 
-    missing_section = "## Summary\n- [x] Something unrelated\n"
-    missing_errs = mod.validate_mk1_eyeball_checklist(missing_section)
-    assert any("missing" in e.lower() for e in missing_errs)
+    missing_comment_errs = mod.validate_mk1_eyeball_comments([{"body": "Just a normal review note"}])
+    assert any("Missing action-owned Mk1 Eyeball gate comment" in e for e in missing_comment_errs)
 
-    empty_section = '## 👥 Review & Approval Gate ("Mk1 Eyeball")\nNo boxes here.\n'
-    empty_errs = mod.validate_mk1_eyeball_checklist(empty_section)
+    empty_section = '<!-- mk1-eyeball-gate -->\n## 👥 Review & Approval Gate ("Mk1 Eyeball")\nNo boxes here.\n'
+    empty_errs = mod.validate_mk1_eyeball_comments([{"body": empty_section}])
     assert any("zero review checkboxes" in e.lower() for e in empty_errs)
-
-    # preserve_checked_mk1_boxes keeps already-checked boxes when updating PR body
-    fresh_unchecked = """
-## 👥 Review & Approval Gate ("Mk1 Eyeball")
-- [ ] **Human Architecture Review**: Verify semantic versioning.
-- [ ] **Dev Staging Verification**: Verify live /health telemetry.
-- [ ] **Authorized Code Owner Sign-off**: Authorized maintainers: @artibyrd.
-"""
-    preserved = mod.preserve_checked_mk1_boxes(partial_unchecked, fresh_unchecked)
-    assert "- [x] **Human Architecture Review**: Verify semantic versioning." in preserved
-    assert "- [ ] **Dev Staging Verification**: Verify live /health telemetry." in preserved
 
 
 def test_manage_pr_merge_all_or_nothing_blocks_before_merging_any_repo(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -225,8 +210,12 @@ def test_manage_pr_merge_all_or_nothing_blocks_before_merging_any_repo(monkeypat
 
     mod = _load_module("manage_pr", MANAGE_PR_PATH)
 
-    checked_body = '## 👥 Review & Approval Gate ("Mk1 Eyeball")\n- [x] **Human Architecture Review**\n'
-    unchecked_body = '## 👥 Review & Approval Gate ("Mk1 Eyeball")\n- [ ] **Human Architecture Review**\n'
+    checked_comment = (
+        '<!-- mk1-eyeball-gate -->\n## 👥 Review & Approval Gate ("Mk1 Eyeball")\n- [x] **Human Architecture Review**\n'
+    )
+    unchecked_comment = (
+        '<!-- mk1-eyeball-gate -->\n## 👥 Review & Approval Gate ("Mk1 Eyeball")\n- [ ] **Human Architecture Review**\n'
+    )
     merge_calls: list[list[str]] = []
 
     monkeypatch.setattr(mod, "get_branch_name", lambda _p: "fix/v2251-test")
@@ -238,7 +227,7 @@ def test_manage_pr_merge_all_or_nothing_blocks_before_merging_any_repo(monkeypat
             return (0, "", "")
         if args[:3] == ["gh", "pr", "view"]:
             repo_name = cwd.name if cwd else ""
-            body = checked_body if repo_name == "credence-docs" else unchecked_body
+            comment_body = checked_comment if repo_name == "credence-docs" else unchecked_comment
             payload = json.dumps(
                 {
                     "number": 99,
@@ -247,7 +236,7 @@ def test_manage_pr_merge_all_or_nothing_blocks_before_merging_any_repo(monkeypat
                     "reviewDecision": "REVIEW_REQUIRED",
                     "latestReviews": [],
                     "url": "https://example.com/pr/99",
-                    "body": body,
+                    "comments": [{"body": comment_body}],
                 }
             )
             return (0, payload, "")
