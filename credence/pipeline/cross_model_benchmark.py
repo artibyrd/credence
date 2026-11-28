@@ -388,12 +388,33 @@ def _evaluate_offline_heuristic_on_article(
     return grounded_ids, len(grounded_ids), len(validated)
 
 
+def _is_fatal_provider_error(exc: Exception) -> bool:
+    """Return True for non-transient provider auth/billing/cap errors that should abort a model sweep early."""
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "monthly spending cap",
+            "spending cap",
+            "api key not valid",
+            "invalid api key",
+            "error (401)",
+            "error (403)",
+            "billing",
+        )
+    )
+
+
 def compute_f1_metrics(
     tp: int,
     fp: int,
     fn: int,
+    *,
+    completed_articles: int = 1,
 ) -> Tuple[float, float, float]:
-    """Compute precision, recall, and F1 score safely."""
+    """Compute precision, recall, and F1 score safely (returning 0.0 when zero articles completed)."""
+    if completed_articles <= 0:
+        return 0.0, 0.0, 0.0
     precision = tp / (tp + fp) if (tp + fp) > 0 else 1.0
     recall = tp / (tp + fn) if (tp + fn) > 0 else 1.0
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
@@ -432,19 +453,25 @@ async def _evaluate_model_on_corpus(
     rule_tp = rule_fp = rule_fn = 0
     satire_total = 0
     satire_neutralized = 0
+    completed_articles = 0
     error_count = 0
+    sample_error: Optional[str] = None
+    abort_model = False
     model_spend_usd = 0.0
     sem = asyncio.Semaphore(max(1, concurrency))
 
     async def _eval_one(article: Dict[str, Any]) -> None:
         nonlocal model_spend_usd, total_in, total_out, total_think
         nonlocal total_grounded, total_raw_findings, det_tp, det_fp, det_fn
-        nonlocal rule_tp, rule_fp, rule_fn, satire_total, satire_neutralized, error_count
+        nonlocal rule_tp, rule_fp, rule_fn, satire_total, satire_neutralized
+        nonlocal completed_articles, error_count, sample_error, abort_model
+
+        if abort_model:
+            error_count += 1
+            return
 
         expected_rules = set(article.get("expected_violations", []))
         is_satire = bool(article.get("is_satire", False))
-        if is_satire:
-            satire_total += 1
 
         if model_id == "offline-heuristic":
             t0 = time.perf_counter()
@@ -453,6 +480,9 @@ async def _evaluate_model_on_corpus(
             predicted_rules = set(pred_list)
             total_grounded += g_cnt
             total_raw_findings += raw_cnt
+            completed_articles += 1
+            if is_satire:
+                satire_total += 1
         else:
             prompt = build_corpus_tournament_prompt(article, registry)
             est_in = len(prompt) // 4
@@ -460,6 +490,9 @@ async def _evaluate_model_on_corpus(
             est_call_cost = compute_call_cost_usd(model_id, est_in, _ESTIMATED_COMPLETION_TOKENS, est_think)
 
             async with spend.lock:
+                if abort_model:
+                    error_count += 1
+                    return
                 enforce_spend_cap(
                     spend.cumulative_spend_usd + spend.reserved_spend_usd,
                     est_call_cost,
@@ -470,6 +503,9 @@ async def _evaluate_model_on_corpus(
 
             try:
                 async with sem:
+                    if abort_model:
+                        error_count += 1
+                        return
                     t0 = time.perf_counter()
                     try:
                         raw_resp, in_tok, out_tok, think_tok = await invoke_model_adapter(
@@ -481,8 +517,12 @@ async def _evaluate_model_on_corpus(
                         elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     except SpendCapExceededError:
                         raise
-                    except Exception:
+                    except Exception as exc:
                         error_count += 1
+                        if sample_error is None:
+                            sample_error = str(exc)[:240]
+                        if _is_fatal_provider_error(exc):
+                            abort_model = True
                         latencies_ms.append((time.perf_counter() - t0) * 1000.0)
                         return
 
@@ -505,6 +545,9 @@ async def _evaluate_model_on_corpus(
             total_grounded += len(grounded)
             total_raw_findings += len(validated)
             predicted_rules = {v.rule_id for v in grounded}
+            completed_articles += 1
+            if is_satire:
+                satire_total += 1
 
         if is_satire and not predicted_rules:
             satire_neutralized += 1
@@ -528,18 +571,22 @@ async def _evaluate_model_on_corpus(
     else:
         await asyncio.gather(*(_eval_one(art) for art in articles))
 
-    det_prec, det_rec, det_f1 = compute_f1_metrics(det_tp, det_fp, det_fn)
-    _, _, rule_micro_f1 = compute_f1_metrics(rule_tp, rule_fp, rule_fn)
-    grounding_fidelity = round(total_grounded / total_raw_findings, 4) if total_raw_findings > 0 else 1.0
-    satire_rate = round(satire_neutralized / satire_total, 4) if satire_total > 0 else 1.0
-    n_docs = len(articles)
-    cost_per_1k = (model_spend_usd / n_docs) * 1000.0 if n_docs > 0 else 0.0
+    det_prec, det_rec, det_f1 = compute_f1_metrics(det_tp, det_fp, det_fn, completed_articles=completed_articles)
+    _, _, rule_micro_f1 = compute_f1_metrics(rule_tp, rule_fp, rule_fn, completed_articles=completed_articles)
+    if completed_articles <= 0:
+        grounding_fidelity = 0.0
+        satire_rate = 0.0
+    else:
+        grounding_fidelity = round(total_grounded / total_raw_findings, 4) if total_raw_findings > 0 else 1.0
+        satire_rate = round(satire_neutralized / satire_total, 4) if satire_total > 0 else 1.0
+    cost_per_1k = (model_spend_usd / completed_articles) * 1000.0 if completed_articles > 0 else 0.0
 
-    return {
+    result_entry: Dict[str, Any] = {
         "model_id": model_id,
         "family": family,
         "venue": venue,
         "thinking_level": thinking_level,
+        "completed_articles": completed_articles,
         "f1_score": det_f1,
         "precision": det_prec,
         "recall": det_rec,
@@ -556,6 +603,9 @@ async def _evaluate_model_on_corpus(
         "cost_per_1k_audits": round(cost_per_1k, 4),
         "errors_count": error_count,
     }
+    if sample_error is not None:
+        result_entry["sample_error"] = sample_error
+    return result_entry
 
 
 async def run_corpus_tournament(

@@ -354,10 +354,13 @@ def test_committed_tournament_artifact_schema_cap_and_provenance():
         assert payload["total_spend_usd"] <= payload["hard_spend_ceiling_usd"]
         assert payload["ceiling_exceeded"] is False
         assert payload["models_evaluated_count"] == len(payload["models"])
-        for model_id in payload["models"]:
+        for model_id, m_stats in payload["models"].items():
             spec = get_model_spec(model_id)
             assert spec is not None, f"Unregistered model '{model_id}' in {live_artifact.name}"
             assert spec.status == "active", f"Inactive model '{model_id}' in {live_artifact.name}"
+            assert m_stats.get("completed_articles", 0) > 0, (
+                f"Model '{model_id}' in {live_artifact.name} recorded 0 completed articles."
+            )
 
 
 @pytest.mark.integration

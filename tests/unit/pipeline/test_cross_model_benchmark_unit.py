@@ -231,3 +231,47 @@ def test_cli_flags_and_offline_heuristic_output_hermetic(tmp_path: Path) -> None
     assert data["models_evaluated_count"] == 1
     assert data["total_spend_usd"] == 0.0
     assert data["ceiling_exceeded"] is False
+
+
+class _FailingBillingProvider(BaseLLMProvider):
+    """Stub provider that always fails with an AI Studio monthly spending cap 429."""
+
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+        self.attempts = 0
+
+    def has_credentials(self) -> bool:
+        return True
+
+    async def generate(
+        self,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        thinking_budget: Optional[int] = None,
+        temperature: float = 0.1,
+        thinking_level: Optional[str] = None,
+    ) -> LLMResponse:
+        self.attempts += 1
+        raise RuntimeError("Gemini API error (429): Your project has exceeded its monthly spending cap.")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_fatal_billing_error_aborts_early_and_zeroes_metrics(tmp_path: Path) -> None:
+    """Zero-completion runs must report 0.0 F1/grounding, capture sample_error, and fail fast."""
+    corpus_file = _write_mini_corpus(tmp_path, count=6)
+    failing = _FailingBillingProvider("gemini-3.8-flash")
+    summary = await run_corpus_tournament(
+        corpus_file,
+        model_ids=["gemini-3.8-flash"],
+        max_spend_usd=6.00,
+        concurrency=1,
+        provider_factory=lambda _m: failing,
+    )
+    stats = summary["models"]["gemini-3.8-flash"]
+    assert failing.attempts == 1
+    assert stats["completed_articles"] == 0
+    assert stats["errors_count"] == 6
+    assert stats["f1_score"] == 0.0
+    assert stats["grounding_fidelity"] == 0.0
+    assert "monthly spending cap" in stats["sample_error"]
