@@ -216,3 +216,14 @@ def test_edge_cases_and_result_contract() -> None:
 
     # Custom threshold override
     assert not is_astroturf_flagged(EXTREME_PIZZA_SPAM_ARTICLES, threshold=0.0)
+
+
+def test_backward_compatible_reexports() -> None:
+    """Confirm health.py, weather.py, and analytics.py re-export the canonical function."""
+    from credence.feeds.health import compute_topic_entropy as health_entropy
+    from credence.subjects.analytics import compute_topic_entropy as analytics_entropy
+    from credence.subjects.weather import compute_topic_entropy as weather_entropy
+
+    assert health_entropy is compute_topic_entropy
+    assert weather_entropy is compute_topic_entropy
+    assert analytics_entropy is compute_topic_entropy

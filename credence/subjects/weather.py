@@ -4,7 +4,6 @@ Governed by Invariant 8: Universal 4-Way Feature Parity.
 Architecture: Decoupled Weather & Forensic Profiling Engine (<480 LOC).
 """
 
-import math
 from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,6 +12,13 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.ingestion.extractor import extract_root_domain
 from credence.models import Audit, FeedItem, Snapshot, Violation, utc_now
+from credence.pipeline.entropy import (
+    ASTROTURF_ENTROPY_THRESHOLD,
+    compute_penalized_topic_entropy,
+)
+from credence.pipeline.entropy import (
+    compute_topic_entropy as compute_topic_entropy,
+)
 from credence.pipeline.scoring import classify_verdict
 from credence.subjects.models import (
     BountyItem,
@@ -23,33 +29,6 @@ from credence.subjects.models import (
     PublisherTrendBucket,
 )
 from credence.taxonomy_loader import registry
-
-
-def compute_topic_entropy(titles: List[str]) -> float:
-    """Calculate normalized Shannon entropy H in [0.0, 1.0] across word token distributions."""
-    if not titles:
-        return 1.0
-
-    words: List[str] = []
-    for t in titles:
-        for w in t.lower().split():
-            clean_w = "".join(c for c in w if c.isalnum())
-            if len(clean_w) > 3:
-                words.append(clean_w)
-
-    if not words:
-        return 1.0
-
-    counts = Counter(words)
-    total = len(words)
-    entropy = 0.0
-    for count in counts.values():
-        p = count / total
-        entropy -= p * math.log2(p)
-
-    max_entropy = math.log2(len(counts)) if len(counts) > 1 else 1.0
-    normalized_entropy = entropy / max(1e-9, max_entropy)
-    return round(max(0.0, min(1.0, normalized_entropy)), 3)
 
 
 def determine_trust_band(dci_score: float) -> str:
@@ -205,17 +184,15 @@ async def get_publisher_analytics(
 
     # Topic entropy & token concentration
     titles = [s.title for s in matched_snapshots if s.title]
-    topic_entropy = compute_topic_entropy(titles)
+    entropy_res = compute_penalized_topic_entropy(
+        titles,
+        min_tokens=10,
+        default_below_min_tokens=1.0,
+    )
+    topic_entropy = entropy_res.h_penalized
+    top_token_conc = entropy_res.c_top3
 
-    words: List[str] = []
-    for t in titles:
-        words.extend([w.lower() for w in t.split() if len(w) > 3])
-    counts = Counter(words)
-    total_tokens = sum(counts.values())
-    top3_count = sum(c for _, c in counts.most_common(3)) if counts else 0
-    top_token_conc = round(top3_count / max(1, total_tokens), 3) if total_tokens > 0 else 0.0
-
-    is_astroturf = topic_entropy < 0.30 and total_audits >= 5
+    is_astroturf = topic_entropy < ASTROTURF_ENTROPY_THRESHOLD and total_audits >= 5
 
     # Violations analysis
     all_violations: List[Violation] = []

@@ -9,9 +9,6 @@ astroturfing, and sudden drops in journalistic grounding).
 
 from __future__ import annotations
 
-import math
-import re
-from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -21,6 +18,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from credence.feeds.parser import ParsedFeed, fetch_and_parse_feed
 from credence.ingestion.extractor import extract_clean_content
 from credence.ingestion.snapshot import DualCaptureResult
+from credence.pipeline.entropy import ASTROTURF_ENTROPY_THRESHOLD, compute_topic_entropy
 from credence.pipeline.evaluator import evaluate_snapshot
 from credence.pipeline.schemas import AuditReport
 
@@ -49,106 +47,6 @@ class PreflightAuditResult:
     sampled_articles: List[dict]
     is_recommended: bool
     quarantine_reasons: List[str]
-
-
-def compute_topic_entropy(article_texts: List[str]) -> float:
-    """Calculate normalized Shannon entropy over semantic content tokens.
-
-    Detects sudden commercial astroturfing or single-product propaganda pivots.
-    High entropy (0.7-1.0) = healthy diverse editorial coverage.
-    Low entropy (<0.3) = single-topic repetitive promotional spam (e.g. 90% pizza articles).
-    """
-    if not article_texts:
-        return 0.5
-
-    all_tokens: List[str] = []
-    stop_words = {
-        "the",
-        "a",
-        "an",
-        "and",
-        "or",
-        "but",
-        "in",
-        "on",
-        "at",
-        "to",
-        "for",
-        "of",
-        "with",
-        "by",
-        "from",
-        "up",
-        "about",
-        "into",
-        "over",
-        "after",
-        "is",
-        "are",
-        "was",
-        "were",
-        "be",
-        "been",
-        "being",
-        "have",
-        "has",
-        "had",
-        "do",
-        "does",
-        "did",
-        "this",
-        "that",
-        "these",
-        "those",
-        "it",
-        "its",
-        "they",
-        "their",
-        "them",
-        "we",
-        "our",
-        "you",
-        "your",
-        "said",
-        "will",
-        "would",
-        "could",
-        "should",
-        "not",
-        "new",
-        "also",
-        "more",
-        "one",
-    }
-
-    for text in article_texts:
-        words = re.findall(r"\b[a-z]{3,15}\b", text.lower())
-        meaningful = [w for w in words if w not in stop_words]
-        all_tokens.extend(meaningful)
-
-    if len(all_tokens) < 20:
-        return 0.5
-
-    counts = Counter(all_tokens)
-    total = len(all_tokens)
-
-    # Compute Shannon entropy H = - sum(p * log2(p))
-    entropy = 0.0
-    for count in counts.values():
-        p = count / total
-        entropy -= p * math.log2(p)
-
-    # Calculate Top-3 Token Concentration Penalty (detects repetitive single-topic promotional spam)
-    top_3_counts = sum(cnt for _, cnt in counts.most_common(3))
-    concentration = top_3_counts / total  # e.g., 0.10 for diverse news, 0.40+ for repetitive spam
-
-    # Max possible entropy over total token length
-    max_entropy = math.log2(total) if total > 1 else 1.0
-    raw_entropy_ratio = entropy / max_entropy if max_entropy > 0 else 0.5
-
-    # Diversity score combines entropy and vocabulary dispersion
-    diversity = raw_entropy_ratio * (1.0 - (concentration * 1.5))
-    return round(min(1.0, max(0.0, diversity)), 3)
 
 
 def compute_feed_quality_score(
@@ -303,7 +201,7 @@ async def run_preflight_feed_audit(
     # Compute topic entropy over sampled article texts
     metrics = compute_feed_quality_score(reports, published_dates=published_dates, article_texts=article_texts)
 
-    if metrics.topic_entropy < 0.25:
+    if metrics.topic_entropy < ASTROTURF_ENTROPY_THRESHOLD:
         quarantine_reasons.append(
             "Extreme topic clustering detected (suspected commercial astroturfing or native ad takeover)."
         )
