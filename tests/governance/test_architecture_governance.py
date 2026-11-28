@@ -398,3 +398,65 @@ def test_tier0_invariants_demotion_redundancy() -> None:
         f"Redundant test-enforced invariants found in Tier 0: {found_redundant}. "
         f"These rules have 100% mechanical coverage and belong exclusively in Tier 2."
     )
+
+
+@pytest.mark.unit
+def test_just_commit_detects_untracked_files() -> None:
+    """Verify just/vcs.just commit recipe checks git status --porcelain so untracked files are never skipped."""
+    vcs_just = REPO_ROOT / "just" / "vcs.just"
+    text = vcs_just.read_text(encoding="utf-8")
+    assert "git status --porcelain" in text, (
+        "just/vcs.just commit recipe must check 'git status --porcelain' instead of 'git diff --quiet' "
+        "so newly created untracked files are committed."
+    )
+
+
+@pytest.mark.unit
+def test_constant_string_sets_alphabetically_sorted() -> None:
+    """Verify module-level constant string sets/frozensets and # sort: alpha lists are sorted alphabetically."""
+    violations: list[str] = []
+
+    for py_file in sorted(SRC_ROOT.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        source = py_file.read_text(encoding="utf-8")
+        lines = source.splitlines()
+        tree = ast.parse(source, filename=str(py_file))
+
+        for node in tree.body:
+            target_name: str | None = None
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                target_name = node.targets[0].id
+                value = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                target_name = node.target.id
+                value = node.value
+            if not target_name or not target_name.isupper() or value is None:
+                continue
+
+            elts: list[ast.expr] | None = None
+            if isinstance(value, ast.Set):
+                elts = value.elts
+            elif (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id in {"frozenset", "set"}
+                and len(value.args) == 1
+                and isinstance(value.args[0], (ast.List, ast.Set, ast.Tuple))
+            ):
+                elts = value.args[0].elts
+            elif isinstance(value, (ast.List, ast.Tuple)) and "# sort: alpha" in lines[node.lineno - 1]:
+                elts = value.elts
+
+            if elts is None or len(elts) < 2:
+                continue
+            items = [el.value for el in elts if isinstance(el, ast.Constant) and isinstance(el.value, str)]
+            if len(items) == len(elts) and items != sorted(items, key=str.casefold):
+                rel = py_file.relative_to(REPO_ROOT)
+                violations.append(f"{rel}:L{node.lineno} {target_name}")
+
+    assert not violations, (
+        "Unsorted constant string collections found (sort alphabetically, case-insensitive):\n"
+        + "\n".join(f"  - {v}" for v in violations)
+    )

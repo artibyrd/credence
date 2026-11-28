@@ -365,6 +365,8 @@ __all__ = [
     "BADGE_REGISTRY",
     "BadgeAward",
     "BadgeInfo",
+    "LeaderboardEntry",
+    "NodeMeritCard",
     "compute_half_life_uptime",
     "compute_longevity_days",
     "compute_merit_canonical_payload",
@@ -373,8 +375,6 @@ __all__ = [
     "generate_svg_badge",
     "get_leaderboard",
     "get_local_node_merit",
-    "LeaderboardEntry",
-    "NodeMeritCard",
     "sign_node_merit_card",
     "verify_node_merit_card",
 ]

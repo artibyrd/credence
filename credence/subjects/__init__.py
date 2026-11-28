@@ -16,14 +16,14 @@ from credence.subjects.registry import (
 )
 
 __all__ = [
+    "DomainMetrics",
     "SubjectDescriptor",
     "SubjectRegistry",
-    "get_subject_registry",
     "classify_subject",
-    "DomainMetrics",
     "compute_divergence_acceleration_dampening",
-    "compute_subject_expertise",
     "compute_effective_weight",
+    "compute_subject_expertise",
+    "get_subject_registry",
     "record_domain_evaluation",
     "slash_domain_expertise",
 ]

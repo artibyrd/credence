@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "credence"
-version = "2.25.0"
+version = "2.25.1"
 description = "Verifiable epistemic trust network, journalistic ethics auditing, and decentralized P2P consensus engine."
 
 authors = ["Credence Network Contributors"]
@@ -57,6 +57,7 @@ select = [
     "C",  # flake8-comprehensions
     "B",  # flake8-bugbear
     "S",  # bandit
+    "RUF022",  # unsorted __all__
 ]
 ignore = [
     "E501", # line too long

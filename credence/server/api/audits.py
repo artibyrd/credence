@@ -36,24 +36,24 @@ def _format_clean_title(raw_title: Optional[str], url: Optional[str]) -> str:
 
 
 GENESIS_SEED_SUBSTRINGS = {
-    "copper-sky-land-sale-is-no-scandal",
     "a-new-option-for-pigmentation",
-    "what-landlords-discover",
     "bicyclist-dead-after-sr-347",
-    "history-when-john-wayne-parkway-overpass",
-    "clean-grid-transition",
-    "supreme-court-digital-privacy",
-    "exoplanet-atmosphere",
-    "groundwater-contamination-records",
-    "rail-expansion",
-    "tandem-silicon-solar",
-    "golden-retriever-elected-mayor",
-    "nasa-giant-squeegee",
-    "zoning-sludge-crisis",
     "breakthrough-battery-claim",
-    "senate-tax-debate",
-    "scan-now",
     "claim-token-2026",
+    "clean-grid-transition",
+    "copper-sky-land-sale-is-no-scandal",
+    "exoplanet-atmosphere",
+    "golden-retriever-elected-mayor",
+    "groundwater-contamination-records",
+    "history-when-john-wayne-parkway-overpass",
+    "nasa-giant-squeegee",
+    "rail-expansion",
+    "scan-now",
+    "senate-tax-debate",
+    "supreme-court-digital-privacy",
+    "tandem-silicon-solar",
+    "what-landlords-discover",
+    "zoning-sludge-crisis",
 }
 
 

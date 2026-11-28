@@ -117,7 +117,7 @@ commit message:
     for r in "${REPOS[@]}"; do
         [ -d "$r" ] || continue
         echo "=== Committing in $(basename "$r") ==="
-        (cd "$r" && (git diff --quiet && git diff --staged --quiet || (git add -A && git commit -m "$MSG")))
+        (cd "$r" && ([ -z "$(git status --porcelain)" ] || (git add -A && git commit -m "$MSG")))
     done
     echo -e "\033[1;32m✅ All ecosystem changes committed.\033[0m"
     echo -e "\033[1;36m💡 NEXT STEP: Continue discrete edits or run 'just check' then 'just pr-create <title>'.\033[0m"
