@@ -176,13 +176,13 @@ async def get_top_violated_rules(
 
 
 __all__ = [
-    "get_publisher_analytics",
-    "list_all_publishers_summary",
     "compute_topic_entropy",
     "determine_trust_band",
-    "get_domain_leaderboard",
-    "get_top_violated_rules",
-    "get_global_epistemic_weather",
     "generate_publisher_svg_badge",
     "get_community_bounties",
+    "get_domain_leaderboard",
+    "get_global_epistemic_weather",
+    "get_publisher_analytics",
+    "get_top_violated_rules",
+    "list_all_publishers_summary",
 ]

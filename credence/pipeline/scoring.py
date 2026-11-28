@@ -120,17 +120,17 @@ def compute_aggregate_confidence(violations: List[SpecialistViolationFinding]) -
 
 
 GENERIC_STAFF_BYLINES = {
-    "staff",
-    "staff reports",
-    "editorial staff",
-    "news staff",
     "admin",
     "administrator",
-    "news desk",
-    "contributor",
-    "press release",
-    "wire service",
     "anonymous",
+    "contributor",
+    "editorial staff",
+    "news desk",
+    "news staff",
+    "press release",
+    "staff",
+    "staff reports",
+    "wire service",
 }
 
 

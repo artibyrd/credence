@@ -24,16 +24,16 @@ from credence.feeds.worker import (
 
 __all__ = [
     "FeedEntry",
-    "ParsedFeed",
-    "fetch_and_parse_feed",
-    "parse_feed_content",
-    "MeshAttestationLookupResult",
-    "check_mesh_effort_avoidance",
     "FeedSyncSummary",
-    "sync_single_feed",
-    "sync_all_feeds",
+    "MeshAttestationLookupResult",
+    "ParsedFeed",
+    "check_mesh_effort_avoidance",
     "compute_sentinel_poll_due",
+    "fetch_and_parse_feed",
     "list_sentinel_sources",
+    "parse_feed_content",
     "partition_ingestion_burst",
     "set_feed_sentinel_mode",
+    "sync_all_feeds",
+    "sync_single_feed",
 ]

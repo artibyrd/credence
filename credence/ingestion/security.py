@@ -18,16 +18,16 @@ from urllib.parse import urlparse
 import httpx
 
 _BLOCKED_HOSTNAMES = {
-    "localhost",
-    "metadata.google.internal",
-    "metadata",
-    "instance-data",
-    "local",
-    "internal",
+    "0",
     "0.0.0.0",  # noqa: S104
     "::",
     "::1",
-    "0",
+    "instance-data",
+    "internal",
+    "local",
+    "localhost",
+    "metadata",
+    "metadata.google.internal",
 }
 
 _VALID_DOMAIN_REGEX = re.compile(r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$")

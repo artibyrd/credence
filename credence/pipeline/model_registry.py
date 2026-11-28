@@ -24,10 +24,10 @@ ModelStatus = Literal["active", "deprecated", "retired"]
 AuditSeverity = Literal["error", "warning"]
 
 VALID_SURFACES: frozenset[str] = frozenset(
-    {"gemini-api", "vertex-model-garden", "antigravity-harness", "anthropic", "openai", "ollama", "local"}
+    {"anthropic", "antigravity-harness", "gemini-api", "local", "ollama", "openai", "vertex-model-garden"}
 )
-VALID_THINKING_MODES: frozenset[str] = frozenset({"level", "budget", "none"})
-VALID_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high"})
+VALID_THINKING_MODES: frozenset[str] = frozenset({"budget", "level", "none"})
+VALID_THINKING_LEVELS: frozenset[str] = frozenset({"high", "low", "medium", "minimal"})
 VALID_STATUSES: frozenset[str] = frozenset({"active", "deprecated", "retired"})
 
 GEMINI_MODELS_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -35,14 +35,14 @@ GEMINI_MODELS_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/model
 _GEMINI_LEVEL_RE = re.compile(r"^gemini-(?:[4-9](?:[.-]|$)|3\.8(?:[.-]|$))")
 _GEMINI_BUDGET_RE = re.compile(r"^gemini-(?:3\.[0-7]|2\.5)(?:[.-]|$)")
 
-_S_GEM_AGY = frozenset({"gemini-api", "vertex-model-garden", "antigravity-harness"})
+_S_GEM_AGY = frozenset({"antigravity-harness", "gemini-api", "vertex-model-garden"})
 _S_GEM_VTX = frozenset({"gemini-api", "vertex-model-garden"})
 _S_GEM_API = frozenset({"gemini-api"})
 _S_CLAUDE_AGY = frozenset({"anthropic", "antigravity-harness"})
 _S_CLAUDE = frozenset({"anthropic"})
 _S_OAI = frozenset({"openai"})
-_S_OAI_AGY = frozenset({"openai", "vertex-model-garden", "antigravity-harness"})
-_S_OAI_VTX = frozenset({"vertex-model-garden", "openai"})
+_S_OAI_AGY = frozenset({"antigravity-harness", "openai", "vertex-model-garden"})
+_S_OAI_VTX = frozenset({"openai", "vertex-model-garden"})
 _S_VTX = frozenset({"vertex-model-garden"})
 _S_OLLAMA = frozenset({"ollama"})
 _S_LOCAL = frozenset({"local"})
@@ -409,13 +409,13 @@ def compute_live_catalog_drift(
 __all__ = [
     "GEMINI_MODELS_LIST_URL",
     "MODEL_REGISTRY",
-    "ModelAuditIssue",
-    "ModelCatalogAuditReport",
-    "ModelSpec",
     "VALID_STATUSES",
     "VALID_SURFACES",
     "VALID_THINKING_LEVELS",
     "VALID_THINKING_MODES",
+    "ModelAuditIssue",
+    "ModelCatalogAuditReport",
+    "ModelSpec",
     "audit_model_catalog",
     "compute_live_catalog_drift",
     "compute_thinking_mode",

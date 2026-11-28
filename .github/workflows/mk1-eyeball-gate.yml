@@ -1,0 +1,68 @@
+name: Mk1 Eyeball Gate
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  mk1-eyeball-gate:
+    name: Mk1 Eyeball Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify Mk1 Eyeball Review Checkboxes
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.pull_request?.body || "";
+            const lines = body.split(/\r?\n/);
+            const headingRe = /^##\s+.*(?:Review\s*&\s*Approval\s*Gate|Mk1\s+Eyeball).*$/i;
+            const nextH2Re = /^##\s+/;
+            const checkboxRe = /^\s*[-*]\s+\[([ xX])\]\s+(.+?)\s*$/;
+
+            let inSection = false;
+            let foundSection = false;
+            let totalBoxes = 0;
+            const unchecked = [];
+
+            for (const line of lines) {
+              if (!inSection) {
+                if (headingRe.test(line)) {
+                  inSection = true;
+                  foundSection = true;
+                }
+                continue;
+              }
+              if (nextH2Re.test(line)) {
+                break;
+              }
+              const match = line.match(checkboxRe);
+              if (match) {
+                totalBoxes += 1;
+                if (match[1] === " ") {
+                  unchecked.push(match[2]);
+                }
+              }
+            }
+
+            if (!foundSection) {
+              core.setFailed('PR description is missing the "## 👥 Review & Approval Gate (\\"Mk1 Eyeball\\")" section.');
+              return;
+            }
+            if (totalBoxes === 0) {
+              core.setFailed('PR "Mk1 Eyeball" section contains zero review checkboxes.');
+              return;
+            }
+            if (unchecked.length > 0) {
+              core.setFailed(
+                `Waiting for human Mk1 Eyeball sign-off (${unchecked.length}/${totalBoxes} unchecked):\n` +
+                unchecked.map((item) => `  - [ ] ${item}`).join("\n")
+              );
+              return;
+            }
+            core.info(`✅ All ${totalBoxes} Mk1 Eyeball review checkboxes are checked.`);
