@@ -6,8 +6,7 @@ Architecture: Modular Analytics Engine (<400 LOC).
 
 from __future__ import annotations
 
-import math
-from collections import Counter, defaultdict
+from collections import defaultdict
 from typing import Dict, List
 
 from sqlmodel import col, select
@@ -15,6 +14,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.ingestion.extractor import extract_root_domain
 from credence.models import Audit, Snapshot, Violation
+from credence.pipeline.entropy import compute_topic_entropy
 from credence.subjects.models import (
     DomainRanking,
     RuleViolationMetric,
@@ -27,33 +27,6 @@ from credence.subjects.weather import (
     list_all_publishers_summary,
 )
 from credence.taxonomy_loader import registry
-
-
-def compute_topic_entropy(titles: List[str]) -> float:
-    """Calculate normalized Shannon entropy H in [0.0, 1.0] across word token distributions."""
-    if not titles:
-        return 1.0
-
-    words: List[str] = []
-    for t in titles:
-        for w in t.lower().split():
-            clean_w = "".join(c for c in w if c.isalnum())
-            if len(clean_w) > 3:
-                words.append(clean_w)
-
-    if not words:
-        return 1.0
-
-    counts = Counter(words)
-    total = len(words)
-    entropy = 0.0
-    for count in counts.values():
-        p = count / total
-        entropy -= p * math.log2(p)
-
-    max_entropy = math.log2(len(counts)) if len(counts) > 1 else 1.0
-    normalized_entropy = entropy / max(1e-9, max_entropy)
-    return round(max(0.0, min(1.0, normalized_entropy)), 3)
 
 
 def compute_dci_score(avg_suspicion: float, avg_density: float) -> float:

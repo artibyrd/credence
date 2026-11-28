@@ -10,8 +10,6 @@ Provides:
 from __future__ import annotations
 
 import json
-import math
-import re
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -21,6 +19,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from credence.config import HEURISTIC_ENGINE_VERSION, HEURISTIC_MAX_CONFIDENCE_CEILING
 from credence.ingestion.extractor import ExtractedContent, extract_clean_content
 from credence.ingestion.security import is_safe_url
+from credence.pipeline.entropy import ASTROTURF_ENTROPY_THRESHOLD, compute_penalized_topic_entropy
 from credence.pipeline.heuristics import heuristic_evaluate_content
 from credence.taxonomy_loader import registry
 
@@ -53,30 +52,6 @@ class HeuristicBenchmarkResult(BaseModel):
     archetype_breakdown: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     rule_coverage_count: int = 0
     passed_control_gate: bool = False
-
-
-def _compute_entropy(text: str) -> float:
-    """Calculate penalized Shannon word entropy taking top-3 token concentration into account."""
-    words = [w.lower() for w in re.findall(r"\b\w+\b", text)]
-    if not words or len(words) < 5:
-        return 0.0
-    total = len(words)
-    counts: Dict[str, int] = {}
-    for w in words:
-        counts[w] = counts.get(w, 0) + 1
-
-    # Base normalized Shannon entropy
-    entropy = -sum((c / total) * math.log2(c / total) for c in counts.values())
-    max_entropy = math.log2(len(counts)) if len(counts) > 1 else 1.0
-    norm_h = entropy / max_entropy if max_entropy > 0 else 0.0
-
-    # Top-3 token concentration C_top3 penalty
-    sorted_counts = sorted(counts.values(), reverse=True)
-    c_top3 = sum(sorted_counts[:3]) / total
-    ttr = min(1.0, (len(counts) / total) * 3.0) if total > 20 else 1.0
-
-    h_penalized = norm_h * (1.0 - c_top3) * ttr
-    return round(h_penalized, 4)
 
 
 def run_empirical_heuristic_calibration(
@@ -209,9 +184,15 @@ async def add_sample_to_corpus(
         raise ValueError("Payload size violation: article exceeds 250KB limit")
 
     # Topic entropy check
-    entropy = _compute_entropy(clean_text)
-    if entropy < 0.30:
-        raise ValueError(f"Topic entropy violation: synthetic slop rejected (H = {entropy:.2f} < 0.30)")
+    entropy = compute_penalized_topic_entropy(
+        [clean_text],
+        min_tokens=5,
+        default_below_min_tokens=0.0,
+    ).h_penalized
+    if entropy < ASTROTURF_ENTROPY_THRESHOLD:
+        raise ValueError(
+            f"Topic entropy violation: synthetic slop rejected (H = {entropy:.2f} < {ASTROTURF_ENTROPY_THRESHOLD:.2f})"
+        )
 
     if corpus_path is None:
         corpus_path = Path(__file__).parent / "corpus" / "calibration_corpus_v1.json"

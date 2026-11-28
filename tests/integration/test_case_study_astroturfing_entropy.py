@@ -3,19 +3,18 @@
 Validates:
 - Real Shannon Topic Entropy H on diverse civic news vs syndicated commercial PR.
 - Pairwise SimHash-64 Hamming distance d_H for near-duplicate syndication detection.
-- Top-token concentration C_top3 and penalized entropy H_penalized = H * (1 - C_top3).
+- Top-token concentration C_top3, length-invariant MATTR_W, and canonical H_penalized.
 - Strict adherence to inv-topic-entropy-defense (H < 0.30 astroturf quarantine).
 - Invariant: 500 LOC Ceiling Law (file length <= 500 LOC).
 """
 
-import math
-from collections import Counter
 from typing import List
 
 import pytest
 
 from credence.feeds.health import compute_topic_entropy
 from credence.ingestion.hasher import compute_simhash, simhash_hamming_distance
+from credence.pipeline.entropy import ASTROTURF_ENTROPY_THRESHOLD, compute_penalized_topic_entropy
 
 # Ground-truth authentic civic news articles (Diverse municipal coverage)
 CIVIC_ARTICLES = [
@@ -78,40 +77,25 @@ def test_topic_entropy_divergence_between_civic_and_spam():
 
 @pytest.mark.integration
 def test_top_token_concentration_penalty():
-    """Verify top-3 token concentration C_top3 and penalized entropy calculation."""
-
-    def compute_concentration_and_penalized_entropy(texts: List[str]):
-        words = []
-        for t in texts:
-            for w in t.lower().split():
-                clean = "".join(c for c in w if c.isalnum())
-                if len(clean) > 3:
-                    words.append(clean)
-        counts = Counter(words)
-        total = len(words)
-        top3_count = sum(c for _, c in counts.most_common(3))
-        c_top3 = top3_count / max(1, total)
-
-        # Shannon entropy
-        entropy = 0.0
-        for count in counts.values():
-            p = count / total
-            entropy -= p * math.log2(p)
-        max_e = math.log2(len(counts)) if len(counts) > 1 else 1.0
-        h_norm = entropy / max(1e-9, max_e)
-        h_penalized = h_norm * (1.0 - c_top3)
-        return h_norm, c_top3, h_penalized
-
-    _, c3_civic, p_civic = compute_concentration_and_penalized_entropy(CIVIC_ARTICLES)
-    _, c3_spam, p_spam = compute_concentration_and_penalized_entropy(SPAM_MARKETING_ARTICLES)
+    """Verify canonical C_top3, MATTR_W, and penalized entropy calculation."""
+    civic_res = compute_penalized_topic_entropy(CIVIC_ARTICLES)
+    spam_res = compute_penalized_topic_entropy(SPAM_MARKETING_ARTICLES)
 
     # Marketing copy concentrates overwhelmingly in top 3 tokens ('solar', 'panels', 'installation')
-    assert c3_spam >= 0.35, f"Spam C_top3 should be >= 0.35, got {c3_spam:.3f}"
-    assert c3_civic < 0.15, f"Civic C_top3 should be < 0.15, got {c3_civic:.3f}"
+    assert spam_res.c_top3 >= 0.35, f"Spam C_top3 should be >= 0.35, got {spam_res.c_top3:.3f}"
+    assert civic_res.c_top3 < 0.15, f"Civic C_top3 should be < 0.15, got {civic_res.c_top3:.3f}"
 
-    # Penalized entropy must collapse for spam while remaining high for civic journalism
-    assert p_spam <= 0.55, f"Penalized entropy for spam should be low, got {p_spam:.3f}"
-    assert p_civic >= 0.80, f"Penalized entropy for civic news should remain robust, got {p_civic:.3f}"
+    # Length-invariant MATTR_W stays saturated for civic news and collapses for repetitive spam
+    assert civic_res.mattr >= 0.90, f"Civic MATTR should be >= 0.90, got {civic_res.mattr:.3f}"
+    assert spam_res.mattr < 0.70, f"Spam MATTR should collapse < 0.70, got {spam_res.mattr:.3f}"
+
+    # Penalized entropy must collapse below quarantine threshold for spam while staying high for civic news
+    assert spam_res.h_penalized < ASTROTURF_ENTROPY_THRESHOLD, (
+        f"Penalized entropy for spam should fall below {ASTROTURF_ENTROPY_THRESHOLD:.2f}, got {spam_res.h_penalized:.3f}"
+    )
+    assert civic_res.h_penalized >= 0.85, (
+        f"Penalized entropy for civic news should remain robust, got {civic_res.h_penalized:.3f}"
+    )
 
 
 @pytest.mark.integration
