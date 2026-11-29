@@ -1,5 +1,6 @@
 {
   "tournament_version": "v2.19.0",
+  "run_mode": "historical_snapshot",
   "corpus_articles_count": 104,
   "models_evaluated_count": 14,
   "total_spend_usd": 1.7378,
