@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from credence.pipeline.adapters import (
+    AntigravityCLIProvider,
     BaseLLMProvider,
     ClaudeProvider,
     GeminiProvider,
@@ -26,6 +27,7 @@ from credence.pipeline.adapters import (
     OpenAICompatibleProvider,
     OpenAIProvider,
     VertexModelGardenProvider,
+    resolve_antigravity_cli_model,
 )
 from credence.pipeline.cross_model_benchmark import (
     SpendCapExceededError,
@@ -34,6 +36,7 @@ from credence.pipeline.cross_model_benchmark import (
     enforce_spend_cap,
     invoke_model_adapter,
     main,
+    parse_batch_tournament_response,
     resolve_provider_for_model,
     run_corpus_tournament,
 )
@@ -102,7 +105,7 @@ def _write_mini_corpus(tmp_path: Path, count: int = 4) -> Path:
 
 @pytest.mark.unit
 def test_resolve_provider_for_model_routes_all_families(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify multi-provider adapter routing across Gemini, Claude, DeepSeek, Vertex, Ollama, OpenAI, and local."""
+    """Verify multi-provider adapter routing across local Antigravity CLI, Gemini, Claude, DeepSeek, Vertex, Ollama, OpenAI."""
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("VERTEX_BEARER_TOKEN", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
@@ -115,6 +118,54 @@ def test_resolve_provider_for_model_routes_all_families(monkeypatch: pytest.Monk
     assert isinstance(resolve_provider_for_model("meta/llama-3.3-70b-instruct-maas"), VertexModelGardenProvider)
     assert isinstance(resolve_provider_for_model("llama3.3:70b"), OllamaProvider)
     assert isinstance(resolve_provider_for_model("gpt-oss-120b", api_key="k"), OpenAIProvider)
+
+    # Local Antigravity CLI default routing when agy is on PATH and venue="auto"
+    with patch("shutil.which", return_value="/usr/bin/agy"):
+        assert isinstance(resolve_provider_for_model("gemini-4-neon", venue="auto"), AntigravityCLIProvider)
+        assert isinstance(resolve_provider_for_model("claude-opus-5-5", venue="auto"), AntigravityCLIProvider)
+        assert isinstance(resolve_provider_for_model("gpt-oss-120b", venue="auto"), AntigravityCLIProvider)
+        assert isinstance(resolve_provider_for_model("gemini-4-neon", venue="api"), GeminiProvider)
+
+    assert resolve_antigravity_cli_model("gemini-4-hydrogen", "low") == "gemini-4-hydrogen-low"
+    assert resolve_antigravity_cli_model("gemini-3.8-flash", "minimal") == "gemini-3.8-flash-low"
+    assert resolve_antigravity_cli_model("claude-opus-5-5", "high") == "claude-opus-5-5-high"
+    assert resolve_antigravity_cli_model("gpt-oss-120b", None) == "gpt-oss-120b-medium"
+
+
+@pytest.mark.unit
+def test_parse_batch_tournament_response_maps_article_ids() -> None:
+    """Batch response parser isolates per-article findings cleanly by article ID."""
+    from credence.taxonomy_loader import registry
+
+    registry.load_all()
+    batch = [
+        {"id": "a1", "title": "Clean", "text": "Factual report."},
+        {"id": "a2", "title": "Ad", "text": "Call today for free estimate."},
+    ]
+    raw = json.dumps(
+        {
+            "results": [
+                {"id": "a1", "violations": []},
+                {
+                    "id": "a2",
+                    "violations": [
+                        {
+                            "rule_id": "DP-1.1",
+                            "severity": 4,
+                            "confidence": 0.9,
+                            "quote_or_element": "Call today for free estimate.",
+                            "reasoning": "Undisclosed advertorial CTA.",
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+    parsed = parse_batch_tournament_response(raw, batch, registry)
+    assert set(parsed.keys()) == {"a1", "a2"}
+    assert parsed["a1"] == []
+    assert len(parsed["a2"]) == 1
+    assert parsed["a2"][0].rule_id == "DP-1.1"
 
 
 @pytest.mark.unit

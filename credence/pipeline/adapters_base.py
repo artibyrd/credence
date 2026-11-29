@@ -18,6 +18,7 @@ class LLMResponse:
     thinking_tokens: int = 0
     provider_name: str = "unknown"
     model_name: str = "unknown"
+    duration_seconds: Optional[float] = None
 
 
 class BaseLLMProvider(abc.ABC):

@@ -20,6 +20,7 @@ from typing import Any, Dict, Optional
 import httpx
 
 from credence.config import settings
+from credence.pipeline.adapters_antigravity import AntigravityCLIProvider, resolve_antigravity_cli_model
 from credence.pipeline.adapters_base import BaseLLMProvider, LLMResponse, resolve_provider_key
 from credence.pipeline.adapters_vertex import VertexModelGardenProvider
 from credence.pipeline.model_registry import VALID_THINKING_LEVELS, compute_thinking_mode
@@ -27,6 +28,7 @@ from credence.pipeline.model_registry import VALID_THINKING_LEVELS, compute_thin
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "AntigravityCLIProvider",
     "BaseLLMProvider",
     "ClaudeProvider",
     "GeminiProvider",
@@ -39,6 +41,7 @@ __all__ = [
     "compute_thinking_config",
     "compute_thinking_level_from_budget",
     "get_llm_provider",
+    "resolve_antigravity_cli_model",
 ]
 
 
@@ -438,6 +441,8 @@ def get_llm_provider(provider_override: Optional[str] = None) -> Optional[BaseLL
         provider_override or os.environ.get("CREDENCE_LLM_PROVIDER") or settings.CREDENCE_LLM_PROVIDER or ""
     ).lower()
 
+    if target == "antigravity":
+        return AntigravityCLIProvider()
     if target in ("openai_compatible", "custom") or (not target and os.environ.get("OPENAI_COMPATIBLE_BASE_URL")):
         return OpenAICompatibleProvider()
     if target == "deepseek" or (not target and (settings.DEEPSEEK_API_KEY or os.environ.get("DEEPSEEK_API_KEY"))):

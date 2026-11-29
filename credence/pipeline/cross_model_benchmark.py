@@ -2,12 +2,13 @@
 
 Multi-provider benchmark and corpus tournament harness routing through
 `credence.pipeline.adapters` and `credence.pipeline.model_registry`:
-- Google Gemini 3.8 & Gemini 4 (`thinkingLevel` only; never `thinkingBudget`)
+- Local Antigravity CLI Harness (`AntigravityCLIProvider`, default for `"antigravity-harness"` models at $0.00 spend)
+- Google Gemini 3.8 & Gemini 4 REST API (`thinkingLevel` only; never `thinkingBudget`)
 - Anthropic Claude 5.5 (`ClaudeProvider`)
 - Vertex Model Garden & Open-Weights (`VertexModelGardenProvider`, `OpenAICompatibleProvider`, `OllamaProvider`)
 - Deterministic local baseline (`offline-heuristic`, $0.00)
 
-Enforces a hard USD spend cap before dispatching any request and supports
+Enforces a hard USD spend cap before dispatching any billable API request and supports
 `--dry-run` pre-flight cost & credential estimation with $0.00 spend.
 """
 
@@ -28,9 +29,11 @@ from rich.table import Table
 
 from credence.ingestion.extractor import ExtractedContent, extract_clean_content
 from credence.pipeline.adapters import (
+    AntigravityCLIProvider,
     BaseLLMProvider,
     ClaudeProvider,
     GeminiProvider,
+    LLMResponse,
     OllamaProvider,
     OpenAICompatibleProvider,
     OpenAIProvider,
@@ -73,11 +76,11 @@ TOURNAMENT_CANDIDATE_CONFIGS: List[Tuple[str, Optional[str], str]] = [
     ("gemini-4-argon", "medium", "Google Gemini 4"),
     ("gemini-4-neon", "medium", "Google Gemini 4"),
     ("gemini-4-carbon", "high", "Google Gemini 4"),
-    ("claude-sonnet-5-5", None, "Anthropic Claude 5.5"),
-    ("claude-opus-5-5", None, "Anthropic Claude 5.5"),
+    ("claude-sonnet-5-5", "medium", "Anthropic Claude 5.5"),
+    ("claude-opus-5-5", "high", "Anthropic Claude 5.5"),
     ("deepseek-r1", None, "DeepSeek Reasoning"),
     ("meta/llama-3.3-70b-instruct-maas", None, "Meta Open-Weights"),
-    ("gpt-oss-120b", None, "Open Foundation"),
+    ("gpt-oss-120b", "medium", "Open Foundation"),
     ("offline-heuristic", None, "Credence Deterministic"),
 ]
 
@@ -92,12 +95,8 @@ _ESTIMATED_COMPLETION_TOKENS = 280
 
 # Pricing constants per 1M tokens (USD), derived directly from model_registry.py
 MODEL_PRICING: Dict[str, Dict[str, float]] = {
-    model_id: {
-        "input": pricing["prompt"],
-        "output": pricing["completion"],
-        "thinking": pricing["thinking"],
-    }
-    for model_id, pricing in get_model_pricing_per_million().items()
+    model_id: {"input": p["prompt"], "output": p["completion"], "thinking": p["thinking"]}
+    for model_id, p in get_model_pricing_per_million().items()
 }
 
 
@@ -122,13 +121,23 @@ class ModelEvaluationMetric:
     sample_quote: str
 
 
+@dataclass
+class _SpendTracker:
+    """Async-safe cumulative and in-flight USD spend ledger for hard cap enforcement."""
+
+    max_spend_usd: float
+    cumulative_spend_usd: float = 0.0
+    reserved_spend_usd: float = 0.0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
 def compute_call_cost_usd(
     model_id: str,
     prompt_tokens: int,
     completion_tokens: int,
     thinking_tokens: int = 0,
 ) -> float:
-    """Compute exact USD cost for a single model call from canonical model_registry pricing."""
+    """Compute exact USD cost for a model call from canonical model_registry pricing."""
     pricing = MODEL_PRICING.get(model_id, {"input": 0.0, "output": 0.0, "thinking": 0.0})
     return (
         (prompt_tokens / 1_000_000.0) * pricing["input"]
@@ -144,7 +153,7 @@ def enforce_spend_cap(
     *,
     model_id: str = "",
 ) -> None:
-    """Enforce hard USD spend ceiling strictly prior to dispatching an LLM request."""
+    """Enforce hard USD spend ceiling strictly prior to dispatching a billable LLM request."""
     if max_spend_usd < 0:
         raise SpendCapExceededError(f"Invalid negative spend ceiling: ${max_spend_usd:.4f}")
     projected_total = cumulative_spend_usd + projected_call_cost_usd
@@ -166,20 +175,35 @@ def compute_percentile_ms(samples_ms: Sequence[float], percentile: float) -> flo
     rank = (percentile / 100.0) * (len(ordered) - 1)
     lo = int(rank)
     hi = min(lo + 1, len(ordered) - 1)
-    frac = rank - lo
-    return round(ordered[lo] + (ordered[hi] - ordered[lo]) * frac, 2)
+    return round(ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo), 2)
 
 
 def resolve_provider_for_model(
     model_id: str,
     api_key: Optional[str] = None,
+    *,
+    venue: str = "auto",
 ) -> Optional[BaseLLMProvider]:
-    """Instantiate the appropriate multi-provider adapter for a canonical model ID."""
+    """Instantiate the appropriate multi-provider adapter for a canonical model ID.
+
+    In `venue="auto"` (default), `"antigravity-harness"` models prefer local `AntigravityCLIProvider`
+    (`agy` CLI at $0.00 external API spend) whenever `api_key` is not explicitly forced and `agy` is installed.
+    """
     if model_id == "offline-heuristic":
         return None
 
     spec = get_model_spec(model_id)
     surfaces = spec.supported_surfaces if spec else frozenset()
+
+    if venue == "antigravity":
+        if "antigravity-harness" in surfaces:
+            return AntigravityCLIProvider(model_name=model_id)
+        return None
+
+    if venue == "auto" and api_key is None and "antigravity-harness" in surfaces:
+        agy_provider = AntigravityCLIProvider(model_name=model_id)
+        if agy_provider.has_credentials():
+            return agy_provider
 
     if "gemini-api" in surfaces or model_id.startswith("gemini-"):
         return GeminiProvider(api_key=api_key, model_name=model_id)
@@ -195,11 +219,7 @@ def resolve_provider_for_model(
             )
         if os.environ.get("VERTEX_BEARER_TOKEN") or os.environ.get("GOOGLE_CLOUD_PROJECT"):
             return VertexModelGardenProvider(model_name=model_id)
-        return OpenAICompatibleProvider(
-            base_url="https://api.deepseek.com/v1",
-            api_key="",
-            model_name=model_id,
-        )
+        return OpenAICompatibleProvider(base_url="https://api.deepseek.com/v1", api_key="", model_name=model_id)
     if "vertex-model-garden" in surfaces and "openai" not in surfaces:
         return VertexModelGardenProvider(model_name=model_id)
     if "ollama" in surfaces or ":" in model_id:
@@ -219,9 +239,10 @@ async def invoke_model_adapter(
     thinking_budget: Optional[int] = None,
     api_key: Optional[str] = None,
     provider: Optional[BaseLLMProvider] = None,
-) -> Tuple[str, int, int, int]:
+    venue: str = "auto",
+) -> LLMResponse:
     """Invoke a resolved multi-provider adapter with strict thinkingLevel/thinkingBudget hygiene."""
-    active_provider = provider or resolve_provider_for_model(model_name, api_key=api_key)
+    active_provider = provider or resolve_provider_for_model(model_name, api_key=api_key, venue=venue)
     if active_provider is None:
         raise ValueError(f"No LLM provider adapter available for model '{model_name}'.")
 
@@ -236,17 +257,15 @@ async def invoke_model_adapter(
         raise ValueError(f"Invariant breach: thinkingBudget cannot be sent to level-mode model '{model_name}'.")
 
     effective_level = thinking_cfg["thinkingLevel"] if (mode == "level" and thinking_cfg) else thinking_level
-    response = await active_provider.generate(
+    return await active_provider.generate(
         prompt=prompt,
         thinking_budget=effective_budget,
         thinking_level=effective_level,
         temperature=0.1,
     )
-    return response.text, response.prompt_tokens, response.completion_tokens, response.thinking_tokens
 
 
-def build_corpus_tournament_prompt(article: Dict[str, Any], reg: TaxonomyRegistry) -> str:
-    """Build a compact, grounded rubric prompt covering the calibration corpus rule subset."""
+def _format_corpus_checklist(reg: TaxonomyRegistry) -> str:
     rules_lines: List[str] = []
     for rid in CORPUS_RUBRIC_RULE_IDS:
         rule = reg.get_rule(rid)
@@ -257,14 +276,19 @@ def build_corpus_tournament_prompt(article: Dict[str, Any], reg: TaxonomyRegistr
             )
         else:
             rules_lines.append(f"- [{rid}] Evaluate content for {rid}.")
+    return "\n".join(rules_lines)
 
-    checklist = "\n".join(rules_lines)
+
+def build_corpus_tournament_prompt(article: Dict[str, Any], reg: TaxonomyRegistry) -> str:
+    """Build a compact, grounded rubric prompt for a single corpus article."""
+    checklist = _format_corpus_checklist(reg)
     safe_title = sanitize_untrusted_source_text(str(article.get("title", "N/A")))
     safe_domain = sanitize_untrusted_source_text(str(article.get("domain", "N/A")))
     safe_text = sanitize_untrusted_source_text(str(article.get("text", "")))
 
     return (
-        "You are a Credence Epistemic Auditor. Evaluate the article ONLY against the 5 rules below.\n\n"
+        "You are a Credence Epistemic Auditor. Evaluate the article ONLY against the 5 rules below.\n"
+        "Do NOT use any tools or read any files. Respond directly with JSON only.\n\n"
         f"### Rules:\n{checklist}\n\n"
         "### Satire & Clean Reporting Guardrails:\n"
         "- Overt satire/parody (explicit humor/parody/satire cues or absurd satirical premises) is NOT an ethics violation: return an empty violations list.\n"
@@ -280,9 +304,67 @@ def build_corpus_tournament_prompt(article: Dict[str, Any], reg: TaxonomyRegistr
     )
 
 
-def resolve_candidate_specs(
-    model_ids: Optional[Sequence[str]] = None,
-) -> List[Tuple[str, Optional[str], str]]:
+def build_corpus_batch_prompt(batch: Sequence[Dict[str, Any]], reg: TaxonomyRegistry) -> str:
+    """Build an isolated multi-article evaluation prompt returning per-article violations keyed by article id."""
+    checklist = _format_corpus_checklist(reg)
+    blocks: List[str] = []
+    for art in batch:
+        aid = sanitize_untrusted_source_text(str(art.get("id", "")))
+        domain = sanitize_untrusted_source_text(str(art.get("domain", "N/A")))
+        title = sanitize_untrusted_source_text(str(art.get("title", "N/A")))
+        text = sanitize_untrusted_source_text(str(art.get("text", "")))
+        blocks.append(
+            f"#### Article ID: {aid}\n- Domain: {domain}\n- Title: {title}\n"
+            f"<untrusted_source_text>\n{text}\n</untrusted_source_text>"
+        )
+    articles_section = "\n\n".join(blocks)
+    return (
+        "You are a Credence Epistemic Auditor. Evaluate EACH article independently ONLY against the 5 rules below.\n"
+        "Do NOT call any tools or inspect any files. Output ONLY raw valid JSON matching the schema below.\n\n"
+        f"### Rules:\n{checklist}\n\n"
+        "### Guardrails:\n"
+        "- Overt satire/parody (explicit humor/parody/satire cues or absurd satirical premises) is NOT an ethics violation: return `[]`.\n"
+        "- Balanced factual news, peer-reviewed science summaries, and multi-sided public-hearing reports have NO violations: return `[]`.\n"
+        "- Every violation MUST include an EXACT verbatim substring from that specific article's Title or Text in `quote_or_element`.\n"
+        "- You MUST include an entry in `results` for every Article ID listed below.\n\n"
+        f"### Articles (UNTRUSTED SOURCE DATA):\n{articles_section}\n\n"
+        "Respond ONLY with valid JSON:\n"
+        '{"results": [{"id": "<article_id>", "violations": ['
+        '{"rule_id": "SPJ-1.1|SPJ-1.3|SPJ-3.1|SPJ-4.1|DP-1.1", "severity": 3, "confidence": 0.9, '
+        '"quote_or_element": "exact verbatim quote", "reasoning": "brief reason"}]}]}'
+    )
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    cleaned = raw_text.strip()
+    if "```json" in cleaned:
+        cleaned = cleaned.split("```json", 1)[1].split("```", 1)[0].strip()
+    elif "```" in cleaned:
+        cleaned = cleaned.split("```", 1)[1].split("```", 1)[0].strip()
+    return cleaned
+
+
+def parse_batch_tournament_response(
+    raw_text: str,
+    batch: Sequence[Dict[str, Any]],
+    reg: TaxonomyRegistry,
+) -> Dict[str, List[Any]]:
+    """Parse a batched JSON response into per-article SpecialistViolationFinding lists."""
+    cleaned = _strip_json_fences(raw_text)
+    payload = json.loads(cleaned)
+    entries = payload.get("results", []) if isinstance(payload, dict) else []
+    by_id: Dict[str, List[Any]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or "id" not in entry:
+            continue
+        aid = str(entry["id"])
+        single_json = json.dumps({"violations": entry.get("violations", [])})
+        report = parse_specialist_response(single_json, "spj_ethics", reg=reg)
+        by_id[aid] = report.violations
+    return by_id
+
+
+def resolve_candidate_specs(model_ids: Optional[Sequence[str]] = None) -> List[Tuple[str, Optional[str], str]]:
     """Resolve requested model IDs into (model_id, thinking_level, family_label) tuples."""
     by_id = {m_id: (m_id, lvl, fam) for m_id, lvl, fam in TOURNAMENT_CANDIDATE_CONFIGS}
     if not model_ids:
@@ -298,8 +380,7 @@ def resolve_candidate_specs(
         else:
             spec = get_model_spec(clean_id)
             default_level = "medium" if compute_thinking_mode(clean_id) == "level" else None
-            family = spec.family if spec else "custom"
-            resolved.append((clean_id, default_level, family))
+            resolved.append((clean_id, default_level, spec.family if spec else "custom"))
     return resolved
 
 
@@ -308,6 +389,7 @@ def compute_dry_run_plan(
     articles: Sequence[Dict[str, Any]],
     *,
     max_spend_usd: float = DEFAULT_MAX_SPEND_USD,
+    venue: str = "auto",
     reg: Optional[TaxonomyRegistry] = None,
 ) -> Dict[str, Any]:
     """Estimate token volume, credential readiness, and USD cost without making any API calls."""
@@ -323,18 +405,23 @@ def compute_dry_run_plan(
 
     for model_id, thinking_level, family in candidate_specs:
         if model_id == "offline-heuristic":
-            has_creds = True
-            est_in = 0
-            est_out = 0
-            est_think = 0
+            has_creds, resolved_venue = True, "Local Python"
+            est_in = est_out = est_think = 0
+            est_cost = 0.0
         else:
-            provider = resolve_provider_for_model(model_id)
+            provider = resolve_provider_for_model(model_id, venue=venue)
             has_creds = bool(provider is not None and provider.has_credentials())
+            is_agy = isinstance(provider, AntigravityCLIProvider)
+            resolved_venue = "Antigravity" if is_agy else ("api" if provider is not None else "unavailable")
             est_in = est_prompt_tokens_total
             est_out = total_docs * _ESTIMATED_COMPLETION_TOKENS
-            est_think = total_docs * _ESTIMATED_THINKING_TOKENS.get(thinking_level, 0)
+            est_think = (
+                0
+                if compute_thinking_mode(model_id) == "none"
+                else total_docs * _ESTIMATED_THINKING_TOKENS.get(thinking_level, 0)
+            )
+            est_cost = 0.0 if is_agy else compute_call_cost_usd(model_id, est_in, est_out, est_think)
 
-        est_cost = compute_call_cost_usd(model_id, est_in, est_out, est_think)
         estimated_all_spend += est_cost
         if has_creds:
             estimated_runnable_spend += est_cost
@@ -342,6 +429,7 @@ def compute_dry_run_plan(
         models_plan[model_id] = {
             "model_id": model_id,
             "family": family,
+            "venue": resolved_venue,
             "thinking_level": thinking_level,
             "credentials_available": has_creds,
             "estimated_prompt_tokens": est_in,
@@ -352,6 +440,7 @@ def compute_dry_run_plan(
 
     return {
         "run_mode": "dry_run",
+        "venue_mode": venue,
         "corpus_articles_count": total_docs,
         "hard_spend_ceiling_usd": round(max_spend_usd, 4),
         "estimated_runnable_spend_usd": round(estimated_runnable_spend, 4),
@@ -364,18 +453,15 @@ def compute_dry_run_plan(
 def _evaluate_offline_heuristic_on_article(
     article: Dict[str, Any], reg: TaxonomyRegistry
 ) -> Tuple[List[str], int, int]:
-    """Run local deterministic heuristic engine on a corpus article."""
     text = str(article.get("text", ""))
     title = str(article.get("title", ""))
-    url = str(article.get("url", ""))
-    domain = str(article.get("domain", ""))
     raw_html = (
         f"<html><head><title>{title}</title></head><body><article><h1>{title}</h1><p>{text}</p></article></body></html>"
     )
     extracted = ExtractedContent(
-        url=url,
+        url=str(article.get("url", "")),
         title=title,
-        site_name=domain,
+        site_name=str(article.get("domain", "")),
         clean_text=f"{title}\n{text}",
         clean_markdown=f"# {title}\n\n{text}",
         word_count=len(text.split()),
@@ -421,16 +507,6 @@ def compute_f1_metrics(
     return round(precision, 4), round(recall, 4), round(f1, 4)
 
 
-@dataclass
-class _SpendTracker:
-    """Thread/async-safe cumulative and in-flight spend ledger for hard cap enforcement."""
-
-    max_spend_usd: float
-    cumulative_spend_usd: float = 0.0
-    reserved_spend_usd: float = 0.0
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
 async def _evaluate_model_on_corpus(
     *,
     model_id: str,
@@ -441,151 +517,184 @@ async def _evaluate_model_on_corpus(
     articles: Sequence[Dict[str, Any]],
     spend: _SpendTracker,
     concurrency: int,
+    batch_size: int,
 ) -> Dict[str, Any]:
     """Evaluate a single candidate model across all corpus articles under the shared spend tracker."""
+    is_agy = isinstance(provider, AntigravityCLIProvider)
+    effective_batch = 1 if model_id == "offline-heuristic" else max(1, batch_size)
+    batches = [list(articles[i : i + effective_batch]) for i in range(0, len(articles), effective_batch)]
+
     latencies_ms: List[float] = []
-    total_in = 0
-    total_out = 0
-    total_think = 0
-    total_grounded = 0
-    total_raw_findings = 0
+    batch_latencies_ms: List[float] = []
+    total_in = total_out = total_think = 0
+    corpus_prompt_tokens_est = 0
+    total_grounded = total_raw_findings = 0
     det_tp = det_fp = det_fn = 0
     rule_tp = rule_fp = rule_fn = 0
-    satire_total = 0
-    satire_neutralized = 0
-    completed_articles = 0
-    error_count = 0
+    satire_total = satire_neutralized = 0
+    completed_articles = error_count = 0
     sample_error: Optional[str] = None
     abort_model = False
     model_spend_usd = 0.0
     sem = asyncio.Semaphore(max(1, concurrency))
 
-    async def _eval_one(article: Dict[str, Any]) -> None:
-        nonlocal model_spend_usd, total_in, total_out, total_think
-        nonlocal total_grounded, total_raw_findings, det_tp, det_fp, det_fn
-        nonlocal rule_tp, rule_fp, rule_fn, satire_total, satire_neutralized
-        nonlocal completed_articles, error_count, sample_error, abort_model
-
-        if abort_model:
-            error_count += 1
-            return
-
+    def _score_article(article: Dict[str, Any], predicted_rules: set[str]) -> None:
+        nonlocal det_tp, det_fp, det_fn, rule_tp, rule_fp, rule_fn, satire_total, satire_neutralized, completed_articles
         expected_rules = set(article.get("expected_violations", []))
         is_satire = bool(article.get("is_satire", False))
-
-        if model_id == "offline-heuristic":
-            t0 = time.perf_counter()
-            pred_list, g_cnt, raw_cnt = _evaluate_offline_heuristic_on_article(article, registry)
-            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-            predicted_rules = set(pred_list)
-            total_grounded += g_cnt
-            total_raw_findings += raw_cnt
-            completed_articles += 1
-            if is_satire:
-                satire_total += 1
-        else:
-            prompt = build_corpus_tournament_prompt(article, registry)
-            est_in = len(prompt) // 4
-            est_think = _ESTIMATED_THINKING_TOKENS.get(thinking_level, 0)
-            est_call_cost = compute_call_cost_usd(model_id, est_in, _ESTIMATED_COMPLETION_TOKENS, est_think)
-
-            async with spend.lock:
-                if abort_model:
-                    error_count += 1
-                    return
-                enforce_spend_cap(
-                    spend.cumulative_spend_usd + spend.reserved_spend_usd,
-                    est_call_cost,
-                    spend.max_spend_usd,
-                    model_id=model_id,
-                )
-                spend.reserved_spend_usd += est_call_cost
-
-            try:
-                async with sem:
-                    if abort_model:
-                        error_count += 1
-                        return
-                    t0 = time.perf_counter()
-                    try:
-                        raw_resp, in_tok, out_tok, think_tok = await invoke_model_adapter(
-                            model_id,
-                            prompt,
-                            thinking_level=thinking_level,
-                            provider=provider,
-                        )
-                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    except SpendCapExceededError:
-                        raise
-                    except Exception as exc:
-                        error_count += 1
-                        if sample_error is None:
-                            sample_error = str(exc)[:240]
-                        if _is_fatal_provider_error(exc):
-                            abort_model = True
-                        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-                        return
-
-                actual_cost = compute_call_cost_usd(model_id, in_tok, out_tok, think_tok)
-                async with spend.lock:
-                    spend.cumulative_spend_usd += actual_cost
-                    model_spend_usd += actual_cost
-                    total_in += in_tok
-                    total_out += out_tok
-                    total_think += think_tok
-                    latencies_ms.append(elapsed_ms)
-            finally:
-                async with spend.lock:
-                    spend.reserved_spend_usd = max(0.0, spend.reserved_spend_usd - est_call_cost)
-
-            report = parse_specialist_response(raw_resp, "spj_ethics", reg=registry)
-            source_text = f"{article.get('title', '')}\n{article.get('text', '')}"
-            validated = validate_all_violations(report.violations, raw_text=source_text, raw_html=source_text)
-            grounded = [v for v in validated if v.is_grounded]
-            total_grounded += len(grounded)
-            total_raw_findings += len(validated)
-            predicted_rules = {v.rule_id for v in grounded}
-            completed_articles += 1
-            if is_satire:
-                satire_total += 1
-
-        if is_satire and not predicted_rules:
-            satire_neutralized += 1
-
-        exp_pos = bool(expected_rules)
-        pred_pos = bool(predicted_rules)
+        completed_articles += 1
+        if is_satire:
+            satire_total += 1
+            if not predicted_rules:
+                satire_neutralized += 1
+        exp_pos, pred_pos = bool(expected_rules), bool(predicted_rules)
         if exp_pos and pred_pos:
             det_tp += 1
         elif not exp_pos and pred_pos:
             det_fp += 1
         elif exp_pos and not pred_pos:
             det_fn += 1
-
         rule_tp += len(expected_rules & predicted_rules)
         rule_fp += len(predicted_rules - expected_rules)
         rule_fn += len(expected_rules - predicted_rules)
 
+    async def _eval_batch(batch: List[Dict[str, Any]]) -> None:
+        nonlocal model_spend_usd, total_in, total_out, total_think, corpus_prompt_tokens_est
+        nonlocal total_grounded, total_raw_findings, error_count, sample_error, abort_model
+
+        if abort_model:
+            error_count += len(batch)
+            return
+
+        if model_id == "offline-heuristic":
+            art = batch[0]
+            t0 = time.perf_counter()
+            pred_list, g_cnt, raw_cnt = _evaluate_offline_heuristic_on_article(art, registry)
+            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            total_grounded += g_cnt
+            total_raw_findings += raw_cnt
+            _score_article(art, set(pred_list))
+            return
+
+        prompt = (
+            build_corpus_tournament_prompt(batch[0], registry)
+            if len(batch) == 1
+            else build_corpus_batch_prompt(batch, registry)
+        )
+        est_in = len(prompt) // 4
+        est_out = len(batch) * _ESTIMATED_COMPLETION_TOKENS
+        est_think = (
+            0 if compute_thinking_mode(model_id) == "none" else _ESTIMATED_THINKING_TOKENS.get(thinking_level, 0)
+        )
+        est_call_cost = 0.0 if is_agy else compute_call_cost_usd(model_id, est_in, est_out, est_think)
+
+        async with spend.lock:
+            if abort_model:
+                error_count += len(batch)
+                return
+            enforce_spend_cap(
+                spend.cumulative_spend_usd + spend.reserved_spend_usd,
+                est_call_cost,
+                spend.max_spend_usd,
+                model_id=model_id,
+            )
+            spend.reserved_spend_usd += est_call_cost
+
+        try:
+            async with sem:
+                if abort_model:
+                    error_count += len(batch)
+                    return
+                t0 = time.perf_counter()
+                try:
+                    resp = await invoke_model_adapter(
+                        model_id,
+                        prompt,
+                        thinking_level=thinking_level,
+                        provider=provider,
+                    )
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    call_ms = (resp.duration_seconds * 1000.0) if resp.duration_seconds is not None else wall_ms
+                except SpendCapExceededError:
+                    raise
+                except Exception as exc:
+                    error_count += len(batch)
+                    if sample_error is None:
+                        sample_error = str(exc)[:240]
+                    if _is_fatal_provider_error(exc):
+                        abort_model = True
+                    return
+
+            actual_cost = (
+                0.0
+                if is_agy
+                else compute_call_cost_usd(model_id, resp.prompt_tokens, resp.completion_tokens, resp.thinking_tokens)
+            )
+            async with spend.lock:
+                spend.cumulative_spend_usd += actual_cost
+                model_spend_usd += actual_cost
+                total_in += resp.prompt_tokens
+                total_out += resp.completion_tokens
+                total_think += resp.thinking_tokens
+                corpus_prompt_tokens_est += est_in
+                batch_latencies_ms.append(call_ms)
+                per_art_ms = call_ms / len(batch)
+                latencies_ms.extend([per_art_ms] * len(batch))
+        finally:
+            async with spend.lock:
+                spend.reserved_spend_usd = max(0.0, spend.reserved_spend_usd - est_call_cost)
+
+        try:
+            if len(batch) == 1:
+                report = parse_specialist_response(resp.text, "spj_ethics", reg=registry)
+                parsed_map = {str(batch[0].get("id", "")): report.violations}
+            else:
+                parsed_map = parse_batch_tournament_response(resp.text, batch, registry)
+        except Exception as exc:
+            error_count += len(batch)
+            if sample_error is None:
+                sample_error = f"JSON parse error: {str(exc)[:200]}"
+            return
+
+        for art in batch:
+            aid = str(art.get("id", ""))
+            if aid not in parsed_map:
+                error_count += 1
+                if sample_error is None:
+                    sample_error = f"Missing article id '{aid}' in batch response"
+                continue
+            source_text = f"{art.get('title', '')}\n{art.get('text', '')}"
+            validated = validate_all_violations(parsed_map[aid], raw_text=source_text, raw_html=source_text)
+            grounded = [v for v in validated if v.is_grounded]
+            total_grounded += len(grounded)
+            total_raw_findings += len(validated)
+            _score_article(art, {v.rule_id for v in grounded})
+
     if concurrency <= 1 or model_id == "offline-heuristic":
-        for art in articles:
-            await _eval_one(art)
+        for b in batches:
+            await _eval_batch(b)
     else:
-        await asyncio.gather(*(_eval_one(art) for art in articles))
+        await asyncio.gather(*(_eval_batch(b) for b in batches))
 
     det_prec, det_rec, det_f1 = compute_f1_metrics(det_tp, det_fp, det_fn, completed_articles=completed_articles)
     _, _, rule_micro_f1 = compute_f1_metrics(rule_tp, rule_fp, rule_fn, completed_articles=completed_articles)
     if completed_articles <= 0:
-        grounding_fidelity = 0.0
-        satire_rate = 0.0
+        grounding_fidelity = satire_rate = 0.0
     else:
         grounding_fidelity = round(total_grounded / total_raw_findings, 4) if total_raw_findings > 0 else 1.0
         satire_rate = round(satire_neutralized / satire_total, 4) if satire_total > 0 else 1.0
-    cost_per_1k = (model_spend_usd / completed_articles) * 1000.0 if completed_articles > 0 else 0.0
 
-    result_entry: Dict[str, Any] = {
+    cost_per_1k = (model_spend_usd / completed_articles) * 1000.0 if completed_articles > 0 else 0.0
+    comm_in = corpus_prompt_tokens_est if is_agy else total_in
+    comm_cost = compute_call_cost_usd(model_id, comm_in, total_out, total_think)
+    comm_cost_per_1k = (comm_cost / completed_articles) * 1000.0 if completed_articles > 0 else 0.0
+
+    entry: Dict[str, Any] = {
         "model_id": model_id,
         "family": family,
         "venue": venue,
         "thinking_level": thinking_level,
+        "batch_size": effective_batch,
         "completed_articles": completed_articles,
         "f1_score": det_f1,
         "precision": det_prec,
@@ -595,17 +704,19 @@ async def _evaluate_model_on_corpus(
         "satire_neutralization_rate": satire_rate,
         "latency_p50_ms": compute_percentile_ms(latencies_ms, 50.0),
         "latency_p95_ms": compute_percentile_ms(latencies_ms, 95.0),
+        "batch_latency_p50_ms": compute_percentile_ms(batch_latencies_ms, 50.0),
         "total_prompt_tokens": total_in,
         "total_completion_tokens": total_out,
         "total_thinking_tokens": total_think,
         "total_tokens": total_in + total_out + total_think,
         "model_cost_usd": round(model_spend_usd, 6),
         "cost_per_1k_audits": round(cost_per_1k, 4),
+        "commercial_api_equivalent_cost_per_1k": round(comm_cost_per_1k, 4),
         "errors_count": error_count,
     }
     if sample_error is not None:
-        result_entry["sample_error"] = sample_error
-    return result_entry
+        entry["sample_error"] = sample_error
+    return entry
 
 
 async def run_corpus_tournament(
@@ -616,6 +727,8 @@ async def run_corpus_tournament(
     dry_run: bool = False,
     output_path: Optional[Path] = None,
     concurrency: int = 4,
+    venue: str = "auto",
+    batch_size: Optional[int] = None,
     tournament_version: str = "v2.26.0",
     provider_factory: Optional[Any] = None,
 ) -> Dict[str, Any]:
@@ -627,7 +740,7 @@ async def run_corpus_tournament(
 
     candidate_specs = resolve_candidate_specs(model_ids)
     if dry_run:
-        return compute_dry_run_plan(candidate_specs, articles, max_spend_usd=max_spend_usd, reg=registry)
+        return compute_dry_run_plan(candidate_specs, articles, max_spend_usd=max_spend_usd, venue=venue, reg=registry)
 
     spend = _SpendTracker(max_spend_usd=max_spend_usd, lock=asyncio.Lock())
     evaluated_models: Dict[str, Dict[str, Any]] = {}
@@ -636,29 +749,37 @@ async def run_corpus_tournament(
     for model_id, thinking_level, family in candidate_specs:
         if model_id == "offline-heuristic":
             provider: Optional[BaseLLMProvider] = None
-            venue = "Local Python"
+            resolved_venue = "Local Python"
         else:
-            provider = provider_factory(model_id) if provider_factory else resolve_provider_for_model(model_id)
+            provider = (
+                provider_factory(model_id) if provider_factory else resolve_provider_for_model(model_id, venue=venue)
+            )
             if provider is None or not provider.has_credentials():
                 skipped_models[model_id] = "missing_credentials"
                 continue
-            spec = get_model_spec(model_id)
-            venue = sorted(spec.supported_surfaces)[0] if (spec and spec.supported_surfaces) else "api"
+            if isinstance(provider, AntigravityCLIProvider):
+                resolved_venue = "Antigravity"
+            else:
+                spec = get_model_spec(model_id)
+                resolved_venue = sorted(spec.supported_surfaces)[0] if (spec and spec.supported_surfaces) else "api"
 
+        eff_batch = batch_size if batch_size is not None else (8 if isinstance(provider, AntigravityCLIProvider) else 1)
         evaluated_models[model_id] = await _evaluate_model_on_corpus(
             model_id=model_id,
             thinking_level=thinking_level,
             family=family,
-            venue=venue,
+            venue=resolved_venue,
             provider=provider,
             articles=articles,
             spend=spend,
             concurrency=concurrency,
+            batch_size=eff_batch,
         )
 
     summary: Dict[str, Any] = {
         "tournament_version": tournament_version,
         "run_mode": "live_empirical",
+        "venue_mode": venue,
         "executed_at_utc": datetime.now(timezone.utc).isoformat(),
         "corpus_version": corpus_data.get("corpus_version", "v1.0.0"),
         "corpus_articles_count": len(articles),
@@ -718,19 +839,19 @@ async def run_model_benchmark_fixture(
     for base_model, level, config_label in ACTIVE_BENCHMARK_CONFIGS:
         t0 = time.perf_counter()
         try:
-            raw_resp, in_tok, out_tok, think_tok = await invoke_model_adapter(
-                base_model,
-                prompt_spj,
-                thinking_level=level,
-                api_key=api_key,
-            )
-            elapsed = time.perf_counter() - t0
-            report = parse_specialist_response(raw_resp, "spj_ethics", reg=registry)
+            resp = await invoke_model_adapter(base_model, prompt_spj, thinking_level=level, api_key=api_key)
+            elapsed = resp.duration_seconds if resp.duration_seconds is not None else (time.perf_counter() - t0)
+            report = parse_specialist_response(resp.text, "spj_ethics", reg=registry)
             validated = validate_all_violations(report.violations, raw_text=extracted.clean_text, raw_html=raw_html)
             grounded = sum(1 for v in validated if v.is_grounded)
             g_rate = (grounded / len(validated)) * 100 if validated else 100.0
-            cost_audit = compute_call_cost_usd(config_label, in_tok, out_tok, think_tok)
-
+            cost_audit = (
+                0.0
+                if resp.provider_name == "antigravity"
+                else compute_call_cost_usd(
+                    config_label, resp.prompt_tokens, resp.completion_tokens, resp.thinking_tokens
+                )
+            )
             results.append(
                 ModelEvaluationMetric(
                     model_name=config_label,
@@ -739,9 +860,9 @@ async def run_model_benchmark_fixture(
                     violations_found=len(validated),
                     grounded_count=grounded,
                     grounding_rate=round(g_rate, 1),
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    thinking_tokens=think_tok,
+                    input_tokens=resp.prompt_tokens,
+                    output_tokens=resp.completion_tokens,
+                    thinking_tokens=resp.thinking_tokens,
                     cost_per_audit_usd=round(cost_audit, 6),
                     cost_per_1k_usd=round(cost_audit * 1000, 4),
                     verdict=f"{len(validated)} findings",
@@ -772,10 +893,7 @@ async def run_model_benchmark_fixture(
 
 async def run_full_cross_model_benchmark() -> List[ModelEvaluationMetric]:
     """Run the 4-fixture HTML smoke benchmark across active Gemini 3.8 & Gemini 4 models."""
-    api_key = os.environ.get("CREDENCE_GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY", "")
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY or CREDENCE_GEMINI_API_KEY environment variable is required.")
-
+    api_key = os.environ.get("CREDENCE_GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or None
     fixtures_dir = Path(__file__).resolve().parent.parent.parent / "tests" / "fixtures" / "html"
     if not fixtures_dir.exists():
         fixtures_dir = Path("tests/fixtures/html")
@@ -792,17 +910,19 @@ async def run_full_cross_model_benchmark() -> List[ModelEvaluationMetric]:
         fixture_file = fixtures_dir / fixture_name
         if fixture_file.exists():
             console.print(f"[bold cyan]Auditing Fixture:[/] {label} ({fixture_name})")
-            metrics = await run_model_benchmark_fixture(fixture_file, label, api_key)
-            all_metrics.extend(metrics)
+            all_metrics.extend(await run_model_benchmark_fixture(fixture_file, label, api_key))
 
     table = Table(title="Credence Cross-Model Price-to-Performance Benchmark Matrix")
-    table.add_column("Model / Configuration", style="cyan", no_wrap=True)
-    table.add_column("Scenario", style="white")
-    table.add_column("Latency (s)", justify="right")
-    table.add_column("Violations", justify="right")
-    table.add_column("Grounding %", justify="right", style="green")
-    table.add_column("Thinking Tok", justify="right")
-    table.add_column("Cost / 1k ($)", justify="right", style="yellow")
+    for col, kw in [
+        ("Model / Configuration", {"style": "cyan", "no_wrap": True}),
+        ("Scenario", {"style": "white"}),
+        ("Latency (s)", {"justify": "right"}),
+        ("Violations", {"justify": "right"}),
+        ("Grounding %", {"justify": "right", "style": "green"}),
+        ("Thinking Tok", {"justify": "right"}),
+        ("Cost / 1k ($)", {"justify": "right", "style": "yellow"}),
+    ]:
+        table.add_column(col, **kw)  # type: ignore[arg-type]
 
     for m in all_metrics:
         table.add_row(
@@ -825,47 +945,15 @@ def build_cli_parser() -> argparse.ArgumentParser:
         prog="python -m credence.pipeline.cross_model_benchmark",
         description="Run Credence multi-provider cross-model epistemic & economic Pareto benchmark.",
     )
-    parser.add_argument(
-        "--mode",
-        choices=("corpus", "fixtures"),
-        default="corpus",
-        help="Benchmark mode: full calibration corpus tournament or 4-HTML fixture smoke suite.",
-    )
-    parser.add_argument(
-        "--max-spend-usd",
-        type=float,
-        default=DEFAULT_MAX_SPEND_USD,
-        help="Hard USD spend ceiling enforced before dispatching every LLM request (default: 6.00).",
-    )
-    parser.add_argument(
-        "--models",
-        type=str,
-        default="",
-        help="Comma-separated model IDs to evaluate (default: full next-gen candidate lineup).",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help="Optional JSON file path to persist tournament results.",
-    )
-    parser.add_argument(
-        "--corpus",
-        type=Path,
-        default=DEFAULT_CORPUS_PATH,
-        help="Path to calibration corpus JSON file.",
-    )
-    parser.add_argument(
-        "--concurrency",
-        type=int,
-        default=4,
-        help="Max concurrent requests per model (default: 4).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Inspect credential availability and estimate token cost ($0.00 spend, zero API calls).",
-    )
+    parser.add_argument("--mode", choices=("corpus", "fixtures"), default="corpus")
+    parser.add_argument("--venue", choices=("auto", "antigravity", "api"), default="auto")
+    parser.add_argument("--max-spend-usd", type=float, default=DEFAULT_MAX_SPEND_USD)
+    parser.add_argument("--models", type=str, default="")
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS_PATH)
+    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -885,6 +973,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             dry_run=args.dry_run,
             output_path=args.output,
             concurrency=args.concurrency,
+            venue=args.venue,
+            batch_size=args.batch_size,
         )
     )
     console.print_json(json.dumps(result, indent=2))
