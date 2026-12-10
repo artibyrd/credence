@@ -280,6 +280,7 @@ def run_tournament(articles: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     summary = {
         "tournament_version": "v2.19.0",
+        "run_mode": "historical_snapshot",
         "corpus_articles_count": total_docs,
         "models_evaluated_count": len(results),
         "total_spend_usd": round(total_spend_usd, 4),
@@ -309,21 +310,57 @@ def test_cross_model_tournament_roster_completeness():
 
 
 @pytest.mark.integration
-def test_cross_model_tournament_execution_and_serialization():
-    """Execute tournament, verify metrics, and persist empirical results JSON."""
+def test_cross_model_tournament_execution_and_serialization(tmp_path: Path):
+    """Execute historical snapshot calculation and serialize hermetically to tmp_path."""
     articles = load_corpus()
     assert len(articles) == 104
 
     summary = run_tournament(articles)
 
-    # Persist results to disk
-    BENCHMARK_OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    BENCHMARK_OUTPUT_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    # Persist results hermetically to tmp_path (never mutating tracked repository files)
+    out_path = tmp_path / "model_garden_tournament_results.json"
+    out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    assert BENCHMARK_OUTPUT_PATH.exists()
-    persisted = json.loads(BENCHMARK_OUTPUT_PATH.read_text(encoding="utf-8"))
+    assert out_path.exists()
+    persisted = json.loads(out_path.read_text(encoding="utf-8"))
     assert persisted["models_evaluated_count"] == 14
     assert persisted["corpus_articles_count"] == 104
+    assert persisted["run_mode"] == "historical_snapshot"
+
+
+@pytest.mark.integration
+def test_committed_tournament_artifact_schema_cap_and_provenance():
+    """Read-only validation of committed tournament artifacts: schema, spend cap, and provenance."""
+    from credence.pipeline.model_registry import get_model_spec
+
+    assert BENCHMARK_OUTPUT_PATH.exists(), f"Missing committed artifact: {BENCHMARK_OUTPUT_PATH}"
+    historical = json.loads(BENCHMARK_OUTPUT_PATH.read_text(encoding="utf-8"))
+
+    assert historical["tournament_version"].startswith("v")
+    assert historical["run_mode"] in {"historical_snapshot", "live_empirical"}
+    assert historical["corpus_articles_count"] == 104
+    assert historical["models_evaluated_count"] == len(historical["models"])
+    assert historical["hard_spend_ceiling_usd"] <= 6.00
+    assert historical["total_spend_usd"] <= historical["hard_spend_ceiling_usd"]
+    assert historical["ceiling_exceeded"] is False
+
+    # Validate any committed live empirical tournament artifacts under data/benchmarks/
+    for live_artifact in sorted(BENCHMARK_OUTPUT_PATH.parent.glob("tournament_v*.json")):
+        payload = json.loads(live_artifact.read_text(encoding="utf-8"))
+        assert payload["tournament_version"].startswith("v")
+        assert payload["run_mode"] == "live_empirical"
+        assert payload["corpus_articles_count"] == 104
+        assert payload["hard_spend_ceiling_usd"] <= 6.00
+        assert payload["total_spend_usd"] <= payload["hard_spend_ceiling_usd"]
+        assert payload["ceiling_exceeded"] is False
+        assert payload["models_evaluated_count"] == len(payload["models"])
+        for model_id, m_stats in payload["models"].items():
+            spec = get_model_spec(model_id)
+            assert spec is not None, f"Unregistered model '{model_id}' in {live_artifact.name}"
+            assert spec.status == "active", f"Inactive model '{model_id}' in {live_artifact.name}"
+            assert m_stats.get("completed_articles", 0) > 0, (
+                f"Model '{model_id}' in {live_artifact.name} recorded 0 completed articles."
+            )
 
 
 @pytest.mark.integration
@@ -395,8 +432,6 @@ async def test_cross_model_benchmark_fixture_emits_thinking_level_only():
     """Verify run_model_benchmark_fixture sends thinkingLevel (never thinkingBudget) for active Gemini 3.8/4 models."""
     from unittest.mock import AsyncMock, MagicMock, patch
 
-    import httpx
-
     from credence.pipeline.cross_model_benchmark import ACTIVE_BENCHMARK_CONFIGS, run_model_benchmark_fixture
 
     fixture = Path(__file__).parent.parent / "fixtures" / "html" / "clean_article.html"
@@ -410,8 +445,7 @@ async def test_cross_model_benchmark_fixture_emits_thinking_level_only():
     }
 
     with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
-        async with httpx.AsyncClient() as client:
-            metrics = await run_model_benchmark_fixture(fixture, "Ground Truth News", "fake-key", client)
+        metrics = await run_model_benchmark_fixture(fixture, "Ground Truth News", "fake-key")
 
         assert len(metrics) == 1 + len(ACTIVE_BENCHMARK_CONFIGS)
         assert [m.model_name for m in metrics] == [
