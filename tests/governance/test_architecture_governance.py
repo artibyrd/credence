@@ -460,3 +460,36 @@ def test_constant_string_sets_alphabetically_sorted() -> None:
         "Unsorted constant string collections found (sort alphabetically, case-insensitive):\n"
         + "\n".join(f"  - {v}" for v in violations)
     )
+
+
+@pytest.mark.unit
+def test_just_release_respects_protected_main_and_topological_tag_order() -> None:
+    """Verify just/release.just never commits directly to protected main and pushes tags topologically."""
+    release_just = REPO_ROOT / "just" / "release.just"
+    text = release_just.read_text(encoding="utf-8")
+
+    release_idx = text.index("release version message:")
+    release_body = text[release_idx:]
+    executed_lines = [
+        line.strip()
+        for line in release_body.splitlines()
+        if line.strip() and not line.strip().startswith(("echo ", "#"))
+    ]
+
+    assert not any(line.startswith("just commit") for line in executed_lines), (
+        "just/release.just 'release' recipe must not commit directly to branch-protected main; "
+        "run 'just sync-version' on the feature branch PR before merging."
+    )
+    assert not any(line.startswith("just sync-version") for line in executed_lines), (
+        "just/release.just 'release' recipe must verify main is already synced rather than mutating "
+        "last_verified / manifests post-merge on protected main."
+    )
+    assert 'git push origin "v{{version}}"' in release_body, (
+        "just/release.just 'release' recipe must push release tags explicitly."
+    )
+
+    docs_pos = release_body.index('{{_ecosystem_root}}/credence-docs" "{{_ecosystem_root}}/credence-agent"')
+    agent_pos = release_body.index('{{_ecosystem_root}}/credence-agent" "{{_ecosystem_root}}/credence"')
+    assert docs_pos < agent_pos, (
+        "just/release.just must push release tags in topological order: credence-docs -> credence-agent -> credence."
+    )

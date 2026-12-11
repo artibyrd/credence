@@ -172,7 +172,7 @@ pr-merge pr_num="": (preflight "gh") (auth-check "gh")
     set -euo pipefail
     python3 "{{_ecosystem_root}}/credence-agent/scripts/manage_pr.py" merge ${pr_num:+"$pr_num"}
     echo -e "\033[1;32m✅ PR triad merged into main.\033[0m"
-    echo -e "\033[1;36m💡 NEXT STEP: Switch to main ('just branch main'), pull changes ('git pull origin main'), run 'just sync-version <version>', then 'just release <version> <msg>'.\033[0m"
+    echo -e "\033[1;36m💡 NEXT STEP: Switch to main ('just branch main'), pull merged changes across the triad, then run 'just release <version> <msg>' (tags push in topological order without committing directly to protected main).\033[0m"
 
 # Force merge Pull Request triad bypassing check gates (emergency use only)
 [group('vcs: gated')]

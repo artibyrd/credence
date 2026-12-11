@@ -86,6 +86,11 @@ benchmark: (preflight "poetry")
     poetry run credence benchmark
     @echo -e "\033[1;32m✅ Golden 12 benchmark complete.\033[0m"
 
+# Run multi-provider calibration corpus tournament (defaults to local Antigravity CLI at $0.00 spend)
+[group('core: engine')]
+benchmark-tournament extra="": (preflight "poetry")
+    poetry run python -m credence.pipeline.cross_model_benchmark --venue auto --max-spend-usd 6.00 {{extra}}
+
 # Display Epistemic Mesh Leaderboard (quality, subjects, philanthropy, galileo, teams)
 [group('core: engine')]
 leaderboard category="quality": (preflight "poetry")
