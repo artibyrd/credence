@@ -494,3 +494,19 @@ def test_just_release_respects_protected_main_and_topological_tag_order() -> Non
     assert docs_pos < agent_pos, (
         "just/release.just must push release tags in topological order: credence-docs -> credence-agent -> credence."
     )
+
+
+@pytest.mark.unit
+def test_hermetic_unit_env_scrubs_ambient_llm_keys() -> None:
+    """Verify tests/conftest.py scrubs ambient commercial LLM API keys for @pytest.mark.unit runs."""
+    conftest_text = (REPO_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
+    assert "def auto_hermetic_unit_env" in conftest_text
+    for var in (
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+    ):
+        assert var in conftest_text, f"tests/conftest.py must scrub {var} during unit tests"
+        assert os.environ.get(var) is None, f"Ambient {var} leaked into hermetic unit test environment"

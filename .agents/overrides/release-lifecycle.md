@@ -20,7 +20,7 @@ Self-contained Credence release-lifecycle policy. Applies automatically on top o
 ## Extensions
 
 ### 1. 7-Manifest Synchronization & Ed25519 Attestations (`just sync-version`)
-Before staging a release PR or tagging a release, run `just sync-version <X.Y.Z>` (from `credence/`), which atomically synchronizes all 7 ecosystem manifests and re-signs documentation attestations:
+Add the `## [X.Y.Z]` section to `credence-docs/docs/changelog.md` **before** running `just sync-version <X.Y.Z>` so its built-in `test_ecosystem_version_parity` check and Ed25519 attestation signing succeed in one pass. Before staging a release PR or tagging a release, run `just sync-version <X.Y.Z>` (from `credence/`), which atomically synchronizes all 7 ecosystem manifests and re-signs documentation attestations:
 1. `credence/pyproject.toml`
 2. `credence/credence/__init__.py`
 3. `credence-docs/app.js` (`CURRENT_ECOSYSTEM_VERSION`)
