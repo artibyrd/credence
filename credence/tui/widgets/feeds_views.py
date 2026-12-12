@@ -1,6 +1,6 @@
 """Syndicated Feeds and Sentinel Mode rich view formatters for Credence TUI.
 
-Architecture: Modular Rich Text Formatters (<120 LOC) per 500 LOC Ceiling Law.
+Architecture: Modular Rich Text Formatters under the 1,000-LOC anti-god-file safety rail.
 """
 
 from __future__ import annotations

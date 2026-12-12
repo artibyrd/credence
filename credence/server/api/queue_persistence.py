@@ -1,6 +1,6 @@
 """Submission Persistence, Worker Telemetry Updates & Consensus Finalization for Mempool API.
 
-Extracted from queue.py to uphold the 500 LOC Ceiling Law with strict DAG imports.
+Extracted from queue.py to keep modules cohesive under the 1,000-LOC safety rail with strict DAG imports.
 """
 
 from __future__ import annotations

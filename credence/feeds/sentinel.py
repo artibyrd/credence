@@ -3,7 +3,7 @@
 Governed by Invariants:
 - inv-untrusted-ingestion (SSRF & network boundary validation)
 - inv-topic-entropy-defense (Astroturfing & spam demotion)
-- inv-cart-before-horse & 500 LOC Ceiling Law (<180 LOC)
+- inv-cart-before-horse & 1,000-LOC anti-god-file safety rail (~500 LOC soft trigger)
 """
 
 from __future__ import annotations

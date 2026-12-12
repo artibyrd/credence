@@ -1,6 +1,6 @@
 """Open Epistemic Mempool Queue Endpoints & Consensus Aggregation.
 
-Governed by Invariant 1 (500 LOC Ceiling Law), inv-cart-before-horse,
+Governed by the 1,000-LOC anti-god-file safety rail (~500 LOC soft trigger), inv-cart-before-horse,
 inv-verbatim-grounding, inv-byzantine-cartel-resistance, and inv-galileo-rule.
 """
 

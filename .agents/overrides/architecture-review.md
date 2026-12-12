@@ -6,7 +6,7 @@ Self-contained Credence architectural policy. Applies automatically on top of `a
 
 ## Overrides
 
-- **Deep Modules & 1,000-LOC Anti-God-File Safety Rail (D1):** Prefer Ousterhout Deep Modules (rich behavior behind small public seams). Treat `~500 LOC` as a soft *internal* decomposition trigger rather than a rigid ceiling that splinters cohesive logic into shallow public wrappers. A hard Tier 2 safety rail (`test_500_loc_ceiling_invariant`) fails at **1,000 LOC** on `.py` and `.js` source files.
+- **Deep Modules & 1,000-LOC Anti-God-File Safety Rail (D1):** Prefer Ousterhout Deep Modules (rich behavior behind small public seams). Treat `~500 LOC` as a soft *internal* decomposition trigger rather than a rigid ceiling that splinters cohesive logic into shallow public wrappers. A hard Tier 2 safety rail (`test_1000_loc_anti_god_file_safety_rail`) fails at **1,000 LOC** on `.py` and `.js` source files.
 - **Zero-Build Vanilla ES Modules (`inv-zero-build-standards`):** Web surfaces (`credence/web/` and `credence-docs/`) strictly prohibit `npm`, `package.json`, `package-lock.json`, `node_modules`, and JS bundlers. Use native ES Modules with explicit symbol imports (`import { foo } from './submodule.js'` — never rely on `export *` to bind local identifiers), run an automated cross-module unresolved-import static scan across `.js` files whenever decomposing ES modules, and append `?v=${VERSION}` cache-busting query parameters on static CSS/JS tags.
 
 ---

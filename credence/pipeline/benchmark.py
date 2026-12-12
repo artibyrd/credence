@@ -1,6 +1,6 @@
 """Automated Cross-Profile Epistemic Benchmark Suite.
 
-Executes the Golden 12 benchmark fixtures across FREE, BALANCED, and ULTRA
+Executes the synthetic fixture benchmark suite across FREE, BALANCED, and ULTRA
 profiles, computing cross-profile score deltas, confidence differentials, and
 Bayesian consensus convergence (distinct from the N=104 calibration corpus).
 """
@@ -49,8 +49,8 @@ class BenchmarkSuiteResult(BaseModel):
     avg_consensus_score: float
 
 
-# Golden 12 metadata index
-GOLDEN_12_FIXTURES_METADATA = {
+# Synthetic fixture benchmark metadata index
+SYNTHETIC_FIXTURES_METADATA = {
     "clean_article.html": ("Ground Truth News", "Balanced investigative report with citations"),
     "satire_article.html": ("Overt Satire", "Parody news with unmistakable humor tropes"),
     "deceptive_page.html": ("Deceptive UI / Dark Patterns", "Urgency countdowns and forced actions"),
@@ -88,9 +88,6 @@ GOLDEN_12_FIXTURES_METADATA = {
         "Relative vs absolute risk conflation",
     ),
 }
-
-# Backward compatibility alias
-GOLDEN_12_METADATA = GOLDEN_12_FIXTURES_METADATA
 
 
 async def run_single_fixture_benchmark(
@@ -132,7 +129,7 @@ async def run_single_fixture_benchmark(
     consensus_label = verdict.classification if verdict else "UNKNOWN"
     consensus_conf = verdict.confidence if verdict else 0.0
 
-    meta_title, expected_pat = GOLDEN_12_METADATA.get(
+    meta_title, expected_pat = SYNTHETIC_FIXTURES_METADATA.get(
         fixture_path.name, (extracted.title or fixture_path.stem, "General Evaluation")
     )
 
@@ -165,9 +162,9 @@ async def run_epistemic_benchmark(
     fixtures_dir: Optional[Path] = None,
     session: Optional[AsyncSession] = None,
 ) -> BenchmarkSuiteResult:
-    """Execute the complete Golden 12 benchmark suite and compute comparative metrics."""
+    """Execute the complete synthetic fixture benchmark suite and compute comparative metrics."""
     base_dir = resolve_benchmark_fixtures_dir(fixtures_dir)
-    fixture_files = sorted([f for f in base_dir.glob("*.html") if f.name in GOLDEN_12_METADATA])
+    fixture_files = sorted([f for f in base_dir.glob("*.html") if f.name in SYNTHETIC_FIXTURES_METADATA])
 
     results: List[BenchmarkItemResult] = []
     for f in fixture_files:
@@ -192,7 +189,7 @@ async def run_epistemic_benchmark(
 def render_benchmark_table(suite: BenchmarkSuiteResult) -> None:
     """Render a formatted Rich table comparing evaluation across all 3 cost profiles."""
     table = Table(
-        title="[bold]Credence 'Golden 12' Epistemic Benchmark & Multi-Tier Matrix[/bold]",
+        title="[bold]Credence Epistemic Fixture Benchmark & Multi-Tier Matrix[/bold]",
         show_header=True,
         header_style="bold magenta",
     )
@@ -230,7 +227,7 @@ def render_benchmark_table(suite: BenchmarkSuiteResult) -> None:
 async def run_benchmark(
     fixtures_dir: Optional[Path] = None, session: Optional[AsyncSession] = None, *args: Any, **kwargs: Any
 ) -> int:
-    """Execute the Golden 12 benchmark suite and display the Rich comparative matrix."""
+    """Execute the synthetic fixture benchmark suite and display the Rich comparative matrix."""
     suite = await run_epistemic_benchmark(fixtures_dir=fixtures_dir, session=session)
     render_benchmark_table(suite)
     return 0

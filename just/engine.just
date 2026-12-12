@@ -80,11 +80,11 @@ preview-docs port="8081":
 tui: (preflight "poetry")
     poetry run credence tui
 
-# Run the Golden 12 cross-profile evaluation benchmark
+# Run the synthetic fixture cross-profile evaluation benchmark
 [group('core: engine')]
 benchmark: (preflight "poetry")
     poetry run credence benchmark
-    @echo -e "\033[1;32m✅ Golden 12 benchmark complete.\033[0m"
+    @echo -e "\033[1;32m✅ Synthetic fixture benchmark complete.\033[0m"
 
 # Run multi-provider calibration corpus tournament (defaults to local Antigravity CLI at $0.00 spend)
 [group('core: engine')]

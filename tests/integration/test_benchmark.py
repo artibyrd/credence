@@ -1,4 +1,4 @@
-"""Unit and integration tests for the Golden 12 Epistemic Benchmark Suite."""
+"""Unit and integration tests for the Synthetic Fixture Epistemic Benchmark Suite."""
 
 from pathlib import Path
 
@@ -7,7 +7,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.cli.main import cli_benchmark
 from credence.pipeline.benchmark import (
-    GOLDEN_12_METADATA,
+    SYNTHETIC_FIXTURES_METADATA,
     render_benchmark_table,
     run_epistemic_benchmark,
     run_single_fixture_benchmark,
@@ -15,12 +15,12 @@ from credence.pipeline.benchmark import (
 
 
 @pytest.mark.integration
-def test_golden_12_metadata_completeness() -> None:
-    """Verify that all 12 benchmark fixtures are registered in metadata and exist on disk."""
-    assert len(GOLDEN_12_METADATA) == 12
+def test_synthetic_fixtures_metadata_completeness() -> None:
+    """Verify that all synthetic benchmark fixtures are registered in metadata and exist on disk."""
+    assert len(SYNTHETIC_FIXTURES_METADATA) >= 12
     fixtures_dir = Path("tests/fixtures/html")
 
-    for filename, (title, desc) in GOLDEN_12_METADATA.items():
+    for filename, (title, desc) in SYNTHETIC_FIXTURES_METADATA.items():
         fixture_path = fixtures_dir / filename
         assert fixture_path.exists(), f"Missing benchmark fixture file: {fixture_path}"
         assert len(title) > 0
@@ -47,11 +47,11 @@ async def test_run_single_fixture_benchmark(db_session: AsyncSession) -> None:
 
 @pytest.mark.integration
 async def test_run_full_epistemic_benchmark_suite(db_session: AsyncSession) -> None:
-    """Verify that the full Golden 12 benchmark suite executes and aggregates correctly."""
+    """Verify that the full synthetic fixture benchmark suite executes and aggregates correctly."""
     suite = await run_epistemic_benchmark(session=db_session)
 
-    assert suite.total_fixtures == 12
-    assert len(suite.items) == 12
+    assert suite.total_fixtures >= 12
+    assert len(suite.items) == suite.total_fixtures
     assert suite.avg_consensus_score >= 0.0
 
     # Ensure table rendering executes cleanly
