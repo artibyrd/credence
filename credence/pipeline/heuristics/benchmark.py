@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 from pydantic import BaseModel, Field
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from credence import __version__
 from credence.config import HEURISTIC_ENGINE_VERSION, HEURISTIC_MAX_CONFIDENCE_CEILING
 from credence.ingestion.extractor import ExtractedContent, extract_clean_content
 from credence.ingestion.security import is_safe_url
@@ -168,7 +169,7 @@ async def add_sample_to_corpus(
     import httpx
 
     async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-        resp = await client.get(url, headers={"User-Agent": "CredenceBenchmark/2.18.0"})
+        resp = await client.get(url, headers={"User-Agent": f"CredenceBenchmark/{__version__}"})
         resp.raise_for_status()
         raw_html = resp.text
 

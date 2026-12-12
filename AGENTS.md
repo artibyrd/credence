@@ -19,7 +19,6 @@
 - **`inv-4phase-release-learning` — 🌐 4-Phase Release & Lean Learning Lifecycle**: Local QA → PR Triad/Dev Deploy → Mk1 Review → Merge/Prod Deploy → retrospective → Patch Deploy.
 - **`inv-commit-before-deploy` — 🌐 Commit-Before-Deploy**: Clean tree before tags; never push `main` or release tags without sign-off (feature-branch PR staging runs before Mk1 review); monitor Actions (`gh run watch`).
 - **`inv-incremental-commits-staging` — 🌐 Immediate Branching**: Branch upon plan approval (`just branch feat/...`); commit incrementally (`just commit`); open staged PRs (`just pr-create`).
-- **`inv-dual-env-least-privilege-cicd` — 🌐 Dual-Environment Least-Privilege CI/CD**: Cloudflare dev deploys use `--branch=dev` previews; prod deploys require signed release tags and review.
 
 ### Class γ (Gamma): Ergonomics & Governance (P2)
 - **`inv-artifact-curation` — 🌐 Artifact Archival ("That Belongs in a Museum!")**: Never overwrite `implementation_plan.md` or `walkthrough.md`; append Milestone $M+1$.
@@ -30,7 +29,7 @@
 
 ## 2. Tier 1: Domain Skills (`credence-agent/skills/`) & Overlays (`.agents/overrides/`)
 - ☁️ `cloudrun-ops`: Cloud Run compute, 3-plane topology, and WIF.
-- 📊 `epistemic-benchmark`: Golden 12 benchmarks, Gemini 4/3.8 `thinkingLevel`, and `just check-models`.
+- 📊 `epistemic-benchmark`: Synthetic fixture benchmarks, Gemini 4/3.8 `thinkingLevel`, and `just check-models`.
 - 🔬 `forensic-audit`: DOM grounding ($G=1.00$), cluster swarms, and topic entropy ($H < 0.30$).
 - 🔍 `invariant-audit`: 7-manifest parity, Ed25519 attestations, The Invariant Bible, and RFC standards.
 - 🌐 `mesh-cluster`: Watts-Strogatz mesh, node quality ($Q_i$), and Byzantine Sybil defense.

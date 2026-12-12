@@ -38,7 +38,7 @@ EXPECTED_SKILL_OVERLAYS = (
 
 
 @pytest.mark.unit
-def test_500_loc_ceiling_invariant() -> None:
+def test_1000_loc_anti_god_file_safety_rail() -> None:
     """Verify no Python or JavaScript source file exceeds the 1,000-LOC anti-god-file safety rail.
 
     Per D1 (Ousterhout Deep Modules), ~500 LOC is the soft internal decomposition trigger in
@@ -391,6 +391,7 @@ def test_tier0_invariants_demotion_redundancy() -> None:
         "inv-hermetic-unit-tests": "test_hermetic_unit_test_markers_invariant",
         "inv-clean-slug-routing": "test_workstation_and_docs_routing_regression_safeguards",
         "inv-production-telemetry-boundary": "test_zero_mock_production_boundary",
+        "inv-dual-env-least-privilege-cicd": "test_deploy_workflows_strip_workers_config_before_pages_deploy",
     }
 
     found_redundant = [slug for slug in demoted_to_test_gates if slug in content]
