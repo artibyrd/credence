@@ -38,20 +38,30 @@ render-og-docs:
 render-assets: render-og-web render-og-docs
     @echo -e "\033[1;32m✅ High-resolution 1200x630 social preview cards rendered in parallel.\033[0m"
 
-# Execute full atomic ecosystem release pipeline
+# Execute full atomic ecosystem release pipeline on merged, version-synced main
 [group('release')]
 [confirm('⚠️ Are you sure you want to execute an ATOMIC ECOSYSTEM RELEASE?')]
 release version message: (auth-check "gh")
     #!/usr/bin/env bash
     set -euo pipefail
-    if ! git diff --quiet || ! git diff --cached --quiet; then
-        echo -e "\033[1;31m❌ Error: Working tree or staging area has uncommitted changes. Per the Commit-Before-Deploy invariant, commit changes first.\033[0m"
+    for r in "{{_ecosystem_root}}/credence" "{{_ecosystem_root}}/credence-docs" "{{_ecosystem_root}}/credence-agent"; do
+        [ -d "$r" ] || continue
+        if [ -n "$(cd "$r" && git status --porcelain)" ]; then
+            echo -e "\033[1;31m❌ Error: $(basename "$r") has uncommitted changes. Per inv-commit-before-deploy, release from a clean merged main.\033[0m"
+            exit 1
+        fi
+    done
+    CURRENT_VER=$(poetry version -s)
+    if [ "$CURRENT_VER" != "{{version}}" ]; then
+        echo -e "\033[1;31m❌ Error: main is at v${CURRENT_VER}, not v{{version}}. Run 'just sync-version {{version}}' on your feature branch PR before merging.\033[0m"
         exit 1
     fi
     just check
-    just sync-version "{{version}}"
-    just commit "feat(ops): release v{{version}} - {{message}}"
     just git-tag "{{version}}"
-    just git-push
-    echo -e "\033[1;32m🚀 Full Ecosystem Release v{{version}} Pushed to GitHub! Continuous deployment is being orchestrated by GitHub Actions.\033[0m"
-    echo -e "\033[1;36m💡 NEXT STEP: 1. Monitor Prod CI/CD ('just ci-watch' / 'gh run watch') -> 2. Probe Prod endpoints ('just cloud-probe') -> 3. Update walkthrough.md -> 4. Trigger '/learn'.\033[0m"
+    for r in "{{_ecosystem_root}}/credence-docs" "{{_ecosystem_root}}/credence-agent" "{{_ecosystem_root}}/credence"; do
+        [ -d "$r" ] || continue
+        echo "=== Pushing tag v{{version}} for $(basename "$r") ==="
+        (cd "$r" && git push origin "v{{version}}")
+    done
+    echo -e "\033[1;32m🚀 Full Ecosystem Release v{{version}} ({{message}}) Tags Pushed in Topological Order! Continuous deployment is being orchestrated by GitHub Actions.\033[0m"
+    echo -e "\033[1;36m💡 NEXT STEP: 1. Monitor Prod CI/CD ('just ci-watch' / 'gh run watch') -> 2. Probe Prod endpoints (curl -sSL) -> 3. Append walkthrough.md -> 4. Trigger '/learn'.\033[0m"
