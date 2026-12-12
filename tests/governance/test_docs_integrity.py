@@ -1022,10 +1022,14 @@ def test_learning_lifecycle_and_invariant_governance_contracts(docs_root: Path) 
                 "4-Phase Release & Learning Lifecycle" in content
                 or "4-Phase Release & Lean Learning Lifecycle" in content
             ), f"{af.name} must declare 4-Phase Release & Learning Lifecycle"
-            assert "Dual-Environment Least-Privilege CI/CD" in content, (
-                f"{af.name} must declare Dual-Environment Least-Privilege CI/CD"
-            )
             assert "invariant-audit" in content, f"{af.name} must reference invariant-audit skill"
+
+    # Verify demoted inv-dual-env-least-privilege-cicd is explicitly covered in Tier 1 cloudrun-ops skill
+    cloudrun_skill = ecosystem_root / "credence-agent" / "skills" / "cloudrun-ops" / "SKILL.md"
+    assert cloudrun_skill.exists(), "credence-agent/skills/cloudrun-ops/SKILL.md must exist"
+    assert "inv-dual-env-least-privilege-cicd" in cloudrun_skill.read_text(encoding="utf-8"), (
+        "cloudrun-ops/SKILL.md must cover demoted inv-dual-env-least-privilege-cicd"
+    )
 
     # Verify invariant-audit skill existence and frontmatter (native plugin-root skills/)
     audit_skill = ecosystem_root / "credence-agent" / "skills" / "invariant-audit" / "SKILL.md"

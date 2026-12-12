@@ -1,6 +1,6 @@
 """Security Guardrails, Authoritative Enqueue Capture & Consensus Helpers for Mempool API.
 
-Extracted from queue.py to uphold the 500 LOC Ceiling Law with strict DAG imports.
+Extracted from queue.py to keep modules cohesive under the 1,000-LOC safety rail with strict DAG imports.
 Enforces:
 - Ed25519 proof-of-possession on /api/queue/claim (5-minute replay window)
 - Strict worker_pubkey hex and worker_alias sanitization

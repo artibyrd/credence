@@ -1,7 +1,7 @@
 """Worker Achievement Badge Evaluation and Dynamic SVG Rendering.
 
 Evaluates all 10 registered worker contributor badges from BADGE_REGISTRY.
-Governed by Invariant 1 (500 LOC Ceiling Law) and inv-unified-merit-and-attestation.
+Governed by the 1,000-LOC anti-god-file safety rail and inv-unified-merit-and-attestation.
 """
 
 from __future__ import annotations

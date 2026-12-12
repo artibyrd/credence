@@ -1,7 +1,7 @@
 """Programmatic CLI Helper Functions & API Adapters for Credence.
 
 Provides programmatic wrappers for test suites, subagents, and library consumers.
-Adheres to Invariant 1 (500 LOC Ceiling Law).
+Adheres to the 1,000-LOC anti-god-file safety rail (~500 LOC soft decomposition trigger).
 """
 
 from __future__ import annotations

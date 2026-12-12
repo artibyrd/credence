@@ -1,6 +1,6 @@
 """Volunteer Worker Leaderboard, Contributor Dossiers & Vector SVG Badges.
 
-Governed by Invariant 1 (500 LOC Ceiling Law), inv-dense-workstation-viewport,
+Governed by the 1,000-LOC anti-god-file safety rail (~500 LOC soft trigger), inv-dense-workstation-viewport,
 and inv-unified-merit-and-attestation.
 """
 
