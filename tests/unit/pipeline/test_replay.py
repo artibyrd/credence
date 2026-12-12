@@ -377,7 +377,7 @@ async def test_snapshot_replay_and_live_error_tagging(tmp_path: Path) -> None:
     )
     (sha_dir / f"{_VALID_SHA_A.removeprefix('sha256:')}.html").write_text(html_body, encoding="utf-8")
 
-    # Verify resolve_archived_snapshot works directly
+    # Verify resolve_archived_snapshot works directly (both by SHA-256 and canonical URL fallback)
     rec_a = BaselineRecord(
         url="https://authentic-news.org/council-budget-2026",
         domain="authentic-news.org",
@@ -386,6 +386,23 @@ async def test_snapshot_replay_and_live_error_tagging(tmp_path: Path) -> None:
     resolved = resolve_archived_snapshot(rec_a, snapshot_dir=snap_dir)
     assert resolved is not None
     assert quote in resolved.extracted.clean_text
+
+    # Canonical URL fallback matches archived DOM even when baseline hash differs
+    canon_html = (
+        '<html><head><link rel="canonical" href="https://authentic-news.org/canon-only-story/">'
+        "<title>Canonical Match</title></head><body><p>Body text for canonical snapshot lookup.</p></body></html>"
+    )
+    (sha_dir / "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef.html").write_text(
+        canon_html, encoding="utf-8"
+    )
+    rec_canon = BaselineRecord(
+        url="https://authentic-news.org/canon-only-story",
+        domain="authentic-news.org",
+        content_sha256="sha256:" + "11223344" * 8,
+    )
+    resolved_canon = resolve_archived_snapshot(rec_canon, snapshot_dir=snap_dir)
+    assert resolved_canon is not None
+    assert "canonical snapshot lookup" in resolved_canon.extracted.clean_text
 
     # Stub live fetcher returns HTTP_404 for the second article (which has no archived snapshot)
     async def _fake_fetcher(url: str):

@@ -249,8 +249,21 @@ def load_baseline_records(
     return selected, total_loaded, filtered_synthetic
 
 
+_CANONICAL_LINK_RE = re.compile(
+    r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)["\']|'
+    r'<link[^>]+href=["\']([^"\']+)["\'][^>]+rel=["\']canonical["\']|'
+    r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)["\']|'
+    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:url["\']',
+    re.IGNORECASE,
+)
+
+
+def _normalize_url_key(url: str) -> str:
+    return (url or "").strip().lower().rstrip("/")
+
+
 def build_snapshot_index(snapshot_dir: Optional[Path] = None) -> Dict[str, Path]:
-    """Index archived HTML files by full hex SHA-256 and >=8-char hex prefix."""
+    """Index archived HTML files by full hex SHA-256, >=8-char prefix, and canonical/og:url."""
     root = snapshot_dir or settings.SNAPSHOT_DIR
     index: Dict[str, Path] = {}
     if not root.exists():
@@ -262,6 +275,16 @@ def build_snapshot_index(snapshot_dir: Optional[Path] = None) -> Dict[str, Path]
         if clean:
             index[clean] = html_file
             index[f"sha256:{clean}"] = html_file
+        try:
+            head = html_file.read_text(encoding="utf-8", errors="replace")[:32768]
+            m = _CANONICAL_LINK_RE.search(head)
+            if m:
+                canon_url = next((g for g in m.groups() if g), "")
+                url_key = _normalize_url_key(canon_url)
+                if url_key and f"url:{url_key}" not in index:
+                    index[f"url:{url_key}"] = html_file
+        except OSError:
+            continue
     return index
 
 
@@ -271,21 +294,25 @@ def find_archived_snapshot_path(
     snapshot_index: Optional[Dict[str, Path]] = None,
     snapshot_dir: Optional[Path] = None,
 ) -> Optional[Path]:
-    """Locate the archived HTML file path for a baseline record without parsing its DOM."""
-    sha = (record.content_sha256 or "").strip().lower()
-    if not sha:
-        return None
-
+    """Locate the archived HTML file path for a baseline record by SHA-256 or canonical URL."""
     idx = snapshot_index if snapshot_index is not None else build_snapshot_index(snapshot_dir)
-    hex_sha = sha.removeprefix("sha256:")
+    sha = (record.content_sha256 or "").strip().lower()
+    match_path: Optional[Path] = None
 
-    match_path = idx.get(hex_sha) or idx.get(sha)
-    if match_path is None:
-        for key, candidate in idx.items():
-            key_hex = key.removeprefix("sha256:")
-            if len(key_hex) >= 8 and hex_sha.startswith(key_hex):
-                match_path = candidate
-                break
+    if sha:
+        hex_sha = sha.removeprefix("sha256:")
+        match_path = idx.get(hex_sha) or idx.get(sha)
+        if match_path is None:
+            for key, candidate in idx.items():
+                if key.startswith("url:"):
+                    continue
+                key_hex = key.removeprefix("sha256:")
+                if len(key_hex) >= 8 and hex_sha.startswith(key_hex):
+                    match_path = candidate
+                    break
+
+    if match_path is None and record.url:
+        match_path = idx.get(f"url:{_normalize_url_key(record.url)}")
 
     if match_path is None or not match_path.exists():
         return None
