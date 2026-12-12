@@ -12,6 +12,22 @@ from credence.cache.distributed import reset_state_store
 from credence.db import init_db
 from credence.taxonomy_loader import TaxonomyRegistry
 
+_AMBIENT_LLM_KEY_VARS = (
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+)
+
+
+@pytest.fixture(autouse=True)
+def auto_hermetic_unit_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scrub ambient commercial LLM API keys during hermetic unit tests ($0.00, offline)."""
+    if request.node.get_closest_marker("unit") is not None:
+        for var in _AMBIENT_LLM_KEY_VARS:
+            monkeypatch.delenv(var, raising=False)
+
 
 @pytest.fixture(autouse=True)
 def reset_governor_state() -> None:

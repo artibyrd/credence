@@ -28,7 +28,7 @@ just challenge-invariant <inv-slug>
 just agent-check
 ```
 
-- **Automated Demotion Guard (`test_tier0_invariants_demotion_redundancy`):** Located in `credence/tests/governance/test_architecture_governance.py`. Fails CI if previously demoted mechanical invariants (`inv-living-canon`, `inv-article-h1-header`, `inv-web-component-isolation`, `inv-hermetic-unit-tests`, `inv-clean-slug-routing`, `inv-production-telemetry-boundary`) ever re-accumulate in Tier 0 `AGENTS.md`.
+- **Automated Demotion Guard (`test_tier0_invariants_demotion_redundancy`):** Located in `credence/tests/governance/test_architecture_governance.py`. Fails CI if previously demoted mechanical invariants (`inv-living-canon`, `inv-article-h1-header`, `inv-web-component-isolation`, `inv-hermetic-unit-tests`, `inv-clean-slug-routing`, `inv-production-telemetry-boundary`, `inv-dual-env-least-privilege-cicd`) ever re-accumulate in Tier 0 `AGENTS.md`.
 - **Token Budget Ceiling (`test_agents_md_token_budget_ceiling`):** Mechanically asserts every `AGENTS.md` across the ecosystem stays `<= 800` estimated tokens.
 - **Dynamic Canon Naming ("The Invariant Bible"):** Never hardcode invariant counts in docs or web surfaces (`test_zero_hardcoded_invariant_counts_in_docs`).
 
