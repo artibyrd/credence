@@ -567,3 +567,44 @@ def test_worker_workstation_zero_unsafe_dom_sinks(web_dir: Path) -> None:
     )
     assert "data-worker-pubkey" in workers_js
     assert "safeHttpUrl" in workers_js
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_public_web_catalogs_zero_synthetic_leaks_and_valid_signature(web_dir: Path) -> None:
+    """Verify public reports.json and genesis_attestations.json contain zero synthetic leaks and a valid Ed25519 seal."""
+    from urllib.parse import urlparse
+
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    from credence.identity import canonical_json_bytes
+    from credence.pipeline.replay_io import is_synthetic_record
+    from credence.pipeline.replay_report import BaselineRecord
+
+    def _check_not_synthetic(item: dict) -> bool:
+        url = str(item.get("url") or item.get("id") or "")
+        return is_synthetic_record(
+            BaselineRecord(
+                url=url,
+                domain=(urlparse(url).hostname or "").lower(),
+                content_sha256=str(item.get("content_sha256") or ""),
+            )
+        )
+
+    reports_data = json.loads((web_dir / "credence.report" / "reports.json").read_text(encoding="utf-8"))
+    reports = reports_data.get("reports", [])
+    assert reports_data.get("total_reports") == len(reports)
+    synth_reports = [r.get("url") for r in reports if _check_not_synthetic(r)]
+    assert not synth_reports, f"Synthetic leaks found in web/credence.report/reports.json: {synth_reports}"
+
+    genesis_data = json.loads((web_dir / "credence.nexus" / "genesis_attestations.json").read_text(encoding="utf-8"))
+    attestations = genesis_data.get("attestations", [])
+    assert genesis_data.get("total_attestations") == len(attestations)
+    synth_atts = [a.get("url") for a in attestations if _check_not_synthetic(a)]
+    assert not synth_atts, f"Synthetic leaks found in web/credence.nexus/genesis_attestations.json: {synth_atts}"
+
+    sig_hex = genesis_data.pop("bundle_signature", "")
+    pubkey_hex = genesis_data.get("exporter_node_pubkey", "")
+    assert sig_hex and pubkey_hex
+    pub = ed25519.Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
+    pub.verify(bytes.fromhex(sig_hex), canonical_json_bytes(genesis_data))
