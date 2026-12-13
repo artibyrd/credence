@@ -228,6 +228,29 @@ def dispatch_command(args: argparse.Namespace) -> None:
         asyncio.run(cli_domain(action=args.action, domain=args.domain))
     elif args.command == "benchmark":
         asyncio.run(cli_benchmark())
+    elif args.command == "replay":
+        from credence.cli.commands.replay import run_replay_command
+
+        code = asyncio.run(
+            run_replay_command(
+                baseline=getattr(args, "baseline", None),
+                domains=getattr(args, "domains", None),
+                urls_file=getattr(args, "urls_file", None),
+                source=getattr(args, "source", "auto"),
+                venue=getattr(args, "venue", "auto"),
+                profile=getattr(args, "profile", "balanced"),
+                model=getattr(args, "model", None),
+                max_spend_usd=getattr(args, "max_spend_usd", None),
+                limit=getattr(args, "limit", None),
+                include_synthetic=getattr(args, "include_synthetic", False),
+                dry_run=getattr(args, "dry_run", False),
+                output=getattr(args, "output", None),
+                markdown_out=getattr(args, "markdown_out", None),
+                snapshot_dir=getattr(args, "snapshot_dir", None),
+                json_output=getattr(args, "json", False),
+            )
+        )
+        sys.exit(code)
     elif args.command == "mesh":
         if args.action == "submit":
             from credence.cli.commands.mesh import run_mesh_submit_command

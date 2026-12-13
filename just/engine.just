@@ -91,6 +91,11 @@ benchmark: (preflight "poetry")
 benchmark-tournament extra="": (preflight "poetry")
     poetry run python -m credence.pipeline.cross_model_benchmark --venue auto --max-spend-usd 6.00 {{extra}}
 
+# Run domain-agnostic longitudinal audit replay against historical baselines (local-first --venue auto)
+[group('core: engine')]
+replay *args="": (preflight "poetry")
+    poetry run credence replay {{args}}
+
 # Display Epistemic Mesh Leaderboard (quality, subjects, philanthropy, galileo, teams)
 [group('core: engine')]
 leaderboard category="quality": (preflight "poetry")

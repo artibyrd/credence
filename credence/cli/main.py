@@ -246,6 +246,71 @@ def build_parser() -> argparse.ArgumentParser:
     # benchmark
     subparsers.add_parser("benchmark", help="Run epistemic benchmark evaluation")
 
+    # replay
+    p_replay = subparsers.add_parser(
+        "replay",
+        help="Replay archived or live cohorts against historical baselines and emit Before/After Delta Reports",
+    )
+    p_replay.add_argument(
+        "--baseline",
+        default="web/credence.report/reports.json",
+        help="Path to historical baseline JSON (reports.json) or SQLite DB",
+    )
+    p_replay.add_argument(
+        "--domain",
+        action="append",
+        dest="domains",
+        help="Filter replay cohort by domain FQDN (repeatable; omit for all authentic domains)",
+    )
+    p_replay.add_argument("--urls-file", dest="urls_file", help="Optional newline-delimited cohort URLs file")
+    p_replay.add_argument(
+        "--source",
+        default="auto",
+        choices=["snapshots", "live", "auto"],
+        help="Snapshot source mode: archived snapshots, live fetch, or auto fallback (default: auto)",
+    )
+    p_replay.add_argument(
+        "--venue",
+        default="auto",
+        choices=["auto", "agy", "api"],
+        help="Execution venue: local Antigravity CLI first (auto), local agy only, or paid API (default: auto)",
+    )
+    p_replay.add_argument(
+        "--profile",
+        default="balanced",
+        choices=["offline", "free", "economy", "balanced", "ultra"],
+        help="Operational cost profile (default: balanced)",
+    )
+    p_replay.add_argument("--model", default=None, help="Explicit model slug override (e.g. gemini-4-neon)")
+    p_replay.add_argument(
+        "--max-spend-usd",
+        dest="max_spend_usd",
+        type=float,
+        default=None,
+        help="Hard billable USD spend cap (defaults to COST_PROFILES[profile].max_daily_budget_usd)",
+    )
+    p_replay.add_argument("--limit", type=int, default=None, help="Maximum number of cohort articles to evaluate")
+    p_replay.add_argument(
+        "--include-synthetic",
+        dest="include_synthetic",
+        action="store_true",
+        help="Opt-in to include synthetic/test fixture URLs and dummy hashes",
+    )
+    p_replay.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="Preview cohort selection, snapshot hit rate, and estimated cost without invoking LLMs ($0.00)",
+    )
+    p_replay.add_argument("--output", "-o", default=None, help="Path to write structured JSON delta report")
+    p_replay.add_argument(
+        "--markdown-out", dest="markdown_out", default=None, help="Path to write Markdown delta report"
+    )
+    p_replay.add_argument(
+        "--snapshot-dir", dest="snapshot_dir", default=None, help="Override archived snapshot directory"
+    )
+    p_replay.add_argument("--json", action="store_true", help="Emit raw JSON report to stdout")
+
     # mesh
     p_mesh = subparsers.add_parser("mesh", help="Manage P2P mesh peering, gossip, and decentralized submission")
     p_mesh.add_argument(

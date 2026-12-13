@@ -85,6 +85,7 @@ def check_fallacy_heuristics(
             if trig in text_lower:
                 rule = active_reg.get_rule(rule_id)
                 if rule:
+                    grounded_quote = specific_quote if specific_quote.lower() in text_lower else trig
                     findings.append(
                         SpecialistViolationFinding(
                             rule_id=rule_id,
@@ -93,7 +94,7 @@ def check_fallacy_heuristics(
                             cluster_id=cluster,
                             severity=rule.severity,
                             confidence=0.95,
-                            quote_or_element=specific_quote,
+                            quote_or_element=grounded_quote,
                             reasoning=reason,
                             is_grounded=True,
                         )

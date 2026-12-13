@@ -16,7 +16,8 @@ clusters:
         detection_signals:
           - "Sweeping empirical claims presented without attribution ('studies show', 'experts say' without naming who or where)."
           - "Absence of hyperlinks or citations for non-obvious statistical assertions."
-        evidence_guidelines: "Quote the unsupported factual claim and indicate what primary verification is missing."
+          - "Single-source pass-through of a law-enforcement press release, police blotter, collision report, or probable-cause statement without independent witness verification, subject/defense comment, or secondary corroboration."
+        evidence_guidelines: "Quote the unsupported factual claim or single-source police/agency blotter assertion and indicate what independent verification is missing."
 
       - rule_id: SPJ-1.2
         name: "Headline / Body Distortion"
@@ -117,7 +118,7 @@ clusters:
       - rule_id: SPJ-4.2
         name: "Lack of Corrections Policy"
         severity: 2
-        description: "Absence of a visible corrections log, contact channel for factual disputes, or retraction standards."
+        description: "Verified absence of site-level corrections, ethics, or contact channels in the DOM, refusal to correct documented errors, or silent stealth edits."
         detection_signals:
-          - "No mechanism for readers to submit corrections or verify editorial accountability."
-        evidence_guidelines: "Note the absence of corrections policy or contact methods."
+          - "DOM metadata confirms no publisher contact, about, ethics, or corrections channel, or article explicitly refuses to issue corrections."
+        evidence_guidelines: "Only flag when DOM metadata confirms missing site accountability channels or the text exhibits an explicit refusal to correct errors; do NOT flag merely because body-text extraction strips site footers."
