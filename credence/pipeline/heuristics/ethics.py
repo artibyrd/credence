@@ -92,36 +92,50 @@ def check_spj_heuristics(
         r"probable\s+cause\s+statement",
         r"according\s+to\s+(?:the\s+)?(?:probable\s+cause|police\s+records|incident\s+report|collision\s+report)",
         r"police\s+say\s+(?:he|she|they)\s+told\s+officers",
-        r"was\s+arrested\s+after\s+police\s+say",
+        r"was\s+arrested\s+(?:on\s+suspicion\s+of|after\s+police\s+say|for\s+alleged)",
         r"booked\s+into\s+.*(?:detention\s+center|jail)",
         r"spokesperson\s+for\s+.*police\s+department",
+        r"(?:department\s+of\s+public\s+safety|highway\s+patrol|sheriff(?:'s)?\s+office|state\s+troopers?|police\s+department)\s+said",
         r"the\s+crash\s+was\s+caused\s+when\s+.*the\s+spokesperson\s+said",
         r"officers\s+responded\s+to",
     ]
-    for pattern in blotter_patterns:
-        m = re.search(pattern, text, re.IGNORECASE)
-        if m:
-            start = max(0, text.rfind(".", 0, m.start()) + 1)
-            end = text.find(".", m.end())
-            if end == -1:
-                end = len(text)
-            sentence = text[start:end].strip()
-            rule = active_reg.get_rule("SPJ-1.3")
-            if rule:
-                findings.append(
-                    SpecialistViolationFinding(
-                        rule_id="SPJ-1.3",
-                        rule_uri=rule.namespaced_uri or "journalistic-ethics:spj/SPJ-1.3@v1.0.0",
-                        domain="JOURNALISTIC_ETHICS",
-                        cluster_id="SEEK_TRUTH_AND_REPORT",
-                        severity=rule.severity,
-                        confidence=0.88,
-                        quote_or_element=sentence[:150],
-                        reasoning="Single-source law enforcement or blotter assertion reported without independent defense counsel, court trial outcome, or witness verification.",
-                        is_grounded=True,
+    independent_corroboration_signals = (
+        "defense attorney",
+        "public defender",
+        "attorney for",
+        "eyewitness",
+        "witness told",
+        "witnesses said",
+        "court records show",
+        "court hearing",
+        "family told",
+    )
+    has_independent_corroboration = any(sig in text_lower for sig in independent_corroboration_signals)
+    if not has_independent_corroboration:
+        for pattern in blotter_patterns:
+            m = re.search(pattern, text, re.IGNORECASE)
+            if m:
+                start = max(0, text.rfind(".", 0, m.start()) + 1)
+                end = text.find(".", m.end())
+                if end == -1:
+                    end = len(text)
+                sentence = text[start:end].strip()
+                rule = active_reg.get_rule("SPJ-1.3")
+                if rule:
+                    findings.append(
+                        SpecialistViolationFinding(
+                            rule_id="SPJ-1.3",
+                            rule_uri=rule.namespaced_uri or "journalistic-ethics:spj/SPJ-1.3@v1.0.0",
+                            domain="JOURNALISTIC_ETHICS",
+                            cluster_id="SEEK_TRUTH_AND_REPORT",
+                            severity=rule.severity,
+                            confidence=0.88,
+                            quote_or_element=sentence[:150],
+                            reasoning="Single-source law enforcement or blotter assertion reported without independent defense counsel, court trial outcome, or witness verification.",
+                            is_grounded=True,
+                        )
                     )
-                )
-            break
+                break
 
     # 4. Political Candidate Campaign Advocacy & Byline Misattribution (SPJ-3.1, SPJ-4.1, SPJ-1.2)
     candidate_match = re.search(

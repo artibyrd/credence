@@ -9,6 +9,8 @@ Extracts:
 
 from __future__ import annotations
 
+import html as html_lib
+import json
 import re
 from typing import List, Optional
 from urllib.parse import urlparse
@@ -45,6 +47,14 @@ class ExtractedContent(BaseModel):
         default=False, description="Detected adversarial text hidden inside ignored elements"
     )
     camouflage_reasons: List[str] = Field(default_factory=list, description="Reasons for DOM camouflage detection")
+    has_accountability_links: bool = Field(
+        default=False,
+        description="True when full HTML DOM exposes publisher contact, ethics, about, or corrections channels",
+    )
+    accountability_links: List[str] = Field(
+        default_factory=list,
+        description="Sample DOM accountability/corrections/contact links detected prior to body-only extraction",
+    )
 
 
 # Regex patterns for detecting explicit satire cues in HTML, mastheads, or metadata
@@ -182,6 +192,136 @@ def detect_satire_cues(html: str) -> tuple[bool, List[str]]:
     return len(reasons) > 0, reasons
 
 
+_ACCOUNTABILITY_LINK_RE = re.compile(
+    r'<a\b[^>]*href=["\']([^"\']*(?:correction|ethics|editorial|standards|retraction|contact|about|feedback|mailto:)[^"\']*)["\']',
+    re.IGNORECASE,
+)
+
+_META_AUTHOR_PATTERNS = (
+    re.compile(
+        r'<meta\b[^>]*\b(?:name|property)=["\'](?:author|article:author|parsely-author|sailthru\.author)["\'][^>]*\bcontent=["\']([^"\']+)["\']',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'<meta\b[^>]*\bcontent=["\']([^"\']+)["\'][^>]*\b(?:name|property)=["\'](?:author|article:author|parsely-author|sailthru\.author)["\']',
+        re.IGNORECASE,
+    ),
+)
+
+_JSON_LD_RE = re.compile(
+    r'<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+    re.IGNORECASE | re.DOTALL,
+)
+
+_REL_AUTHOR_RE = re.compile(
+    r'<a\b[^>]*\brel=["\'][^"\']*\bauthor\b[^"\']*["\'][^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+
+_BYLINE_ELEMENT_RE = re.compile(
+    r'<([a-z0-9]+)\b[^>]*(?:class=["\'][^"\']*\b(?:byline|author-name|article-author)\b[^"\']*["\']|itemprop=["\']author["\'])[^>]*>(.*?)</\1>',
+    re.IGNORECASE | re.DOTALL,
+)
+
+_DATE_ONLY_RE = re.compile(
+    r"^(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4})$",
+    re.IGNORECASE,
+)
+
+
+def _clean_byline_candidate(raw: str) -> Optional[str]:
+    text = html_lib.unescape(re.sub(r"<[^>]+>", " ", raw or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"^(?:by|written by|reported by)\s*[:\-]?\s*", "", text, flags=re.IGNORECASE).strip()
+    if not text or len(text) < 3 or len(text) > 100:
+        return None
+    if text.startswith("@") or "http://" in text or "https://" in text:
+        return None
+    if _DATE_ONLY_RE.match(text):
+        return None
+    if not any(ch.isalpha() for ch in text):
+        return None
+    return text
+
+
+def _extract_json_ld_author(obj: object) -> Optional[str]:
+    if isinstance(obj, list):
+        for item in obj:
+            found = _extract_json_ld_author(item)
+            if found:
+                return found
+        return None
+    if not isinstance(obj, dict):
+        return None
+    author = obj.get("author")
+    if isinstance(author, str):
+        return _clean_byline_candidate(author)
+    if isinstance(author, dict):
+        name = author.get("name")
+        if isinstance(name, str):
+            return _clean_byline_candidate(name)
+    if isinstance(author, list):
+        names: List[str] = []
+        for entry in author:
+            if isinstance(entry, str):
+                cleaned = _clean_byline_candidate(entry)
+                if cleaned:
+                    names.append(cleaned)
+            elif isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                cleaned = _clean_byline_candidate(entry["name"])
+                if cleaned:
+                    names.append(cleaned)
+        if names:
+            return ", ".join(dict.fromkeys(names))
+    graph = obj.get("@graph")
+    if isinstance(graph, list):
+        return _extract_json_ld_author(graph)
+    return None
+
+
+def extract_fallback_byline(html: str) -> Optional[str]:
+    """Extract author byline from standard meta, JSON-LD, rel=author, or byline DOM elements."""
+    if not html:
+        return None
+
+    for pat in _META_AUTHOR_PATTERNS:
+        m = pat.search(html)
+        if m:
+            cleaned = _clean_byline_candidate(m.group(1))
+            if cleaned:
+                return cleaned
+
+    for blk in _JSON_LD_RE.findall(html):
+        try:
+            parsed = json.loads(blk)
+        except Exception:
+            continue
+        found = _extract_json_ld_author(parsed)
+        if found:
+            return found
+
+    rel_matches = _REL_AUTHOR_RE.findall(html)
+    if rel_matches:
+        names = [c for raw in rel_matches if (c := _clean_byline_candidate(raw))]
+        if names:
+            return ", ".join(dict.fromkeys(names))
+
+    for _, inner in _BYLINE_ELEMENT_RE.findall(html):
+        cleaned = _clean_byline_candidate(inner)
+        if cleaned:
+            return cleaned
+
+    return None
+
+
+def extract_accountability_links(html: str) -> List[str]:
+    """Detect publisher accountability, ethics, contact, or corrections channels in full HTML DOM."""
+    if not html:
+        return []
+    matches = {m.strip() for m in _ACCOUNTABILITY_LINK_RE.findall(html) if m.strip()}
+    return sorted(matches)[:12]
+
+
 def extract_outbound_links(html: str) -> List[str]:
     """Extract unique outbound HTTP/HTTPS links from HTML body."""
     links = set(re.findall(r'href=["\'](https?://[^"\'\s>]+)["\']', html, re.IGNORECASE))
@@ -239,9 +379,10 @@ def extract_clean_content(html: str, url: str = "") -> ExtractedContent:
     # 6. Detect satire cues
     is_satire_cue, satire_reasons = detect_satire_cues(html)
 
-    # 7. Extract links
-
+    # 7. Extract links & DOM accountability channels
     outbound_links = extract_outbound_links(sanitized_html)
+    accountability_links = extract_accountability_links(html)
+    has_accountability_links = len(accountability_links) > 0
 
     # 8. Compute word and character counts
     words = clean_text.split()
@@ -251,6 +392,8 @@ def extract_clean_content(html: str, url: str = "") -> ExtractedContent:
     # 9. Assemble metadata
     title = metadata.title if metadata and metadata.title else None
     byline = metadata.author if metadata and metadata.author else None
+    if not byline:
+        byline = extract_fallback_byline(html)
     site_name = metadata.sitename if metadata and metadata.sitename else None
     date = metadata.date if metadata and metadata.date else None
 
@@ -277,6 +420,8 @@ def extract_clean_content(html: str, url: str = "") -> ExtractedContent:
         editorial_notices=editorial_notices,
         is_dom_camouflage=is_dom_camouflage,
         camouflage_reasons=camouflage_reasons,
+        has_accountability_links=has_accountability_links,
+        accountability_links=accountability_links,
     )
 
 

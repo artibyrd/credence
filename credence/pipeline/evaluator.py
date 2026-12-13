@@ -190,15 +190,16 @@ async def evaluate_snapshot(
         discovered_violations = heuristic_evaluate_content(snapshot.extracted, snapshot.raw_html, reg=active_reg)
         model_name = "offline_structural_heuristic"
 
-    # Step 2: Grounded Quote Validation (G=1.00 Invariant)
+    # Step 2: Grounded Quote Validation (Strict G=1.00 Emitted Invariant)
     full_source_text = (
         f"{snapshot.extracted.title or ''}\n{snapshot.extracted.byline or ''}\n{snapshot.extracted.clean_text}"
     )
-    validated_violations = validate_all_violations(
+    all_checked_violations = validate_all_violations(
         discovered_violations,
         raw_text=full_source_text,
         raw_html=snapshot.raw_html,
     )
+    validated_violations = [v for v in all_checked_violations if v.is_grounded]
 
     # Check for cloaked disinformation or commercial deceptive patterns overriding satire
     has_cloaked_disinfo = any(
