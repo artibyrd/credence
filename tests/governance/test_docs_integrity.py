@@ -1039,10 +1039,31 @@ def test_learning_lifecycle_and_invariant_governance_contracts(docs_root: Path) 
     assert "description:" in skill_content
 
     # Verify knowledge-governance project overlay declares Credence's 4-phase lifecycle
+    # and upstream-aware /learn routing to artibyrd/antigravity-customizations
     kg_overlay = ecosystem_root / "credence-agent" / "overrides" / "knowledge-governance.md"
     assert kg_overlay.exists(), "credence-agent/overrides/knowledge-governance.md must exist"
     kg_content = kg_overlay.read_text(encoding="utf-8")
     assert "4-Phase Delivery & Continuous Learning Lifecycle" in kg_content
+    assert "antigravity-customizations" in kg_content, (
+        "knowledge-governance overlay must route generalized /learn findings to antigravity-customizations"
+    )
+    assert "Overlay Promotion" in kg_content, (
+        "knowledge-governance overlay must define Overlay Promotion & pruning during /learn"
+    )
+    assert "Upstream Candidates" in kg_content, (
+        "knowledge-governance overlay must define zero-lock-in 'Upstream Candidates' fallback when antigravity-customizations is absent"
+    )
+
+    # Verify release-lifecycle project overlay declares split /learn delivery order
+    rl_overlay = ecosystem_root / "credence-agent" / "overrides" / "release-lifecycle.md"
+    assert rl_overlay.exists(), "credence-agent/overrides/release-lifecycle.md must exist"
+    rl_content = rl_overlay.read_text(encoding="utf-8")
+    assert "Split `/learn` Delivery" in rl_content, (
+        "release-lifecycle overlay must declare Split `/learn` Delivery protocol"
+    )
+    assert "Upstream-Only" in rl_content, (
+        "release-lifecycle overlay must define upstream-only short-circuit skipping no-op triad patch releases"
+    )
 
 
 @pytest.mark.governance
