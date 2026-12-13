@@ -56,7 +56,13 @@ just cloud-probe credence-dev dev
 - **Push-and-Delegate CI/CD (Protected `main` Tag-Only Release):** Always run `just sync-version <X.Y.Z>` on the feature branch **before** opening/merging the PR triad (never post-merge on branch-protected `main`). After `just pr-merge`, switch to `main`, pull merged commits across all three repos, and run `just --yes release <X.Y.Z> "<msg>"`, which verifies clean synced trees, runs `just check`, tags `v<X.Y.Z>`, and pushes ONLY the `v<X.Y.Z>` tags in topological order (`credence-docs` -> `credence-agent` -> `credence`) so `credence`'s `release.yml` clones the matching `credence-docs` tag. Monitor with `gh run watch` instead of running manual local production deploys; when probing production docs, follow the canonical 301 redirect (`curl -sSL https://credence.run/docs/` -> `https://docs.credence.run/`).
 - **Production Blog & Static Catalog Probes:** Probe live blog essays via their clean slug redirect (`curl -sSL https://docs.credence.run/blog/<slug>` -> `https://blog.credence.run/<slug>`, never `*.md` on `docs.credence.run`), API health via `https://credence.run/api/health`, and resealed static catalogs via `https://credence.report/reports.json` and `https://credence.nexus/genesis_attestations.json`.
 
-### 3. Museum Invariant for Walkthrough & Plan Artifacts (`inv-artifact-curation`)
+### 3. Split `/learn` Delivery (Upstream `antigravity-customizations` + Credence Triad)
+When a `/learn` retrospective produces approved learnings across both the upstream plugin suite and Credence:
+1. **Upstream First (`antigravity-customizations`):** Cut a feature/fix branch in `antigravity-customizations`, verify zero Credence coupling and zero local paths, run its independent `just check` (`validate_customizations.py` + `unittest` + `agy plugin validate --strict`), push and open a standalone PR using standard conventional titles (never `[vX.Y.Z]` Credence triad tags and never routed through `just pr-create`), and merge it **first** after Mk1 Eyeball sign-off.
+2. **Downstream Credence Triad Lean Patch (`vX.Y.Z+1`):** Apply Credence-specific `/learn` changes and prune any overlay lines graduated upstream, run `just sync-overlays`, `just check`, `just sync-version <X.Y.Z+1>`, open the staged PR triad via `just pr-create` (cross-linking the upstream PR), verify Dev, get Mk1 Eyeball sign-off, merge (`just pr-merge`), and tag/release (`just release`).
+3. **Upstream-Only Short-Circuit:** If all approved `/learn` items live in `antigravity-customizations` with zero Credence triad changes, ship the standalone upstream PR and skip a no-op Credence `vX.Y.Z+1` release.
+
+### 4. Museum Invariant for Walkthrough & Plan Artifacts (`inv-artifact-curation`)
 - Append new milestones (`# Milestone M+1: ...`) to `implementation_plan.md` and `walkthrough.md`; never overwrite earlier milestone history.
 
 ---
