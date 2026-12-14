@@ -17,10 +17,14 @@ Self-contained Credence domain-terminology and ADR policy. Applies automatically
 ## Extensions
 
 ### 1. Credence Core Domain Primitives & Naming Laws
-- **Verdict & Integrity Vocabulary:** `Snapshot`, `EvaluationReport`, `TaxonomyCluster`, `AttestationEnvelope`, `DomainCredenceIndex` (DCI), `AdvertorialSeparationIndex` (ASI), `PeerMetricRecord`, `NodeQuality` ($Q_i$).
+- **Verdict & Integrity Vocabulary:** `Snapshot`, `EvaluationReport`, `TaxonomyCluster`, `AttestationEnvelope`, `DomainCredenceIndex` (DCI), `AdvertorialSeparationIndex` (ASI), `PeerMetricRecord`, `NodeQuality` ($Q_i$), `WorkerQuality` ($Q_w$), `MempoolAuditJob`, `ConfidenceScore`, `EpistemicBrake`, `CostProfile`.
 - **Calculation Prefix (`compute_*`):** Every pure domain metric calculation MUST be named `compute_*` (enforced by `test_compute_naming_ontology_invariant`).
 - **Tenant Decoupling (`inv-sovereign-config-decoupling`):** Core domain models, database schemas, and daemons MUST contain zero hardcoded publisher or tenant domains; inject tenant feeds strictly via environment variables (`CREDENCE_SENTINEL_FEEDS`) or org manifests.
 - **Canonical Serialization (`inv-canonical-json-ed25519`):** Domain envelopes that cross trust boundaries (attestations, mempool claims, RFC standard catalogs) MUST serialize deterministically via RFC 8785 canonical JSON prior to SHA-256 hashing and Ed25519 signing.
+
+### 2. External `_Avoid_` Guardrails & Lexicon Currency
+- **Onboarding & Level 1/2 `_Avoid_` Rules:** Follow Section 9 of `credence-docs/docs/blueprints/terminology-and-ontology-lexicon.md` — avoid unqualified **"bounty"** (use **Mempool Audit Job** / unpaid volunteer job), avoid client-facing **"FastMCP"** in user onboarding prose (use **MCP**), avoid **"credibility score"** for `Suspicion Score` (inverted polarity), and distinguish **Epistemic Brake** (automatic pre-citation guardrail rule) from manual MCP tools.
+- **Lexicon Currency:** Whenever a milestone introduces new domain primitives, metrics, or execution modes, update `terminology-and-ontology-lexicon.md` in the same PR rather than deferring lexicon updates across releases.
 
 ---
 
