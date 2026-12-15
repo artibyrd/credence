@@ -6,19 +6,35 @@ import json
 import logging
 from typing import Optional
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
+
+from credence.server.middleware.security import OperatorAuthError, require_operator
 
 logger = logging.getLogger("credence.server.mcp")
 
 
-def _register_mesh_tools(server: MCPServer) -> None:
-    """Register P2P mesh discovery tools."""
+def _guard_operator(ctx: Optional[Context], transport_mode: str) -> Optional[str]:
+    """Enforce action-level operator authorization for outbound mesh discovery/submission tools."""
+    try:
+        require_operator(ctx, transport_mode=transport_mode, allow_loopback=False)
+        return None
+    except OperatorAuthError as exc:
+        return json.dumps({"status": "unauthorized", "error": str(exc)}, indent=2)
+
+
+def _register_mesh_tools(server: MCPServer, transport_mode: str = "stdio") -> None:
+    """Register P2P mesh discovery and attestation submission tools (operator-gated)."""
 
     @server.tool(
         name="credence_get_seed_nodes",
         description="Retrieve verified active P2P bootstrap seed nodes from seeds.credence.nexus or fallback sources.",
     )
-    async def get_seed_nodes(seed_url: Optional[str] = None) -> str:
+    async def get_seed_nodes(
+        seed_url: Optional[str] = None,
+        ctx: Optional[Context] = None,
+    ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         from credence.mesh.discovery import BootstrapDiscovery
 
         discovery = BootstrapDiscovery(seed_url=seed_url)
@@ -36,7 +52,13 @@ def _register_mesh_tools(server: MCPServer) -> None:
         name="credence_submit_mesh_attestation",
         description="Submit a cryptographically signed AuditReport to a remote Credence mesh node.",
     )
-    async def submit_mesh_attestation(report_json: str, node_url: Optional[str] = None) -> str:
+    async def submit_mesh_attestation(
+        report_json: str,
+        node_url: Optional[str] = None,
+        ctx: Optional[Context] = None,
+    ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         import httpx
 
         from credence.config import settings
@@ -65,7 +87,13 @@ def _register_mesh_tools(server: MCPServer) -> None:
         name="credence_submit_mesh_batch",
         description="Submit a batch of cryptographically signed AuditReports to a remote Credence mesh node.",
     )
-    async def submit_mesh_batch(batch_json: str, node_url: Optional[str] = None) -> str:
+    async def submit_mesh_batch(
+        batch_json: str,
+        node_url: Optional[str] = None,
+        ctx: Optional[Context] = None,
+    ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         import httpx
 
         from credence.config import settings

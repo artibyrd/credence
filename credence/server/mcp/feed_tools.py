@@ -4,23 +4,40 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import Optional
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from sqlmodel import col, select
 
 from credence.db import get_async_session, init_db
+from credence.server.middleware.security import OperatorAuthError, require_operator
 
 logger = logging.getLogger("credence.server.mcp")
 
 
-def _register_feed_sync_tools(server: MCPServer) -> None:
+def _guard_operator(ctx: Optional[Context], transport_mode: str) -> Optional[str]:
+    """Enforce action-level operator authorization for mutating/egress/paid feed tools."""
+    try:
+        require_operator(ctx, transport_mode=transport_mode, allow_loopback=False)
+        return None
+    except OperatorAuthError as exc:
+        return json.dumps({"status": "unauthorized", "error": str(exc)}, indent=2)
+
+
+def _register_feed_sync_tools(server: MCPServer, transport_mode: str = "stdio") -> None:
     """Register syndicated RSS/Atom/JSON feed synchronization tools."""
 
     @server.tool(
         name="credence_sync_feeds",
         description="Poll all active syndicated RSS/Atom/JSON feeds, perform mesh effort avoidance, and adopt peer attestations at $0 token cost.",
     )
-    async def sync_feeds_tool(dry_run: bool = False, evaluate_novel: bool = True) -> str:
+    async def sync_feeds_tool(
+        dry_run: bool = False,
+        evaluate_novel: bool = True,
+        ctx: Optional[Context] = None,
+    ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         from credence.feeds.worker import sync_all_feeds
 
         await init_db()
@@ -68,7 +85,7 @@ def _register_feed_sync_tools(server: MCPServer) -> None:
         return "{}"
 
 
-def _register_feed_management_tools(server: MCPServer) -> None:
+def _register_feed_management_tools(server: MCPServer, transport_mode: str = "stdio") -> None:
     """Register syndicated feed subscription management tools."""
 
     @server.tool(
@@ -83,7 +100,10 @@ def _register_feed_management_tools(server: MCPServer) -> None:
         is_satire: bool = False,
         is_sentinel: bool = False,
         sentinel_interval_seconds: int = 300,
+        ctx: Optional[Context] = None,
     ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         from credence.models import FeedSubscription
 
         await init_db()
@@ -150,7 +170,10 @@ def _register_feed_management_tools(server: MCPServer) -> None:
         target: str,
         enabled: bool = True,
         interval_seconds: int = 300,
+        ctx: Optional[Context] = None,
     ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         from credence.feeds.sentinel import set_feed_sentinel_mode
 
         await init_db()
@@ -184,7 +207,9 @@ def _register_feed_management_tools(server: MCPServer) -> None:
         name="credence_discover_feeds",
         description="Autonomously discover RSS/Atom/JSON feed candidate endpoints from any target webpage.",
     )
-    async def discover_feeds_tool(target_url: str) -> str:
+    async def discover_feeds_tool(target_url: str, ctx: Optional[Context] = None) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         from dataclasses import asdict
 
         from credence.feeds.discovery import discover_feed_endpoints
@@ -196,7 +221,9 @@ def _register_feed_management_tools(server: MCPServer) -> None:
         name="credence_inspect_feed_health",
         description="Run pre-flight forensic audit on a candidate feed to calculate Topic Entropy (H_topic), ethics, and F_j quality score.",
     )
-    async def inspect_feed_health_tool(feed_url: str) -> str:
+    async def inspect_feed_health_tool(feed_url: str, ctx: Optional[Context] = None) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         from dataclasses import asdict
 
         from credence.feeds.health import run_preflight_feed_audit
@@ -224,7 +251,14 @@ def _register_feed_management_tools(server: MCPServer) -> None:
         name="credence_expand_roots",
         description="Extract cited external domains from verified clean articles, discover RSS/Atom feed endpoints, and autonomously subscribe to new roots.",
     )
-    async def expand_roots_tool(max_new_sources: int = 5, min_citation_count: int = 1, dry_run: bool = False) -> str:
+    async def expand_roots_tool(
+        max_new_sources: int = 5,
+        min_citation_count: int = 1,
+        dry_run: bool = False,
+        ctx: Optional[Context] = None,
+    ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         from dataclasses import asdict
 
         from credence.feeds.roots import expand_roots
@@ -245,7 +279,10 @@ def _register_feed_management_tools(server: MCPServer) -> None:
         audit_burst: int = 3,
         boredom_ratio: float = 0.60,
         expand_roots: bool = True,
+        ctx: Optional[Context] = None,
     ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         from dataclasses import asdict
 
         from credence.feeds.boredom import run_boredom_cycle
@@ -268,12 +305,24 @@ def _register_feed_management_tools(server: MCPServer) -> None:
         description="Retrieve domain-level reputation score, status, and BuzzFeed Doctrine redemption progress.",
     )
     async def get_domain_reputation_tool(domain: str) -> str:
-        from credence.feeds.reputation import get_or_create_domain_reputation, normalize_domain
+        from credence.feeds.reputation import normalize_domain
+        from credence.models import DomainReputation
 
+        clean_domain = normalize_domain(domain)
         await init_db()
         async with get_async_session() as session:
-            rec = await get_or_create_domain_reputation(session, normalize_domain(domain))
-            return json.dumps(rec.model_dump(mode="json"), indent=2)
+            rec = (await session.exec(select(DomainReputation).where(DomainReputation.domain == clean_domain))).first()
+            if rec is not None:
+                return json.dumps(rec.model_dump(mode="json"), indent=2)
+            return json.dumps(
+                {
+                    "domain": clean_domain,
+                    "reputation_score": 50.0,
+                    "status": "NEUTRAL",
+                    "polling_backoff_factor": 1.0,
+                },
+                indent=2,
+            )
         return "{}"
 
     @server.tool(
@@ -293,7 +342,9 @@ def _register_feed_management_tools(server: MCPServer) -> None:
         name="credence_appeal_domain_quarantine",
         description="File an expedited BuzzFeed News Doctrine redemption appeal for a quarantined domain.",
     )
-    async def appeal_domain_quarantine_tool(domain: str) -> str:
+    async def appeal_domain_quarantine_tool(domain: str, ctx: Optional[Context] = None) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         from credence.feeds.reputation import get_or_create_domain_reputation, normalize_domain
 
         await init_db()
@@ -330,7 +381,9 @@ def _register_feed_management_tools(server: MCPServer) -> None:
         name="credence_remove_feed_subscription",
         description="Unsubscribe and remove a syndicated feed by URL.",
     )
-    async def remove_feed_subscription_tool(feed_url: str) -> str:
+    async def remove_feed_subscription_tool(feed_url: str, ctx: Optional[Context] = None) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         from credence.models import FeedSubscription
 
         await init_db()

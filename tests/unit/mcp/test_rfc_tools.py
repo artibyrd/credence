@@ -18,8 +18,15 @@ from credence.server.mcp.server import create_mcp_server
 
 @pytest.mark.asyncio
 async def test_mcp_governance_tools_and_resources() -> None:
-    """Verify FastMCP 2.0 governance tools and resources execute and return valid JSON."""
-    server = create_mcp_server()
+    """Verify FastMCP 2.0 governance tools and resources execute and respect stdio vs http boundaries."""
+    server = create_mcp_server(transport_mode="stdio")
+
+    # Public HTTP exposes read-only RFC listing/lookup but excludes authoring/benchmark mutators
+    http_server = create_mcp_server(transport_mode="http")
+    assert http_server._tool_manager.get_tool("credence_list_rfcs") is not None
+    assert http_server._tool_manager.get_tool("credence_get_rfc") is not None
+    assert http_server._tool_manager.get_tool("credence_validate_standard") is None
+    assert http_server._tool_manager.get_tool("credence_benchmark_standard") is None
 
     # 1. Test credence_list_rfcs tool
     list_tool = server._tool_manager.get_tool("credence_list_rfcs")

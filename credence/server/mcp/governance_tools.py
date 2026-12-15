@@ -17,7 +17,7 @@ import json
 import logging
 from typing import Optional
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 
 from credence.pipeline.rfc import (
     RFCStage,
@@ -26,12 +26,26 @@ from credence.pipeline.rfc import (
     run_synthetic_benchmark,
     validate_catalog_yaml,
 )
+from credence.server.middleware.security import OperatorAuthError, require_operator
 
 logger = logging.getLogger("credence.server.mcp")
 
 
-def _register_governance_tools(server: MCPServer) -> None:
-    """Register RFC standards governance tools."""
+def _guard_operator(ctx: Optional[Context], transport_mode: str) -> Optional[str]:
+    """Enforce action-level operator authorization for standard-authoring governance tools."""
+    try:
+        require_operator(ctx, transport_mode=transport_mode, allow_loopback=False)
+        return None
+    except OperatorAuthError as exc:
+        return json.dumps({"status": "unauthorized", "error": str(exc)}, indent=2)
+
+
+def _register_governance_tools(
+    server: MCPServer,
+    transport_mode: str = "http",
+    include_privileged: bool = False,
+) -> None:
+    """Register read-only RFC query tools always, and authoring/benchmark tools on stdio only."""
 
     @server.tool(
         name="credence_list_rfcs",
@@ -70,38 +84,48 @@ def _register_governance_tools(server: MCPServer) -> None:
         data["votes"] = [v.model_dump(mode="json") for v in votes]
         return json.dumps(data, indent=2)
 
-    @server.tool(
-        name="credence_validate_standard",
-        description="Lint and validate a candidate YAML standard catalog string against AST rules (<0.3s gate).",
-    )
-    async def validate_standard(yaml_content: str) -> str:
-        is_valid, errors, catalog = validate_catalog_yaml(yaml_content)
-        return json.dumps(
-            {
-                "valid": is_valid,
-                "errors": errors,
-                "catalog_hash": catalog.catalog_hash if catalog else None,
-                "catalog_id": catalog.catalog_id if catalog else None,
-                "rules_count": sum(len(c.rules) for c in catalog.clusters) if catalog else 0,
-            },
-            indent=2,
+    if include_privileged:
+
+        @server.tool(
+            name="credence_validate_standard",
+            description="Lint and validate a candidate YAML standard catalog string against AST rules (<0.3s gate).",
         )
+        async def validate_standard(yaml_content: str, ctx: Optional[Context] = None) -> str:
+            if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+                return auth_err
+            is_valid, errors, catalog = validate_catalog_yaml(yaml_content)
+            return json.dumps(
+                {
+                    "valid": is_valid,
+                    "errors": errors,
+                    "catalog_hash": catalog.catalog_hash if catalog else None,
+                    "catalog_id": catalog.catalog_id if catalog else None,
+                    "rules_count": sum(len(c.rules) for c in catalog.clusters) if catalog else 0,
+                },
+                indent=2,
+            )
 
-    @server.tool(
-        name="credence_benchmark_standard",
-        description="Execute the Synthetic Benchmark Gauntlet on a candidate standard YAML against test fixtures and Golden Baseline.",
-    )
-    async def benchmark_standard(yaml_content: str, fixtures_json: Optional[str] = None) -> str:
-        is_valid, errors, catalog = validate_catalog_yaml(yaml_content)
-        if not is_valid or not catalog:
-            return json.dumps({"error": "Invalid catalog YAML", "errors": errors}, indent=2)
+        @server.tool(
+            name="credence_benchmark_standard",
+            description="Execute the Synthetic Benchmark Gauntlet on a candidate standard YAML against test fixtures and Golden Baseline.",
+        )
+        async def benchmark_standard(
+            yaml_content: str,
+            fixtures_json: Optional[str] = None,
+            ctx: Optional[Context] = None,
+        ) -> str:
+            if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+                return auth_err
+            is_valid, errors, catalog = validate_catalog_yaml(yaml_content)
+            if not is_valid or not catalog:
+                return json.dumps({"error": "Invalid catalog YAML", "errors": errors}, indent=2)
 
-        fixtures = []
-        if fixtures_json:
-            try:
-                fixtures = json.loads(fixtures_json)
-            except Exception as e:
-                return json.dumps({"error": f"Failed to parse fixtures_json: {e}"}, indent=2)
+            fixtures = []
+            if fixtures_json:
+                try:
+                    fixtures = json.loads(fixtures_json)
+                except Exception as e:
+                    return json.dumps({"error": f"Failed to parse fixtures_json: {e}"}, indent=2)
 
-        report = run_synthetic_benchmark(catalog, fixtures)
-        return json.dumps(report.model_dump(mode="json"), indent=2)
+            report = run_synthetic_benchmark(catalog, fixtures)
+            return json.dumps(report.model_dump(mode="json"), indent=2)

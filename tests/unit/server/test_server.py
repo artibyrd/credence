@@ -15,7 +15,7 @@ from credence.server.app import create_mcp_server
 @pytest.mark.unit
 async def test_fastmcp_server_initialization() -> None:
     """Verify FastMCP server initializes with expected name, tools, resources, and prompts."""
-    server = create_mcp_server()
+    server = create_mcp_server(transport_mode="stdio")
     assert server.name == "credence"
 
     tools = await server.list_tools()
@@ -58,8 +58,8 @@ async def test_fastmcp_server_initialization() -> None:
 
 @pytest.mark.unit
 async def test_fastmcp_evaluate_text_tool() -> None:
-    """Verify credence_evaluate_text tool directly audits raw text without network requests."""
-    server = create_mcp_server()
+    """Verify credence_evaluate_text tool signs in stdio mode and stays unsigned on unauth HTTP."""
+    server = create_mcp_server(transport_mode="stdio")
 
     raw_text = (
         "Either you are 100% on our side, or you are an enemy of the people! Those ignorant cowards hate progress."
@@ -75,6 +75,17 @@ async def test_fastmcp_evaluate_text_tool() -> None:
     assert len(data["violations"]) >= 2
     assert any(v["rule_id"] == "FALLACY-2.2" for v in data["violations"])
     assert data["node_signature"] is not None
+
+    # Unauthenticated HTTP transport must run offline heuristics unsigned
+    http_server = create_mcp_server(transport_mode="http")
+    http_res: Any = await http_server.call_tool(
+        "credence_evaluate_text",
+        {"text": raw_text, "title": "Test Fallacy Snippet"},
+    )
+    http_data = json.loads(http_res.content[0].text)
+    assert http_data["suspicion_score"] > 0.0
+    assert http_data["node_signature"] is None
+    assert http_data["node_pubkey"] is None
 
 
 @pytest.mark.unit
@@ -150,7 +161,7 @@ async def test_fastmcp_quota_and_resources() -> None:
 @pytest.mark.unit
 async def test_fastmcp_human_report_resource_and_prompt(db_session: Any) -> None:
     """Verify human report resource formatting and explain prompt template."""
-    server = create_mcp_server()
+    server = create_mcp_server(transport_mode="stdio")
 
     # 1. Test explain prompt template
     prompt_res: Any = await server.get_prompt("explain_audit_report_prompt", {"identifier": "https://example.com/news"})
@@ -455,8 +466,8 @@ async def test_fastmcp_health_tool_and_resource() -> None:
 
 @pytest.mark.unit
 async def test_fastmcp_sentinel_tools() -> None:
-    """Verify FastMCP credence_set_feed_sentinel_mode and credence_list_sentinel_sources tools."""
-    server = create_mcp_server()
+    """Verify FastMCP credence_set_feed_sentinel_mode and credence_list_sentinel_sources tools (stdio)."""
+    server = create_mcp_server(transport_mode="stdio")
 
     # 1. Enable sentinel mode via FastMCP tool
     set_res: Any = await server.call_tool(
