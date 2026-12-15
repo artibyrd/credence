@@ -134,9 +134,11 @@ async def api_set_operational_profile(request: Any) -> Any:
     from credence.config import CostProfile, settings
     from credence.mesh.hardware_guard import compute_max_mesh_peers
 
-    auth_err = _check_admin_auth(request)
-    if auth_err:
-        return auth_err
+    if not bool(_check_admin_auth(request)):
+        return JSONResponse(
+            {"error": "Unauthorized: Administrator authentication required to update operational profile"},
+            status_code=401,
+        )
 
     try:
         data = await request.json()
@@ -208,7 +210,7 @@ async def api_auth_config(request: Any) -> Any:
 
     has_google = bool(settings.CREDENCE_OAUTH_GOOGLE_CLIENT_ID)
     has_github = bool(settings.CREDENCE_OAUTH_GITHUB_CLIENT_ID)
-    has_admin_key = bool(settings.CREDENCE_ADMIN_API_KEY) or settings.ENV != "production"
+    has_admin_key = bool((settings.CREDENCE_ADMIN_API_KEY or "").strip())
 
     return JSONResponse(
         {

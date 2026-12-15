@@ -7,6 +7,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlmodel import delete
 
+from credence.config import settings
 from credence.db import get_async_session, init_db
 from credence.identity import NodeIdentity, load_or_create_node_identity, sign_audit_report
 from credence.ingestion.extractor import ExtractedContent
@@ -17,7 +18,8 @@ from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
 from credence.server.app import app
 from credence.worker.leases import sign_claim_proof
 
-OPERATOR_HEADERS = {"X-Credence-Admin-Key": "dev_admin_key"}
+TEST_OPERATOR_KEY = "test-queue-operator-secret-key"
+OPERATOR_HEADERS = {"X-Credence-Admin-Key": TEST_OPERATOR_KEY}
 
 
 def signed_claim_payload(
@@ -38,6 +40,12 @@ def signed_claim_payload(
     if client_affinity:
         body["client_affinity"] = client_affinity
     return body
+
+
+@pytest.fixture(autouse=True)
+def inject_queue_operator_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inject test operator API key without relying on hardcoded dev fallbacks."""
+    monkeypatch.setattr(settings, "CREDENCE_ADMIN_API_KEY", TEST_OPERATOR_KEY)
 
 
 @pytest.fixture(autouse=True)

@@ -16,6 +16,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlmodel import delete, select
 
+from credence.config import settings
 from credence.db import get_async_session, init_db
 from credence.identity import (
     NodeIdentity,
@@ -36,7 +37,8 @@ from credence.worker.leases import resolve_model_family, sign_claim_proof
 
 pytestmark = pytest.mark.integration
 
-OPERATOR_HEADERS = {"X-Credence-Admin-Key": "dev_admin_key"}
+TEST_OPERATOR_KEY = "test-redteam-operator-secret-key"
+OPERATOR_HEADERS = {"X-Credence-Admin-Key": TEST_OPERATOR_KEY}
 
 
 def _claim_body(
@@ -57,6 +59,12 @@ def _claim_body(
     if worker_alias:
         body["worker_alias"] = worker_alias
     return body
+
+
+@pytest.fixture(autouse=True)
+def inject_redteam_operator_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inject test operator API key without relying on hardcoded dev fallbacks."""
+    monkeypatch.setattr(settings, "CREDENCE_ADMIN_API_KEY", TEST_OPERATOR_KEY)
 
 
 @pytest.fixture(autouse=True)

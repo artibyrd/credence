@@ -67,8 +67,11 @@ async def test_env_sentinel_sources_sync(db_session: AsyncSession, monkeypatch: 
 
 
 @pytest.mark.asyncio
-async def test_sentinel_rest_api(db_session: AsyncSession) -> None:
+async def test_sentinel_rest_api(db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test Starlette REST API endpoints for Sentinel Mode."""
+    from credence.config import settings as app_settings
+
+    monkeypatch.setattr(app_settings, "CREDENCE_ADMIN_API_KEY", "test_sentinel_operator_key")
     app = create_app()
     client = TestClient(app)
 
@@ -85,9 +88,10 @@ async def test_sentinel_rest_api(db_session: AsyncSession) -> None:
     )
     assert resp_unauth.status_code == 401
 
-    # 3. POST /api/feeds/sentinel valid configuration -> 200 OK
+    # 3. POST /api/feeds/sentinel valid configuration with operator credentials -> 200 OK
     resp_ok = client.post(
         "/api/feeds/sentinel",
+        headers={"Authorization": "Bearer test_sentinel_operator_key"},
         json={"target": "https://inmaricopa.com/feed/", "enabled": True, "interval_seconds": 180},
     )
     assert resp_ok.status_code == 200

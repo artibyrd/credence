@@ -12,7 +12,6 @@ Enforces:
 from __future__ import annotations
 
 import re
-import secrets
 import time
 from collections import deque
 from datetime import timedelta
@@ -24,7 +23,6 @@ from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.requests import Request
 
-from credence.config import settings
 from credence.identity import canonical_json_bytes
 from credence.ingestion.extractor import extract_clean_content
 from credence.ingestion.hasher import compute_content_sha256
@@ -56,17 +54,11 @@ _ENQUEUE_RATE_BUCKETS: Dict[str, Deque[float]] = {}
 
 def is_authenticated_operator(request: Request) -> bool:
     """Return True only when request carries explicit operator credentials (never loopback bypass)."""
-    api_key_hdr = request.headers.get("x-api-key", "").strip()
-    if api_key_hdr:
-        expected = settings.CREDENCE_ADMIN_API_KEY
-        if expected and secrets.compare_digest(api_key_hdr, expected):
-            return True
-        if settings.ENV != "production" and api_key_hdr in ("dev_admin_key", "local_admin_token"):  # noqa: S105
-            return True
     info = get_auth_identity(request)
     return bool(
         info.get("authenticated", False)
-        and info.get("method") in ("API_KEY", "DEV_KEY", "OAUTH_JWT", "CLOUDFLARE_ACCESS")
+        and info.get("role") == "OPERATOR"
+        and info.get("method") in ("API_KEY", "CLOUDFLARE_ACCESS")
     )
 
 

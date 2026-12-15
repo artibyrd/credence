@@ -231,13 +231,15 @@ async def test_fastmcp_human_report_resource_and_prompt(db_session: Any) -> None
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_starlette_rest_endpoints(db_session: Any) -> None:
+async def test_starlette_rest_endpoints(db_session: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Starlette REST API endpoints (/health, /api/reports, /api/sifter/status, /api/feeds/stream)."""
     import httpx
     from httpx import ASGITransport
 
+    from credence.config import settings as app_settings
     from credence.server.app import create_server_app
 
+    monkeypatch.setattr(app_settings, "CREDENCE_ADMIN_API_KEY", "test_starlette_rest_operator_key")
     app = create_server_app()
     transport = ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -290,9 +292,13 @@ async def test_starlette_rest_endpoints(db_session: Any) -> None:
         stream_data = res_stream.json()
         assert "items" in stream_data
 
-        # 5. Germinate endpoint
+        # 5. Germinate endpoint (authenticated operator)
         with patch("credence.germinate.export_catalog_to_disk", new_callable=AsyncMock):
-            res_germ = await client.post("/api/germinate", json={"burst": 0, "sync_mesh": False})
+            res_germ = await client.post(
+                "/api/germinate",
+                headers={"Authorization": "Bearer test_starlette_rest_operator_key"},
+                json={"burst": 0, "sync_mesh": False},
+            )
             assert res_germ.status_code == 200
             germ_data = res_germ.json()
             assert germ_data["status"] in ("germinated", "incremental_ready")
@@ -333,7 +339,11 @@ async def test_starlette_rest_endpoints(db_session: Any) -> None:
         )
 
         with patch("credence.feeds.boredom.run_boredom_cycle", new=AsyncMock(return_value=mock_summary)):
-            res_b_cycle = await client.post("/api/boredom/cycle", json={"burst": 1, "expand_roots": False})
+            res_b_cycle = await client.post(
+                "/api/boredom/cycle",
+                headers={"Authorization": "Bearer test_starlette_rest_operator_key"},
+                json={"burst": 1, "expand_roots": False},
+            )
             assert res_b_cycle.status_code == 200
             cycle_data = res_b_cycle.json()
             assert "headroom_daily_pct" in cycle_data

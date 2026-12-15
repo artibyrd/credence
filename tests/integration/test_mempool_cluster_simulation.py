@@ -25,6 +25,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlmodel import delete, select
 
+from credence.config import settings
 from credence.db import get_async_session, init_db
 from credence.identity import NodeIdentity, load_or_create_node_identity, sign_audit_report
 from credence.ingestion.hasher import compute_content_sha256, compute_simhash
@@ -38,7 +39,8 @@ from credence.worker.leases import sign_claim_proof
 
 pytestmark = pytest.mark.integration
 
-OPERATOR_HEADERS = {"X-Credence-Admin-Key": "dev_admin_key"}
+TEST_OPERATOR_KEY = "test-cluster-operator-secret-key"
+OPERATOR_HEADERS = {"X-Credence-Admin-Key": TEST_OPERATOR_KEY}
 
 
 def _claim_body(ident: NodeIdentity, model_slug: str, client_affinity: str | None = None) -> dict:
@@ -52,6 +54,12 @@ def _claim_body(ident: NodeIdentity, model_slug: str, client_affinity: str | Non
     if client_affinity:
         body["client_affinity"] = client_affinity
     return body
+
+
+@pytest.fixture(autouse=True)
+def inject_cluster_operator_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inject test operator API key without relying on hardcoded dev fallbacks."""
+    monkeypatch.setattr(settings, "CREDENCE_ADMIN_API_KEY", TEST_OPERATOR_KEY)
 
 
 @pytest.fixture(autouse=True)
