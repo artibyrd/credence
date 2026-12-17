@@ -72,7 +72,7 @@ async def _materialize_finalized_audits(
     """Persist Snapshot, Audit, and Violation rows strictly once consensus has finalized."""
     snapshot = (await session.exec(select(Snapshot).where(Snapshot.url == job.url))).first()
     if not snapshot:
-        first_rep_dict = next(
+        first_rep_dict: Dict[str, Any] = next(
             (staged_by_pubkey[pk].get("report", {}) for pk in completed_workers if pk in staged_by_pubkey),
             {},
         )

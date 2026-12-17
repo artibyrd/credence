@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -753,7 +754,8 @@ async def test_vector_17_and_18_mempool_expertise_telemetry_n4_n10_admission_gat
             },
         )
         assert sub.status_code == 200
-        return sub.json()
+        payload: dict[str, Any] = sub.json()
+        return payload
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -777,8 +779,8 @@ async def test_vector_17_and_18_mempool_expertise_telemetry_n4_n10_admission_gat
 
         # 17b. N10: Anonymous text:// 3-worker job MUST NOT accrue DomainMetric OR worker reputation telemetry
         async with get_async_session() as session:
-            await session.exec(delete(WorkerRecord))
-            await session.exec(delete(AuditJob))
+            await session.execute(delete(WorkerRecord))
+            await session.execute(delete(AuditJob))
             await session.commit()
 
         text_url = "text://vector17-farming-attempt"
@@ -813,7 +815,7 @@ async def test_vector_17_and_18_mempool_expertise_telemetry_n4_n10_admission_gat
         # Anonymous caller attempts to forge enqueued_by_pubkey=w1 (victim DoS!) -> MUST be ignored.
         # Pass 1 & Pass 2 MUST NOT accrue telemetry; Pass 3 finalizes -> ALL 3 workers accrue telemetry & DomainMetric!
         async with get_async_session() as session:
-            await session.exec(delete(AuditJob))
+            await session.execute(delete(AuditJob))
             await session.commit()
 
         n4_url = "https://sub1.beehive-journal.org/veil-review"

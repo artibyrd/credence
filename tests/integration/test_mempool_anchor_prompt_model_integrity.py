@@ -62,12 +62,12 @@ async def clean_slice3_state(monkeypatch: pytest.MonkeyPatch):
     reset_public_enqueue_rate_limit()
     await init_db()
     async with get_async_session() as session:
-        await session.exec(delete(Violation))
-        await session.exec(delete(Audit))
-        await session.exec(delete(Snapshot))
-        await session.exec(delete(AuditJob))
-        await session.exec(delete(WorkerRecord))
-        await session.exec(delete(DomainMetric))
+        await session.execute(delete(Violation))
+        await session.execute(delete(Audit))
+        await session.execute(delete(Snapshot))
+        await session.execute(delete(AuditJob))
+        await session.execute(delete(WorkerRecord))
+        await session.execute(delete(DomainMetric))
         await session.commit()
     yield
     reset_rate_limiters()
@@ -356,6 +356,7 @@ async def test_vector_20_verify_and_anchor_timestamp_score_model_and_cache_isola
     assert "LOW_SUSPICION" not in res_badge_mcp
 
     res_resource = await mcp_http.read_resource(f"credence://reports/{sha}")
+    assert isinstance(res_resource, list)
     res_resource_text = res_resource[0].content if hasattr(res_resource[0], "content") else str(res_resource[0])
     assert "error" in json.loads(res_resource_text)
 

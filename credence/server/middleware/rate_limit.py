@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict, deque
 from typing import Any, Deque, Optional
 
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -79,7 +79,8 @@ def resolve_trusted_proxy_hops() -> int:
 
 def extract_client_ip(request: Request) -> str:
     """Extract canonical client IP using rightmost-hop X-Forwarded-For semantics (fail-closed to peer IP)."""
-    raw_peer = request.client.host if getattr(request, "client", None) and request.client.host else ""
+    client = getattr(request, "client", None)
+    raw_peer = client.host if client is not None and client.host else ""
     peer_ip = _normalize_ip_token(raw_peer) or (raw_peer.strip() if raw_peer.strip() else "unknown")
 
     trusted_hops = resolve_trusted_proxy_hops()
@@ -196,7 +197,7 @@ class HttpRateLimitMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
         self.limiter = limiter or http_api_limiter
 
-    async def dispatch(self, request: Request, call_next: Any) -> Response:
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         if request.method == "OPTIONS" or request.url.path in EXEMPT_RATE_LIMIT_PATHS:
             return await call_next(request)
 
