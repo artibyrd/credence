@@ -465,9 +465,17 @@ def extract_root_domain(url: str) -> str:
         return "unknown-domain"
 
     try:
-        return ipaddress.ip_address(host).compressed
+        ip_obj = ipaddress.ip_address(host)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            return ip_obj.ipv4_mapped.compressed
+        return ip_obj.compressed
     except ValueError:
         pass
+
+    try:
+        host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return "unknown-domain"
 
     labels = [lbl for lbl in host.split(".") if lbl]
     if not labels:

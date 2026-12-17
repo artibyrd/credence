@@ -40,6 +40,7 @@ from credence.subjects.expertise import (
     _compute_prior_baseline,
     _parse_recent_deviations,
     compute_divergence_acceleration_dampening,
+    compute_metric_days_active,
     get_node_subject_metric_summary,
 )
 from credence.worker.leases import resolve_model_family
@@ -264,14 +265,18 @@ async def persist_verified_submission(
         subject_expertise_map: Optional[Dict[str, float]] = None
         peer_eval_counts: Dict[str, int] = {}
         peer_unique_domains: Optional[Dict[str, int]] = None
+        peer_days_active: Dict[str, float] = {}
         if subject_id:
             subject_expertise_map = {}
             peer_unique_domains = {}
             for w in participating_workers:
-                exp_val, eval_cnt, dom_cnt = await get_node_subject_metric_summary(session, w.worker_pubkey, subject_id)
+                exp_val, eval_cnt, dom_cnt, days_cnt = await get_node_subject_metric_summary(
+                    session, w.worker_pubkey, subject_id
+                )
                 subject_expertise_map[w.worker_pubkey] = exp_val
                 peer_eval_counts[w.worker_pubkey] = eval_cnt
                 peer_unique_domains[w.worker_pubkey] = dom_cnt
+                peer_days_active[w.worker_pubkey] = days_cnt
             dm_rows = (
                 await session.exec(
                     select(DomainMetric).where(
@@ -294,6 +299,7 @@ async def persist_verified_submission(
         else:
             for w in participating_workers:
                 peer_eval_counts[w.worker_pubkey] = max(w.consensus_evaluations_count, w.total_completed)
+                peer_days_active[w.worker_pubkey] = compute_metric_days_active(w.first_seen, w.last_seen)
 
         audits_list: List[Dict[str, Any]] = []
         scores_by_pubkey: Dict[str, float] = {}
@@ -355,6 +361,7 @@ async def persist_verified_submission(
             peer_baseline_deviations=peer_baseline_deviations,
             peer_eval_counts=peer_eval_counts,
             peer_unique_domains=peer_unique_domains,
+            peer_days_active=peer_days_active,
         )
 
         # Single-Lineage Galileo Auto-Escalation: expand quorum +1 (up to cap 4) before materializing Audits

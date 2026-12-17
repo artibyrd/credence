@@ -49,6 +49,7 @@ def _register_consensus_tools(server: MCPServer) -> None:
     async def get_consensus(content_sha256: str, subject_id: Optional[str] = None) -> str:
         from credence.mesh.consensus import BayesianConsensusAggregator
         from credence.models import DomainMetric
+        from credence.subjects.expertise import compute_metric_days_active
 
         await init_db()
         clean_hash = content_sha256 if content_sha256.startswith("sha256:") else f"sha256:{content_sha256}"
@@ -101,15 +102,18 @@ def _register_consensus_tools(server: MCPServer) -> None:
             exp_map = {}
             eval_counts: Optional[dict[str, int]] = None
             unique_domains: Optional[dict[str, int]] = None
+            days_active: Optional[dict[str, float]] = None
             if subject_id:
                 eval_counts = {}
                 unique_domains = {}
+                days_active = {}
                 stmt_metrics = select(DomainMetric).where(DomainMetric.subject_id == subject_id)
                 metrics = (await s.exec(stmt_metrics)).all()
                 for m in metrics:
                     exp_map[m.node_pubkey] = m.expertise_score
                     eval_counts[m.node_pubkey] = m.evaluations_count
                     unique_domains[m.node_pubkey] = m.unique_domains_count
+                    days_active[m.node_pubkey] = compute_metric_days_active(m.first_evaluated_at, m.last_evaluated_at)
 
             aggregator = BayesianConsensusAggregator()
             verdict = aggregator.compute_consensus(
@@ -118,6 +122,7 @@ def _register_consensus_tools(server: MCPServer) -> None:
                 subject_expertise_map=exp_map,
                 peer_eval_counts=eval_counts,
                 peer_unique_domains=unique_domains,
+                peer_days_active=days_active,
             )
             if verdict:
                 return json.dumps(verdict.model_dump(mode="json"), indent=2)

@@ -5,6 +5,7 @@ historical evaluations, concordance with network robust median, and verbatim
 citation grounding — completely eliminating reliance on static signed diplomas.
 """
 
+import ipaddress
 import json
 import math
 from dataclasses import dataclass, field
@@ -19,19 +20,37 @@ from credence.models import DomainMetric, utc_now
 
 EXPERTISE_MATURITY_EVALS = 20
 MAX_SEEN_DOMAINS = 50
+MIN_AUTHORITY_DAYS_ACTIVE = 14
 MIN_AUTHORITY_DOMAINS = 5
 MIN_AUTHORITY_EVALS = 25
 RECENT_WINDOW_SIZE = 20
 SLASH_STREAK_THRESHOLD = 3
 
 
+def compute_metric_days_active(
+    first_at: Optional[datetime],
+    last_at: Optional[datetime],
+) -> float:
+    """Compute non-negative elapsed longevity in days between two timestamps (UTC-normalized)."""
+    if first_at is None or last_at is None:
+        return 0.0
+    first_utc = first_at if first_at.tzinfo is not None else first_at.replace(tzinfo=timezone.utc)
+    last_utc = last_at if last_at.tzinfo is not None else last_at.replace(tzinfo=timezone.utc)
+    return max(0.0, (last_utc - first_utc).total_seconds() / 86400.0)
+
+
 def _normalize_domain(origin_fqdn: Optional[str]) -> Optional[str]:
-    """Normalize an origin URL or FQDN via extract_root_domain, returning None when invalid."""
+    """Normalize an origin URL or FQDN via extract_root_domain, returning None for invalid hosts or raw IP literals."""
     if not origin_fqdn or not isinstance(origin_fqdn, str):
         return None
     normalized = extract_root_domain(origin_fqdn)
     if not normalized or normalized == "unknown-domain" or "." not in normalized:
         return None
+    try:
+        ipaddress.ip_address(normalized)
+        return None
+    except ValueError:
+        pass
     return normalized
 
 
@@ -256,15 +275,20 @@ async def get_node_subject_metric_summary(
     session: AsyncSession,
     node_pubkey: str,
     subject_id: str,
-) -> tuple[float, int, int]:
-    """Return (expertise_score, evaluations_count, unique_domains_count) for a node in a subject."""
+) -> tuple[float, int, int, float]:
+    """Return (expertise_score, evaluations_count, unique_domains_count, days_active) for a node in a subject."""
     stmt = select(DomainMetric).where(
         DomainMetric.node_pubkey == node_pubkey,
         DomainMetric.subject_id == subject_id,
     )
     record = (await session.exec(stmt)).first()
     if record:
-        return record.expertise_score, record.evaluations_count, record.unique_domains_count
+        return (
+            record.expertise_score,
+            record.evaluations_count,
+            record.unique_domains_count,
+            compute_metric_days_active(record.first_evaluated_at, record.last_evaluated_at),
+        )
 
     if "." in subject_id:
         parent_id = subject_id.rsplit(".", 1)[0]
@@ -278,9 +302,10 @@ async def get_node_subject_metric_summary(
                 round(max(0.05, parent_record.expertise_score * 0.85), 4),
                 parent_record.evaluations_count,
                 parent_record.unique_domains_count,
+                compute_metric_days_active(parent_record.first_evaluated_at, parent_record.last_evaluated_at),
             )
 
-    return 0.05, 0, 0
+    return 0.05, 0, 0, 0.0
 
 
 async def get_node_subject_expertise(
@@ -289,7 +314,7 @@ async def get_node_subject_expertise(
     subject_id: str,
 ) -> float:
     """Query or compute empirical expertise score for a node in a subject."""
-    exp, _, _ = await get_node_subject_metric_summary(session, node_pubkey, subject_id)
+    exp, _, _, _ = await get_node_subject_metric_summary(session, node_pubkey, subject_id)
     return exp
 
 

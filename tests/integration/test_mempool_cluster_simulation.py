@@ -502,6 +502,7 @@ async def test_mempool_single_lineage_galileo_escalation(cluster_identities: dic
                 bounties_cleared=25,
                 grounded_violations_count=10,
                 quality_score=0.85,
+                first_seen=datetime.now(timezone.utc) - timedelta(days=20),
             )
         )
         await session.commit()
@@ -815,6 +816,7 @@ async def test_mempool_slow_drip_and_periodic_hijack_blocked_on_worker_record(
                 median_deviations_sum=400.0,  # prior 20 had 0.0 sum -> baseline=0.0!
                 recent_deviations_json=json.dumps(periodic_history),
                 quality_score=0.90,
+                first_seen=datetime.now(timezone.utc) - timedelta(days=30),
             )
         )
         await session.commit()

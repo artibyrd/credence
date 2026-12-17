@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from credence.pipeline.schemas import AuditReport
 from credence.pipeline.scoring import classify_verdict
 from credence.subjects.expertise import (
+    MIN_AUTHORITY_DAYS_ACTIVE,
     MIN_AUTHORITY_DOMAINS,
     MIN_AUTHORITY_EVALS,
     compute_divergence_acceleration_dampening,
@@ -89,6 +90,7 @@ class BayesianConsensusAggregator:
         peer_baseline_deviations: Optional[Dict[str, Optional[float]]] = None,
         peer_eval_counts: Optional[Dict[str, int]] = None,
         peer_unique_domains: Optional[Dict[str, int]] = None,
+        peer_days_active: Optional[Dict[str, float]] = None,
     ) -> List[Dict[str, Any]]:
         peer_meta: List[Dict[str, Any]] = []
         recent_map = peer_recent_deviations or {}
@@ -106,6 +108,9 @@ class BayesianConsensusAggregator:
             eval_count: Optional[int] = int(peer_eval_counts.get(pubkey, 0)) if peer_eval_counts is not None else None
             unique_domains: Optional[int] = (
                 int(peer_unique_domains.get(pubkey, 0)) if peer_unique_domains is not None else None
+            )
+            days_active: Optional[float] = (
+                float(peer_days_active.get(pubkey, 0.0)) if peer_days_active is not None else None
             )
 
             domain_exp = exp_map.get(pubkey, 0.05) if subject_id else 0.5
@@ -140,6 +145,7 @@ class BayesianConsensusAggregator:
                     "is_satire": att.is_satire,
                     "evaluations_count": eval_count,
                     "unique_domains_count": unique_domains,
+                    "days_active": days_active,
                     "recent_deviations": recent_map.get(pubkey, []),
                     "baseline_deviation": baseline_map.get(pubkey),
                     "galileo_dampening": 1.0,
@@ -155,6 +161,9 @@ class BayesianConsensusAggregator:
             return False
         unique_domains = p.get("unique_domains_count")
         if unique_domains is not None and int(unique_domains) < MIN_AUTHORITY_DOMAINS:
+            return False
+        days_active = p.get("days_active")
+        if days_active is not None and float(days_active) < MIN_AUTHORITY_DAYS_ACTIVE:
             return False
         if p.get("domain_exp", 0.0) >= 0.70:
             return True
@@ -239,6 +248,7 @@ class BayesianConsensusAggregator:
         peer_baseline_deviations: Optional[Dict[str, Optional[float]]] = None,
         peer_eval_counts: Optional[Dict[str, int]] = None,
         peer_unique_domains: Optional[Dict[str, int]] = None,
+        peer_days_active: Optional[Dict[str, float]] = None,
     ) -> Optional[ConsensusVerdict]:
         """Calculate subject-weighted Bayesian consensus across signed attestations."""
         if not attestations:
@@ -254,6 +264,7 @@ class BayesianConsensusAggregator:
             peer_baseline_deviations=peer_baseline_deviations,
             peer_eval_counts=peer_eval_counts,
             peer_unique_domains=peer_unique_domains,
+            peer_days_active=peer_days_active,
         )
         self._apply_galileo_dampening(peer_meta)
         median_score = self._compute_median_score(peer_meta, subject_id)

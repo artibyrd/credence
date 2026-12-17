@@ -57,7 +57,7 @@ def _get_badge_palette(badge_id: str) -> Tuple[str, str, str]:
         return BADGE_ACCENTS["amber"]
     if any(k in b_id for k in ("flagged", "deceptive", "modified")):
         return BADGE_ACCENTS["rose"]
-    if any(k in b_id for k in ("sprout", "neutral", "night", "weekend")):
+    if any(k in b_id for k in ("sprout", "neutral", "night", "weekend", "unaudited")):
         return BADGE_ACCENTS["slate"]
     return BADGE_ACCENTS["cyan"]
 
@@ -398,11 +398,17 @@ def generate_attestation_badge_svg(
     is_modified: bool = False,
 ) -> str:
     """Generate vector SVG badge for article attestations."""
+    norm_class = (classification or "").strip().upper()
     if is_modified:
         badge_id = "modified_post_audit"
         score_val = "⚠️ MODIFIED"
         title = "Article Attestation"
         icon = "⚠️"
+    elif norm_class == "UNAUDITED":
+        badge_id = "attestation_unaudited"
+        score_val = "UNAUDITED"
+        title = "Credence Unaudited"
+        icon = "🔍"
     elif suspicion_score <= 20.0:
         badge_id = "attestation_verified"
         score_val = f"{100.0 - suspicion_score:.1f}"
@@ -427,7 +433,7 @@ def generate_attestation_badge_svg(
         theme=theme,
         custom_title=title,
         custom_icon=icon,
-        is_unlocked=not is_modified and suspicion_score <= 60.0,
+        is_unlocked=not is_modified and norm_class != "UNAUDITED" and suspicion_score <= 60.0,
     )
 
 

@@ -192,6 +192,20 @@ async def migrate_db_v1_to_v2(engine: AsyncEngine) -> None:
                     for col_name, col_def in domain_migrations:
                         if col_name not in cols_dom:
                             await conn.exec_driver_sql(f"ALTER TABLE domainmetric ADD COLUMN {col_name} {col_def};")
+                    # N14: Clamp legacy pre-v2.29.0 rows that accumulated inflated unique_domains_count
+                    # without seen_domains_json provenance so they cannot bypass the earned-domain gate.
+                    await conn.exec_driver_sql(
+                        """
+                        UPDATE domainmetric
+                        SET unique_domains_count = 1,
+                            expertise_score = CASE
+                                WHEN expertise_score > 0.65 THEN 0.65
+                                ELSE expertise_score
+                            END
+                        WHERE (seen_domains_json IS NULL OR TRIM(seen_domains_json) IN ('', '[]'))
+                          AND unique_domains_count > 1;
+                        """
+                    )
             except Exception:
                 pass
 

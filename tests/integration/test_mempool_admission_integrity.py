@@ -930,3 +930,42 @@ async def test_vector_17_and_18_mempool_expertise_telemetry_n4_n10_admission_gat
             assert dm_w2_after is not None and dm_w2_after.evaluations_count == 2
             assert dm_w2_after.unique_domains_count == 1
             assert json.loads(dm_w2_after.seen_domains_json) == ["beehive-journal.org"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_n9_unaudited_attestation_badge_never_renders_verified() -> None:
+    """N9: Unaudited URLs and hashes render 'Credence Unaudited' (never 'Credence Verified: 100.0')."""
+    from credence.mesh.badges import generate_attestation_badge_svg
+    from credence.server.mcp.server import create_mcp_server
+
+    svg = generate_attestation_badge_svg(
+        content_sha256="sha256:" + "0" * 64,
+        suspicion_score=0.0,
+        classification="UNAUDITED",
+    )
+    assert "Credence Unaudited" in svg
+    assert "UNAUDITED" in svg
+    assert "Credence Verified" not in svg
+    assert "100.0" not in svg
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.get("/api/badge/attestation/https://never-audited.example.org/post")
+        assert res.status_code == 200
+        assert "Credence Unaudited" in res.text
+        assert "Credence Verified" not in res.text
+        assert "100.0" not in res.text
+
+    mcp_http = create_mcp_server(transport_mode="http")
+    badge_fn = mcp_http._tool_manager._tools["credence_generate_badge"].fn
+    mcp_res = json.loads(
+        await badge_fn(
+            modality="attestation",
+            identifier="https://never-audited.example.org/post",
+            format="json",
+        )
+    )
+    assert "Credence Unaudited" in mcp_res["svg"]
+    assert "Credence Verified" not in mcp_res["svg"]
+    assert 'status="UNAUDITED"' in mcp_res["component_html"]

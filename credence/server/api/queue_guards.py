@@ -361,6 +361,7 @@ def compute_consensus_verdict(
     peer_baseline_deviations: Optional[Dict[str, Optional[float]]] = None,
     peer_eval_counts: Optional[Dict[str, int]] = None,
     peer_unique_domains: Optional[Dict[str, int]] = None,
+    peer_days_active: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Compute quality-weighted Bayesian consensus verdict with acceleration-dampened Galileo Rule."""
     if not audits:
@@ -435,6 +436,7 @@ def compute_consensus_verdict(
         peer_baseline_deviations=peer_baseline_deviations,
         peer_eval_counts=peer_eval_counts,
         peer_unique_domains=peer_unique_domains,
+        peer_days_active=peer_days_active,
     )
     sorted_scores = sorted(scores)
     mid = len(sorted_scores) // 2
