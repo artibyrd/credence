@@ -14,19 +14,43 @@ from credence.taxonomy_loader import TaxonomyRegistry
 
 _AMBIENT_LLM_KEY_VARS = (
     "ANTHROPIC_API_KEY",
+    "CREDENCE_GEMINI_API_KEY",
+    "CREDENCE_LLM_PROVIDER",
+    "CREDENCE_MODEL_API_KEY",
+    "DEEPSEEK_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "OLLAMA_BASE_URL",
+    "OLLAMA_HOST",
     "OPENAI_API_KEY",
+    "OPENAI_COMPATIBLE_BASE_URL",
     "OPENROUTER_API_KEY",
+    "VERTEX_BEARER_TOKEN",
+)
+
+_AMBIENT_LLM_SETTINGS_ATTRS = (
+    "ANTHROPIC_API_KEY",
+    "CREDENCE_GEMINI_API_KEY",
+    "CREDENCE_LLM_PROVIDER",
+    "CREDENCE_MODEL_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY",
+    "OLLAMA_BASE_URL",
+    "OLLAMA_HOST",
+    "OPENAI_API_KEY",
 )
 
 
 @pytest.fixture(autouse=True)
 def auto_hermetic_unit_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Scrub ambient commercial LLM API keys during hermetic unit tests ($0.00, offline)."""
+    """Scrub ambient LLM env vars and pre-loaded settings singleton fields during unit tests ($0.00, offline)."""
     if request.node.get_closest_marker("unit") is not None:
+        from credence.config import settings
+
         for var in _AMBIENT_LLM_KEY_VARS:
             monkeypatch.delenv(var, raising=False)
+        for attr in _AMBIENT_LLM_SETTINGS_ATTRS:
+            monkeypatch.setattr(settings, attr, None)
 
 
 @pytest.fixture(autouse=True)
