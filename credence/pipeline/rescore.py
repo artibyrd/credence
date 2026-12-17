@@ -21,7 +21,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from credence.config import NodeRole, settings
 from credence.ingestion.extractor import ExtractedContent, extract_clean_content
 from credence.ingestion.snapshot import DualCaptureResult
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 from credence.pipeline.evaluator import evaluate_snapshot
 from credence.pipeline.governor import check_budget_before_call, get_active_api_key
 from credence.pipeline.schemas import AuditReport
@@ -61,8 +61,9 @@ async def rescore_heuristic_audits(
         select(Audit, Snapshot)
         .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
         .where(
+            public_audit_clause(),
             (col(Audit.quota_preserved) == True)  # noqa: E712
-            | (col(Audit.evaluation_method).like("offline_structural_heuristic%"))
+            | (col(Audit.evaluation_method).like("offline_structural_heuristic%")),
         )
         .order_by(col(Audit.audited_at).asc())
         .limit(limit)

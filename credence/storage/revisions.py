@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 
 
 class RevisionEntry(BaseModel):
@@ -144,7 +144,7 @@ async def get_url_revision_history(session: AsyncSession, url: str) -> Trajector
     stmt = (
         select(Snapshot, Audit)
         .join(Audit, col(Audit.snapshot_id) == col(Snapshot.id))
-        .where(col(Snapshot.url) == url)
+        .where(public_audit_clause(), col(Snapshot.url) == url)
         .order_by(col(Snapshot.captured_at).asc(), col(Audit.audited_at).asc())
     )
 

@@ -445,6 +445,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--continuous", action="store_true", default=True, help="Poll continuously")
     p_worker.add_argument("--once", action="store_true", default=False, help="Process a single poll cycle and exit")
     p_worker.add_argument("--max-jobs", type=int, default=None, help="Maximum jobs to complete before stopping")
+    p_worker.add_argument(
+        "--no-fetch",
+        action="store_true",
+        default=False,
+        help="Skip URL-only jobs lacking coordinator-captured text instead of making direct outbound HTTP fetches",
+    )
 
     return parser
 

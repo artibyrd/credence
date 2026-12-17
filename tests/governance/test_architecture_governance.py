@@ -521,3 +521,65 @@ def test_hermetic_unit_env_scrubs_ambient_llm_keys() -> None:
         assert var in conftest_text, f"tests/conftest.py must scrub {var} during unit tests"
         assert os.environ.get(var) is None, f"Ambient {var} leaked into hermetic unit test environment"
     assert get_llm_provider() is None, "Ambient LLM provider leaked via pre-loaded settings singleton in unit tests"
+
+
+@pytest.mark.unit
+def test_all_audit_queries_enforce_public_audit_clause() -> None:
+    """Verify every `select(...Audit...)` query in `credence/` applies `public_audit_clause()`.
+
+    Prevents single-key unauthenticated remote `verify_and_anchor` receipts
+    (`fastmcp_remote_worker_anchor`) from leaking into any public cache, badge,
+    history, relay, export, or aggregate reader.
+    """
+
+    def _references_audit_model(node: ast.AST) -> bool:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and sub.id == "Audit":
+                return True
+        return False
+
+    def _has_public_audit_clause_call(node: ast.AST) -> bool:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                fn = sub.func
+                if isinstance(fn, ast.Name) and fn.id == "public_audit_clause":
+                    return True
+                if isinstance(fn, ast.Attribute) and fn.attr == "public_audit_clause":
+                    return True
+        return False
+
+    def _stmt_selects_audit(node: ast.AST) -> list[int]:
+        lines: list[int] = []
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                fn = sub.func
+                is_select = (isinstance(fn, ast.Name) and fn.id == "select") or (
+                    isinstance(fn, ast.Attribute) and fn.attr == "select"
+                )
+                if is_select and any(_references_audit_model(arg) for arg in sub.args):
+                    lines.append(sub.lineno)
+        return lines
+
+    violations: list[str] = []
+    for py_file in sorted(SRC_ROOT.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        source = py_file.read_text(encoding="utf-8")
+        if "Audit" not in source or "select(" not in source:
+            continue
+        tree = ast.parse(source, filename=str(py_file))
+
+        for stmt in ast.walk(tree):
+            if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)):
+                continue
+            select_lines = _stmt_selects_audit(stmt)
+            if not select_lines:
+                continue
+            # Require public_audit_clause() on the query expression itself (not just somewhere else in the file)
+            if not _has_public_audit_clause_call(stmt):
+                rel = py_file.relative_to(REPO_ROOT)
+                violations.append(f"{rel}:L{select_lines[0]}")
+
+    assert not violations, "Unfiltered select(...Audit...) queries missing public_audit_clause():\n" + "\n".join(
+        f"  - {v}" for v in sorted(set(violations))
+    )

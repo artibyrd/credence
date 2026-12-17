@@ -22,15 +22,19 @@ from credence.db import get_async_session
 from credence.identity import verify_audit_signature
 from credence.models import AuditJob, WorkerRecord, utc_now
 from credence.pipeline.schemas import AuditReport
+from credence.pipeline.scoring import validate_score_and_classification_consistency
 from credence.pipeline.subagents import validate_grounded_quote
 from credence.server.api.queue_guards import (
     MODEL_SLUG_REGEX,
     check_public_enqueue_rate_limit,
     compute_consensus_verdict,
+    compute_effective_quorum,
+    has_met_consensus_quorum,
     is_authenticated_operator,
     resolve_authoritative_enqueue_content,
     sanitize_worker_alias,
     validate_enqueue_payload,
+    validate_submit_model_binding,
     validate_violation_safety,
     validate_worker_pubkey,
     verify_claim_proof,
@@ -102,13 +106,13 @@ async def api_queue_enqueue(request: Request) -> JSONResponse:
     except Exception:
         return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
 
-    validated, err = validate_enqueue_payload(body)
+    is_operator = is_authenticated_operator(request)
+    validated, err = validate_enqueue_payload(body, is_operator=is_operator)
     if err or validated is None:
         return JSONResponse({"error": err or "Invalid enqueue payload"}, status_code=400)
 
     url = validated["url"]
-    is_operator = is_authenticated_operator(request)
-    if not is_operator and not url.startswith("text://") and not check_public_enqueue_rate_limit(request):
+    if not is_operator and not check_public_enqueue_rate_limit(request):
         return JSONResponse({"error": "Public enqueue rate limit exceeded; retry shortly"}, status_code=429)
 
     async with get_async_session() as session:
@@ -122,7 +126,7 @@ async def api_queue_enqueue(request: Request) -> JSONResponse:
                     "job_id": existing_job.job_id,
                     "url": existing_job.url,
                     "priority": existing_job.priority,
-                    "target_quorum": existing_job.target_quorum,
+                    "target_quorum": compute_effective_quorum(existing_job),
                 }
             )
 
@@ -143,8 +147,10 @@ async def api_queue_enqueue(request: Request) -> JSONResponse:
             normalized_text=norm_text,
             priority=validated["priority"],
             client_affinity=validated["client_affinity"],
+            enqueued_by_pubkey=validated["enqueued_by_pubkey"],
             subject_id=validated.get("subject_id"),
             target_quorum=validated["target_quorum"],
+            is_operator_enqueued=is_operator,
             status="pending",
         )
         session.add(job)
@@ -237,7 +243,7 @@ async def api_queue_claim(request: Request) -> JSONResponse:
                     continue
                 if any(entry.get("worker_pubkey") == worker_pubkey for entry in leases):
                     continue
-                if len(completed_models) >= job.target_quorum:
+                if has_met_consensus_quorum(job, completed_workers, completed_models):
                     continue
                 if client_affinity and job.client_affinity != client_affinity:
                     continue
@@ -353,6 +359,15 @@ async def api_queue_submit(request: Request) -> JSONResponse:
             if matched_lease is None:
                 return JSONResponse({"error": "No active unexpired lease held by worker for this job"}, status_code=403)
 
+            model_bind_err = validate_submit_model_binding(
+                matched_lease=matched_lease,
+                model_slug=model_slug,
+                model_family=model_family,
+                evaluation_model=report_obj.evaluation_model,
+            )
+            if model_bind_err:
+                return JSONResponse({"error": model_bind_err}, status_code=422)
+
             completed_models = json.loads(job.completed_models_json or "[]")
             completed_workers = json.loads(job.completed_workers_json or "[]")
             if worker_pubkey in completed_workers or model_family in completed_models:
@@ -387,6 +402,16 @@ async def api_queue_submit(request: Request) -> JSONResponse:
                         status_code=422,
                     )
 
+            # 4. Server-Side Evidence-to-Score & Classification Consistency Verification (P0-3)
+            score_err = validate_score_and_classification_consistency(
+                violations=report_obj.violations,
+                suspicion_score=report_obj.suspicion_score,
+                classification=report_obj.classification,
+                is_satire=report_obj.is_satire,
+            )
+            if score_err:
+                return JSONResponse({"error": score_err}, status_code=422)
+
             awards, is_consensus_ready = await persist_verified_submission(
                 session=session,
                 job=job,
@@ -403,11 +428,17 @@ async def api_queue_submit(request: Request) -> JSONResponse:
                 now=now,
             )
 
-            _COMPLETED_REPORTS[job.url] = report_dict
-            _COMPLETED_REPORTS.move_to_end(job.url)
-            _evict_if_over_cap(_COMPLETED_REPORTS)
-            if job.url in _COMPLETION_EVENTS:
-                _COMPLETION_EVENTS[job.url].set()
+            is_anon_text = (not job.is_operator_enqueued) and job.url.lower().startswith("text://")
+            if not is_anon_text and is_consensus_ready and job.consensus_verdict_json:
+                _COMPLETED_REPORTS[job.url] = {
+                    "url": job.url,
+                    "status": "completed",
+                    "consensus": json.loads(job.consensus_verdict_json),
+                }
+                _COMPLETED_REPORTS.move_to_end(job.url)
+                _evict_if_over_cap(_COMPLETED_REPORTS)
+                if job.url in _COMPLETION_EVENTS:
+                    _COMPLETION_EVENTS[job.url].set()
 
             return JSONResponse(
                 {

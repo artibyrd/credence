@@ -9,14 +9,26 @@ Defines schemas for:
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from sqlmodel import Field, Relationship, SQLModel
+from sqlalchemy import or_
+from sqlmodel import Field, Relationship, SQLModel, col
+
+REMOTE_WORKER_ANCHOR_METHOD = "fastmcp_remote_worker_anchor"
+NON_AUTHORITATIVE_AUDIT_METHODS: frozenset[str] = frozenset({"fastmcp_remote_worker_anchor"})
 
 
 def utc_now() -> datetime:
     """Return current UTC timestamp."""
     return datetime.now(timezone.utc)
+
+
+def public_audit_clause() -> Any:
+    """SQLModel WHERE clause excluding non-authoritative single-key remote anchor receipts."""
+    return or_(
+        col(Audit.evaluation_method).is_(None),
+        col(Audit.evaluation_method).notin_(NON_AUTHORITATIVE_AUDIT_METHODS),
+    )
 
 
 class Snapshot(SQLModel, table=True):
@@ -217,6 +229,10 @@ class DomainMetric(SQLModel, table=True):
     grounded_quotes_count: int = Field(default=0, description="Verbatim grounded technical citations")
     total_quotes_count: int = Field(default=0, description="Total citations submitted in this domain")
     unique_domains_count: int = Field(default=1, description="Number of distinct origin FQDNs evaluated in this domain")
+    seen_domains_json: str = Field(
+        default="[]",
+        description="JSON list of distinct normalized origin FQDNs evaluated in this subject",
+    )
     slashing_count: int = Field(default=0, description="Number of times expertise was slashed for hallucinations")
     expertise_score: float = Field(default=0.05, description="Empirical expertise score E_i(subject) from 0.05 to 1.0")
     recent_deviations_json: str = Field(
@@ -339,7 +355,11 @@ class AuditJob(SQLModel, table=True):
     subject_id: Optional[str] = Field(
         default=None, index=True, description="Optional subject namespace tag for domain-weighted consensus"
     )
-    target_quorum: int = Field(default=1, description="Target quorum of distinct model family evaluations")
+    target_quorum: int = Field(default=3, description="Target quorum of distinct model family evaluations")
+    is_operator_enqueued: bool = Field(default=False, description="True iff enqueued by an authenticated operator")
+    enqueued_by_pubkey: Optional[str] = Field(
+        default=None, index=True, description="Optional Ed25519 pubkey of caller who enqueued the job"
+    )
     status: str = Field(default="pending", index=True, description="Status: pending, claimed, completed, failed")
     active_leases_json: str = Field(
         default="[]",
@@ -350,6 +370,10 @@ class AuditJob(SQLModel, table=True):
     )
     completed_workers_json: str = Field(
         default="[]", description="JSON list of worker pubkeys that already submitted passes on this job"
+    )
+    staged_submissions_json: str = Field(
+        default="[]",
+        description="JSON list of verified worker submissions staged until consensus quorum finalizes",
     )
     is_consensus_ready: bool = Field(
         default=False, index=True, description="True when target quorum or required passes have converged"

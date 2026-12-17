@@ -16,13 +16,20 @@ from credence.config import COST_PROFILES, CostProfile, CostProfileConfig
 from credence.db import get_async_session, init_db
 from credence.ingestion.hasher import compute_content_sha256, compute_simhash
 from credence.ingestion.security import MAX_INGESTION_PAYLOAD_BYTES, is_safe_url
-from credence.models import Audit, AuditJob, Snapshot, Violation, WorkerRecord, utc_now
+from credence.models import Audit, AuditJob, Snapshot, Violation, WorkerRecord, public_audit_clause, utc_now
 from credence.pipeline.evaluator import evaluate_snapshot
 from credence.server.api.queue_guards import (
+    PUBLIC_MIN_QUORUM,
     check_public_enqueue_rate_limit,
+    has_met_consensus_quorum,
     resolve_authoritative_enqueue_content,
 )
-from credence.server.mcp.anchor_service import execute_verify_and_anchor
+from credence.server.mcp.anchor_service import (
+    execute_verify_and_anchor,
+    serialize_violation_for_mcp,
+    wrap_untrusted_mcp_text,
+)
+from credence.server.mcp.query_tools import _execute_browse_audits  # noqa: F401
 from credence.server.middleware.security import OperatorAuthError, _extract_http_request, require_operator
 
 logger = logging.getLogger("credence.server.mcp")
@@ -89,12 +96,25 @@ def _register_eval_tools(
             async with get_async_session() as s:
                 job_stmt = (
                     select(AuditJob)
-                    .where(AuditJob.url == url, AuditJob.status == "completed")
+                    .where(
+                        AuditJob.url == url,
+                        AuditJob.status == "completed",
+                        col(AuditJob.is_consensus_ready).is_(True),
+                    )
                     .order_by(desc(AuditJob.completed_at))
                     .limit(1)
                 )
                 existing_job = (await s.exec(job_stmt)).first()
-                if existing_job and existing_job.consensus_verdict_json:
+                if (
+                    existing_job
+                    and existing_job.consensus_verdict_json
+                    and not (not existing_job.is_operator_enqueued and existing_job.url.lower().startswith("text://"))
+                    and has_met_consensus_quorum(
+                        existing_job,
+                        json.loads(existing_job.completed_workers_json or "[]"),
+                        json.loads(existing_job.completed_models_json or "[]"),
+                    )
+                ):
                     return json.dumps(
                         {
                             "url": url,
@@ -112,26 +132,28 @@ def _register_eval_tools(
                 if snap and snap.id is not None:
                     cached_audit = (
                         await s.exec(
-                            select(Audit).where(Audit.snapshot_id == snap.id).order_by(desc(Audit.audited_at)).limit(1)
+                            select(Audit)
+                            .where(public_audit_clause(), Audit.snapshot_id == snap.id)
+                            .order_by(desc(Audit.audited_at))
+                            .limit(1)
                         )
                     ).first()
                     if cached_audit:
                         viols = (await s.exec(select(Violation).where(Violation.audit_id == cached_audit.id))).all()
-                        return json.dumps(
-                            {
-                                "url": url,
-                                "status": "cached",
-                                "content_sha256": cached_audit.content_sha256,
-                                "suspicion_score": cached_audit.suspicion_score,
-                                "classification": cached_audit.classification,
-                                "confidence_score": cached_audit.confidence_score,
-                                "node_pubkey": cached_audit.node_pubkey,
-                                "node_signature": cached_audit.node_signature,
-                                "violations": [v.model_dump() for v in viols],
-                            },
-                            indent=2,
-                            default=str,
-                        )
+                        payload = {
+                            "url": url,
+                            "status": "cached",
+                            "content_sha256": cached_audit.content_sha256,
+                            "suspicion_score": cached_audit.suspicion_score,
+                            "classification": cached_audit.classification,
+                            "confidence_score": cached_audit.confidence_score,
+                            "node_pubkey": cached_audit.node_pubkey,
+                            "node_signature": cached_audit.node_signature,
+                            "violations": [serialize_violation_for_mcp(v) for v in viols],
+                        }
+                        if cached_audit.satire_notes:
+                            payload["satire_notes"] = wrap_untrusted_mcp_text(cached_audit.satire_notes)
+                        return json.dumps(payload, indent=2, default=str)
         else:
             clear_completion_state(url)
 
@@ -191,7 +213,8 @@ def _register_eval_tools(
                             normalized_text=norm_text,
                             priority=1,
                             client_affinity="fastmcp-ide-session",
-                            target_quorum=1,
+                            target_quorum=PUBLIC_MIN_QUORUM,
+                            is_operator_enqueued=False,
                             status="pending",
                         )
                     )
@@ -414,68 +437,3 @@ def _register_eval_tools(
             c_path = Path(corpus_path) if corpus_path else None
             result = run_empirical_heuristic_calibration(corpus_path=c_path)
             return result.model_dump_json(indent=2)
-
-
-async def _execute_browse_audits(category: str = "recent", limit: int = 10, format: str = "human") -> str:
-    """Helper to browse stored audit records for FastMCP tools and resources."""
-    await init_db()
-    async with get_async_session() as s:
-        cat = category.lower()
-        if cat in ("best", "clean"):
-            stmt = (
-                select(Audit)
-                .where(Audit.suspicion_score <= 15.0)
-                .order_by(col(Audit.suspicion_score).asc(), col(Audit.audited_at).desc())
-                .limit(limit)
-            )
-        elif cat in ("worst", "flagged", "deceptive"):
-            stmt = (
-                select(Audit)
-                .where(Audit.suspicion_score >= 60.0)
-                .order_by(col(Audit.suspicion_score).desc(), col(Audit.audited_at).desc())
-                .limit(limit)
-            )
-        elif cat == "satire":
-            stmt = select(Audit).where(Audit.is_satire).order_by(col(Audit.audited_at).desc()).limit(limit)
-        elif cat == "random":
-            stmt = select(Audit).limit(limit * 3)
-        else:
-            stmt = select(Audit).order_by(col(Audit.audited_at).desc()).limit(limit)
-
-        audits = (await s.exec(stmt)).all()
-        if not audits:
-            return f"No audit records found for category: '{category}'"
-
-        fmt = format.lower()
-        if fmt in ("table", "grid"):
-            lines = [f"{'SCORE':6} | {'VERDICT':12} | {'SHA-256':71} | {'TIMESTAMP'}", "-" * 115]
-            for a in audits:
-                badge = "SATIRE" if a.is_satire else a.classification
-                lines.append(f"[{a.suspicion_score:4.1f}] {badge:12} | {a.content_sha256} | {a.audited_at}")
-            return "\n".join(lines)
-        if fmt == "ndjson":
-            return "\n".join(
-                json.dumps(a.to_dict() if hasattr(a, "to_dict") else a.model_dump(), default=str) for a in audits
-            )
-        if fmt == "tsv":
-            lines = ["content_sha256\tsuspicion_score\tclassification\tconfidence_score\taudited_at"]
-            for a in audits:
-                lines.append(
-                    f"{a.content_sha256}\t{a.suspicion_score:.1f}\t{a.classification}\t{a.confidence_score:.2f}\t{a.audited_at}"
-                )
-            return "\n".join(lines)
-        if fmt == "compact":
-            return "\n".join(
-                f"[{a.suspicion_score:4.1f}] {'SATIRE' if a.is_satire else a.classification:12} | {a.content_sha256} | {a.audited_at}"
-                for a in audits
-            )
-        if fmt in ("human", "markdown", "summary"):
-            lines = [f"### 🛡️ Credence Epistemic Audits Stream: {category.upper()}", ""]
-            for idx, a in enumerate(audits, 1):
-                badge = "🎭 SATIRE" if a.is_satire else a.classification
-                lines.append(
-                    f"{idx}. **{badge}** (Score: `{a.suspicion_score:.1f}/100.0`, Density: `{a.suspicion_density:.1f}/1k`) — SHA: `{a.content_sha256}` ({a.audited_at})"
-                )
-            return "\n".join(lines)
-        records = [a.to_dict() if hasattr(a, "to_dict") else a.model_dump() for a in audits]
-        return json.dumps(records, indent=2, default=str)

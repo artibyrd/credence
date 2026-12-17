@@ -54,9 +54,17 @@ def auto_hermetic_unit_env(request: pytest.FixtureRequest, monkeypatch: pytest.M
 
 
 @pytest.fixture(autouse=True)
-def reset_governor_state() -> None:
-    """Reset distributed state store and runtime cost settings before each test."""
+def reset_governor_state():
+    """Reset distributed state store and in-memory rate limiters before and after each test."""
+    from credence.server.api.queue_guards import reset_public_enqueue_rate_limit
+    from credence.server.middleware.rate_limit import reset_rate_limiters
+
     reset_state_store()
+    reset_rate_limiters()
+    reset_public_enqueue_rate_limit()
+    yield
+    reset_rate_limiters()
+    reset_public_enqueue_rate_limit()
 
 
 @pytest.fixture

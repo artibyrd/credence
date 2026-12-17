@@ -11,7 +11,7 @@ from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.ingestion.extractor import extract_root_domain
-from credence.models import Audit, FeedItem, Snapshot, Violation, utc_now
+from credence.models import Audit, FeedItem, Snapshot, Violation, public_audit_clause, utc_now
 from credence.pipeline.entropy import (
     ASTROTURF_ENTROPY_THRESHOLD,
     compute_penalized_topic_entropy,
@@ -48,7 +48,7 @@ async def get_global_epistemic_weather(
     session: AsyncSession,
 ) -> EpistemicWeatherReport:
     """Compute ecosystem-wide macro epistemic weather conditions across news categories."""
-    stmt_audits = select(func.count(col(Audit.id)), func.avg(col(Audit.suspicion_score)))
+    stmt_audits = select(func.count(col(Audit.id)), func.avg(col(Audit.suspicion_score))).where(public_audit_clause())
     res = (await session.exec(stmt_audits)).first()
     total_audits = res[0] if res and res[0] else 0
     avg_susp = float(res[1]) if res and res[1] is not None else 25.0
@@ -150,6 +150,7 @@ async def get_publisher_analytics(
     stmt = (
         select(Audit, Snapshot)
         .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+        .where(public_audit_clause())
         .order_by(col(Audit.audited_at).asc())
     )
     rows = list((await session.exec(stmt)).all())
@@ -438,7 +439,11 @@ async def list_all_publishers_summary(
     session: AsyncSession,
 ) -> List[Dict[str, Any]]:
     """List summary analytics for all audited publishers in SQLite."""
-    stmt = select(Audit, Snapshot).join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+    stmt = (
+        select(Audit, Snapshot)
+        .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+        .where(public_audit_clause())
+    )
     rows = list((await session.exec(stmt)).all())
     if not rows:
         return []

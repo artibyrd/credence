@@ -104,6 +104,7 @@ def print_worker_banner(
     model_family: str,
     node_url: str,
     affinity: Optional[str],
+    no_fetch: bool = False,
 ) -> None:
     """Print clean startup banner with contributor identity and odometer."""
     print("\n" + "=" * 68)
@@ -114,6 +115,7 @@ def print_worker_banner(
     print(f"  Model Family:    {model_family}")
     print(f"  Client Affinity: {affinity or 'all (general mempool)'}")
     print(f"  Coordinator:     {node_url}")
+    print(f"  No-Fetch Guard:  {'enabled (skip URL-only jobs)' if no_fetch else 'disabled'}")
     print("=" * 68)
     print("  Ready to process peer evaluation bounties. Press Ctrl+C to exit.\n")
     sys.stdout.flush()
@@ -128,6 +130,7 @@ async def _execute_claimed_job(
     model: str,
     model_family: str,
     job_payload: Dict[str, Any],
+    no_fetch: bool = False,
 ) -> bool:
     """Evaluate a claimed mempool job, sign the report, and submit it."""
     job_id = job_payload["job_id"]
@@ -161,6 +164,14 @@ async def _execute_claimed_job(
                 raw_html=f"<html><body><p>{normalized_text}</p></body></html>",
                 extracted=extracted,
             )
+        elif no_fetch:
+            logger.warning(
+                "Skipping URL-only job %s (%s): --no-fetch enabled and coordinator supplied no normalized_text.",
+                job_id[:8],
+                url,
+            )
+            lease_tracker.release_lease(lease_id)
+            return False
         else:
             snapshot = await capture_webpage_fastpath(url)
 
@@ -219,6 +230,7 @@ async def run_worker_daemon(
     max_jobs: Optional[int] = None,
     key_file: Optional[str] = None,
     client: Optional[httpx.AsyncClient] = None,
+    no_fetch: bool = False,
 ) -> None:
     """Run the volunteer worker daemon evaluation loop with bounded concurrency."""
     ident = load_or_create_node_identity(key_file)
@@ -227,7 +239,7 @@ async def run_worker_daemon(
     max_slots = max(1, min(int(concurrency), 3))
     lease_tracker = LocalLeaseTracker(max_concurrency=max_slots)
 
-    print_worker_banner(ident, model, model_family, node_url, affinity)
+    print_worker_banner(ident, model, model_family, node_url, affinity, no_fetch=no_fetch)
 
     completed_jobs = 0
     count_lock = asyncio.Lock()
@@ -305,6 +317,7 @@ async def run_worker_daemon(
                 model=model,
                 model_family=model_family,
                 job_payload=job_payload,
+                no_fetch=no_fetch,
             )
             if succeeded:
                 async with count_lock:

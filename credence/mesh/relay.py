@@ -381,10 +381,10 @@ class MeshGossipRelay:
         from sqlmodel import select
 
         from credence.db import get_async_session
-        from credence.models import Audit
+        from credence.models import Audit, public_audit_clause
 
         async with get_async_session() as s:
-            stmt = select(Audit).where(Audit.content_sha256 == req.content_sha256)
+            stmt = select(Audit).where(public_audit_clause(), Audit.content_sha256 == req.content_sha256)
             audit = (await s.exec(stmt)).first()
             if audit:
                 resp_payload = AttestationResponsePayload(content_sha256=req.content_sha256)

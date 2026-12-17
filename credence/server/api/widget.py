@@ -16,7 +16,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from credence.db import get_async_session, init_db
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 from credence.storage.revisions import get_url_revision_history
 
 logger = logging.getLogger("credence.server.api.widget")
@@ -34,7 +34,7 @@ async def api_get_badge_data(request: Request) -> Response:
         stmt = (
             select(Audit, Snapshot)
             .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
-            .where((col(Audit.content_sha256) == identifier) | (col(Snapshot.url) == identifier))
+            .where(public_audit_clause(), (col(Audit.content_sha256) == identifier) | (col(Snapshot.url) == identifier))
             .order_by(col(Audit.audited_at).desc())
         )
         result = (await session.exec(stmt)).first()

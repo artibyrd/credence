@@ -203,7 +203,7 @@ class CredenceApp(App):
         from credence.db import get_async_session
         from credence.mesh.stats import compute_mesh_stats
         from credence.mesh.topology import compute_network_mesh_health
-        from credence.models import Audit, FeedSubscription, Snapshot, Violation
+        from credence.models import Audit, FeedSubscription, Snapshot, Violation, public_audit_clause
         from credence.subjects.analytics import get_domain_leaderboard
 
         hist_table = self.query_one("#history_table", DataTable)
@@ -215,7 +215,13 @@ class CredenceApp(App):
 
         async with get_async_session() as s:
             # 1. Live Audit history
-            stmt = select(Audit, Snapshot).join(Snapshot, isouter=True).order_by(col(Audit.audited_at).desc()).limit(50)
+            stmt = (
+                select(Audit, Snapshot)
+                .join(Snapshot, isouter=True)
+                .where(public_audit_clause())
+                .order_by(col(Audit.audited_at).desc())
+                .limit(50)
+            )
             res = (await s.exec(stmt)).all()
             if res:
                 self._live_audits = []

@@ -287,17 +287,17 @@ async def api_cron_boredom(request: Any) -> Any:
     from credence.db import get_async_session, init_db
     from credence.feeds.boredom import compute_curiosity_excitement, run_boredom_cycle
     from credence.feeds.sifter import run_sifting_cycle
-    from credence.models import Audit
+    from credence.models import Audit, public_audit_clause
     from credence.pipeline.governor import get_token_headroom_status
 
     await init_db()
     async with get_async_session() as s:
         # 1. Check current volume and headroom
-        stmt_a = select(func.count(col(Audit.id)))
+        stmt_a = select(func.count(col(Audit.id))).where(public_audit_clause())
         total_audits = (await s.exec(stmt_a)).first() or 0
         headroom = await get_token_headroom_status(s)
 
-        stmt_latest = select(Audit).order_by(col(Audit.audited_at).desc()).limit(1)
+        stmt_latest = select(Audit).where(public_audit_clause()).order_by(col(Audit.audited_at).desc()).limit(1)
         latest_audit = (await s.exec(stmt_latest)).first()
         last_time = latest_audit.audited_at if latest_audit else None
 
@@ -363,7 +363,7 @@ async def api_node_stats(request: Any) -> Any:
     from credence.config import settings
     from credence.db import get_async_session, init_db
     from credence.feeds.boredom import compute_curiosity_excitement
-    from credence.models import Audit, Snapshot
+    from credence.models import Audit, Snapshot, public_audit_clause
     from credence.pipeline.governor import get_token_headroom_status
     from credence.storage.backup import get_backup_status
 
@@ -382,19 +382,21 @@ async def api_node_stats(request: Any) -> Any:
 
     async with get_async_session() as s:
         try:
-            total_audits = (await s.exec(select(func.count(col(Audit.id))))).one() or 0
+            total_audits = (await s.exec(select(func.count(col(Audit.id))).where(public_audit_clause()))).one() or 0
             total_snapshots = (await s.exec(select(func.count(col(Snapshot.id))))).one() or 0
             audits_today = (
-                await s.exec(select(func.count(col(Audit.id))).where(col(Audit.audited_at) >= today_start))
+                await s.exec(
+                    select(func.count(col(Audit.id))).where(public_audit_clause(), col(Audit.audited_at) >= today_start)
+                )
             ).one() or 0
-            res_avg = (await s.exec(select(func.avg(col(Audit.suspicion_score))))).one()
+            res_avg = (await s.exec(select(func.avg(col(Audit.suspicion_score))).where(public_audit_clause()))).one()
             avg_suspicion = round(float(res_avg), 3) if res_avg is not None else 0.0
         except Exception as e:
             logger.warning("Error fetching aggregate db stats: %s", e)
 
         # Headroom & Excitement evaluation
         headroom = await get_token_headroom_status(s)
-        stmt_latest = select(Audit).order_by(col(Audit.audited_at).desc()).limit(1)
+        stmt_latest = select(Audit).where(public_audit_clause()).order_by(col(Audit.audited_at).desc()).limit(1)
         latest_audit = (await s.exec(stmt_latest)).first()
         last_time = latest_audit.audited_at if latest_audit else None
         decision = compute_curiosity_excitement(

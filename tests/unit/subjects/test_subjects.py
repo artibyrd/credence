@@ -188,3 +188,89 @@ async def test_domain_metrics_database_record_and_slashing(db_session: AsyncSess
     assert slashed is not None
     assert slashed.slashing_count == 1
     assert slashed.expertise_score < initial_exp
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_vector_18_domain_deduplication_normalization_cap_and_corrupt_json(db_session: AsyncSession):
+    """Vector 18 (P0-4): Repeated FQDNs (subdomain/case/port/trailing-dot) stay unique_domains_count==1, cap at 50, and survive malformed JSON."""
+    import json
+
+    from credence.ingestion.extractor import extract_root_domain
+
+    # Root domain normalization across URLs, bare FQDNs, subdomains, ports, case, trailing dot, multi-part TLD
+    assert extract_root_domain("https://WWW.Example.COM:8443./story") == "example.com"
+    assert extract_root_domain("blog.example.com:443.") == "example.com"
+    assert extract_root_domain("a.b.EXAMPLE.com") == "example.com"
+    assert extract_root_domain("https://news.bbc.co.uk/world") == "bbc.co.uk"
+    assert extract_root_domain("text://inline") == "unknown-domain"
+
+    pubkey = "vector18_dedup_worker_" + "a" * 42
+    subject = "apiculture.equipment"
+
+    # 5 evaluations on variants of the SAME root FQDN -> unique_domains_count MUST stay 1
+    same_fqdn_variants = (
+        "example.com",
+        "WWW.EXAMPLE.COM",
+        "https://blog.example.com:8443/article-3",
+        "news.Example.com.",
+        "a.b.example.com:443",
+    )
+    rec = None
+    for variant in same_fqdn_variants:
+        rec = await record_domain_evaluation(
+            session=db_session,
+            node_pubkey=pubkey,
+            subject_id=subject,
+            median_deviation=0.0,
+            grounded_quotes=2,
+            total_quotes=2,
+            origin_fqdn=variant,
+        )
+    assert rec is not None
+    assert rec.evaluations_count == 5
+    assert rec.unique_domains_count == 1
+    assert json.loads(rec.seen_domains_json) == ["example.com"]
+
+    # Adding a genuinely distinct root domain increments to 2 (deterministic sorted serialization)
+    rec2 = await record_domain_evaluation(
+        session=db_session,
+        node_pubkey=pubkey,
+        subject_id=subject,
+        median_deviation=0.0,
+        grounded_quotes=2,
+        total_quotes=2,
+        origin_fqdn="https://science.bbc.co.uk/bees",
+    )
+    assert rec2.unique_domains_count == 2
+    assert json.loads(rec2.seen_domains_json) == ["bbc.co.uk", "example.com"]
+
+    # Corrupt seen_domains_json recovers cleanly without raising
+    rec2.seen_domains_json = "{corrupted-json"
+    db_session.add(rec2)
+    await db_session.commit()
+    rec_recovered = await record_domain_evaluation(
+        session=db_session,
+        node_pubkey=pubkey,
+        subject_id=subject,
+        median_deviation=0.0,
+        grounded_quotes=2,
+        total_quotes=2,
+        origin_fqdn="third-source.org",
+    )
+    assert rec_recovered.unique_domains_count == 1
+    assert json.loads(rec_recovered.seen_domains_json) == ["third-source.org"]
+
+    # Cap stored FQDNs at 50 distinct domains
+    for idx in range(60):
+        rec_cap = await record_domain_evaluation(
+            session=db_session,
+            node_pubkey=pubkey,
+            subject_id=subject,
+            median_deviation=0.0,
+            grounded_quotes=1,
+            total_quotes=1,
+            origin_fqdn=f"publisher-{idx:02d}.org",
+        )
+    assert len(json.loads(rec_cap.seen_domains_json)) == 50
+    assert rec_cap.unique_domains_count == 50

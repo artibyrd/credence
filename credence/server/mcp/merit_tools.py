@@ -151,7 +151,7 @@ def _register_merit_and_analytics_tools(server: MCPServer) -> None:
 
         from credence.mesh.badges import generate_attestation_badge_svg, generate_svg_badge
         from credence.mesh.merit import get_local_node_merit
-        from credence.models import Audit, Snapshot
+        from credence.models import Audit, Snapshot, public_audit_clause
         from credence.subjects.analytics import generate_publisher_svg_badge, get_domain_leaderboard
 
         mod = modality.lower().strip()
@@ -204,20 +204,22 @@ def _register_merit_and_analytics_tools(server: MCPServer) -> None:
 
         else:  # "attestation" / "article"
             suspicion_score = 0.0
-            classification = "VERIFIED"
+            classification = "UNAUDITED"
             content_sha = ""
             async with get_async_session() as s:
                 if identifier.startswith("sha256:") or len(identifier) == 64:
                     clean_hash = identifier if identifier.startswith("sha256:") else f"sha256:{identifier}"
                     stmt = (
-                        select(Audit).where(Audit.content_sha256 == clean_hash).order_by(col(Audit.audited_at).desc())
+                        select(Audit)
+                        .where(public_audit_clause(), Audit.content_sha256 == clean_hash)
+                        .order_by(col(Audit.audited_at).desc())
                     )
                     audit = (await s.exec(stmt)).first()
                 else:
                     stmt = (
                         select(Audit)
                         .join(Snapshot)
-                        .where(Snapshot.url == identifier)
+                        .where(public_audit_clause(), Snapshot.url == identifier)
                         .order_by(col(Audit.audited_at).desc())
                     )
                     audit = (await s.exec(stmt)).first()
@@ -235,7 +237,7 @@ def _register_merit_and_analytics_tools(server: MCPServer) -> None:
                 theme=theme,
                 is_modified=False,
             )
-            score_num = 100.0 - suspicion_score
+            score_num = 0.0 if classification.upper() == "UNAUDITED" else (100.0 - suspicion_score)
             component_code = f'<credence-badge type="attestation" url="{identifier}" score="{score_num:.1f}" status="{classification}"></credence-badge>'
 
         if fmt in ("component", "component_html", "html"):

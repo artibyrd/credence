@@ -11,9 +11,29 @@ Calculates:
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from credence.pipeline.schemas import SpecialistViolationFinding
+
+SCORE_CONSISTENCY_TOLERANCE = 15.0
+_CLOAKED_DISINFO_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "arresting mayor",
+        "blackmail",
+        "felony",
+        "wiretapping",
+    }
+)
+VALID_CLASSIFICATIONS: frozenset[str] = frozenset(
+    {
+        "CLEAN",
+        "CLOAKED_DISINFORMATION",
+        "DECEPTIVE",
+        "LOW_SUSPICION",
+        "SATIRE_PARODY",
+        "SUSPICIOUS",
+    }
+)
 
 # Default domain weight multipliers
 DEFAULT_DOMAIN_WEIGHTS: Dict[str, float] = {
@@ -103,6 +123,78 @@ def classify_verdict(
         return "SUSPICIOUS"
     else:
         return "DECEPTIVE"
+
+
+def validate_score_and_classification_consistency(
+    violations: List[SpecialistViolationFinding],
+    suspicion_score: Any,
+    classification: Any,
+    *,
+    is_satire: bool = False,
+    tolerance: float = SCORE_CONSISTENCY_TOLERANCE,
+) -> Optional[str]:
+    """Recompute calibrated suspicion score and verdict band from grounded violations and reject drift."""
+    if isinstance(suspicion_score, bool) or not isinstance(suspicion_score, (int, float)):
+        return "Submitted suspicion_score must be a finite number in [0.0, 100.0]"
+    score = float(suspicion_score)
+    if not math.isfinite(score) or score < 0.0 or score > 100.0:
+        return "Submitted suspicion_score must be a finite number in [0.0, 100.0]"
+
+    if not isinstance(classification, str) or not classification.strip():
+        return "Missing or invalid verdict classification"
+    submitted_cls = classification.strip()
+    if submitted_cls not in VALID_CLASSIFICATIONS:
+        return f"Unsupported or fabricated verdict classification '{submitted_cls}'"
+
+    grounded_violations = [v for v in violations if getattr(v, "is_grounded", True)]
+    raw_score = compute_raw_suspicion(grounded_violations)
+    has_deceptive_pattern = any(str(v.domain).upper() == "DECEPTIVE_PATTERN" for v in grounded_violations)
+    has_spj_1_6 = any(str(v.rule_id).upper() == "SPJ-1.6" for v in grounded_violations)
+    has_cloaked_spj_1_6 = any(
+        str(v.rule_id).upper() == "SPJ-1.6"
+        and any(kw in str(v.quote_or_element).lower() for kw in _CLOAKED_DISINFO_KEYWORDS)
+        for v in grounded_violations
+    )
+
+    if is_satire:
+        if has_deceptive_pattern or has_cloaked_spj_1_6:
+            return "Satire neutralization is forbidden when grounded DECEPTIVE_PATTERN or cloaked SPJ-1.6 violations are present"
+        if score > 0.0:
+            return f"Satire verdict must neutralize suspicion_score to 0.0 (got {score})"
+        expected_satire_cls = classify_verdict(score, is_satire=True, has_cloaked_disinfo=False)
+        if submitted_cls != expected_satire_cls:
+            return f"Satire verdict classification '{submitted_cls}' must be '{expected_satire_cls}'"
+        return None
+
+    has_cloaked_disinfo = submitted_cls == "CLOAKED_DISINFORMATION"
+    if has_cloaked_disinfo and not has_spj_1_6:
+        return "CLOAKED_DISINFORMATION classification requires at least one grounded SPJ-1.6 violation"
+
+    if not grounded_violations and score > tolerance:
+        return (
+            f"Submitted suspicion_score ({score}) exceeds zero-evidence ceiling ({tolerance}) "
+            "with no grounded violations"
+        )
+
+    expected_score = compute_calibrated_score(
+        raw_score=raw_score,
+        is_satire=False,
+        has_cloaked_disinfo=has_cloaked_disinfo,
+    )
+    if abs(score - expected_score) > tolerance:
+        return (
+            f"Submitted suspicion_score ({score}) deviates from evidence-recomputed score "
+            f"({expected_score}) beyond tolerance ({tolerance})"
+        )
+
+    expected_cls = classify_verdict(score, is_satire=False, has_cloaked_disinfo=has_cloaked_disinfo)
+    if submitted_cls != expected_cls:
+        return (
+            f"Submitted classification '{submitted_cls}' does not match suspicion_score {score} "
+            f"(expected '{expected_cls}')"
+        )
+
+    return None
 
 
 def compute_aggregate_confidence(violations: List[SpecialistViolationFinding]) -> float:

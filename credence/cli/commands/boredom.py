@@ -11,7 +11,7 @@ from sqlmodel import col, func, select
 
 from credence.db import get_async_session, init_db
 from credence.feeds.boredom import compute_curiosity_excitement, run_boredom_cycle
-from credence.models import Audit
+from credence.models import Audit, public_audit_clause
 from credence.pipeline.governor import get_token_headroom_status
 
 console = Console()
@@ -22,11 +22,11 @@ async def run_boredom_command(force: bool = False, *args: Any, **kwargs: Any) ->
     await init_db()
     async with get_async_session() as session:
         # 1. Check volume and headroom
-        stmt_a = select(func.count(col(Audit.id)))
+        stmt_a = select(func.count(col(Audit.id))).where(public_audit_clause())
         total_audits = (await session.exec(stmt_a)).first() or 0
         headroom = await get_token_headroom_status(session)
 
-        stmt_latest = select(Audit).order_by(col(Audit.audited_at).desc()).limit(1)
+        stmt_latest = select(Audit).where(public_audit_clause()).order_by(col(Audit.audited_at).desc()).limit(1)
         latest_audit = (await session.exec(stmt_latest)).first()
         last_time = latest_audit.audited_at if latest_audit else None
 

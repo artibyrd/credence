@@ -5,6 +5,7 @@ historical evaluations, concordance with network robust median, and verbatim
 citation grounding — completely eliminating reliance on static signed diplomas.
 """
 
+import ipaddress
 import json
 import math
 from dataclasses import dataclass, field
@@ -14,10 +15,63 @@ from typing import Optional
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from credence.ingestion.extractor import extract_root_domain
 from credence.models import DomainMetric, utc_now
 
+EXPERTISE_MATURITY_EVALS = 20
+MAX_SEEN_DOMAINS = 50
+MIN_AUTHORITY_DAYS_ACTIVE = 14
+MIN_AUTHORITY_DOMAINS = 5
+MIN_AUTHORITY_EVALS = 25
 RECENT_WINDOW_SIZE = 20
 SLASH_STREAK_THRESHOLD = 3
+
+
+def compute_metric_days_active(
+    first_at: Optional[datetime],
+    last_at: Optional[datetime],
+) -> float:
+    """Compute non-negative elapsed longevity in days between two timestamps (UTC-normalized)."""
+    if first_at is None or last_at is None:
+        return 0.0
+    first_utc = first_at if first_at.tzinfo is not None else first_at.replace(tzinfo=timezone.utc)
+    last_utc = last_at if last_at.tzinfo is not None else last_at.replace(tzinfo=timezone.utc)
+    return max(0.0, (last_utc - first_utc).total_seconds() / 86400.0)
+
+
+def _normalize_domain(origin_fqdn: Optional[str]) -> Optional[str]:
+    """Normalize an origin URL or FQDN via extract_root_domain, returning None for invalid hosts or raw IP literals."""
+    if not origin_fqdn or not isinstance(origin_fqdn, str):
+        return None
+    normalized = extract_root_domain(origin_fqdn)
+    if not normalized or normalized == "unknown-domain" or "." not in normalized:
+        return None
+    try:
+        ipaddress.ip_address(normalized)
+        return None
+    except ValueError:
+        pass
+    return normalized
+
+
+def _parse_seen_domains(raw_json: Optional[str]) -> set[str]:
+    """Decode DomainMetric.seen_domains_json into a bounded set of normalized root domains."""
+    if not raw_json:
+        return set()
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(parsed, list):
+        return set()
+    cleaned: set[str] = set()
+    for item in parsed:
+        norm = _normalize_domain(item) if isinstance(item, str) else None
+        if norm:
+            cleaned.add(norm)
+            if len(cleaned) >= MAX_SEEN_DOMAINS:
+                break
+    return cleaned
 
 
 def _parse_recent_deviations(raw_json: Optional[str]) -> list[float]:
@@ -187,8 +241,12 @@ def compute_subject_expertise(metrics: DomainMetrics) -> float:
         days_active = max(0.0, (last_dt - first_dt).total_seconds() / 86400.0)
         longevity_ratio = min(1.0, max(0.1, days_active / 30.0))
 
-    # Composite unpenalized score
-    raw_expertise = 0.40 * concordance + 0.35 * grounding_ratio + 0.15 * volume_ratio + 0.10 * longevity_ratio
+    # Composite unpenalized score scaled by Empirical Bayes sample-size maturity ramp
+    # (prevents single-evaluation or low-volume farming from crossing the 0.70 authority threshold)
+    maturity_ramp = min(1.0, math.sqrt(metrics.evaluations_count / float(EXPERTISE_MATURITY_EVALS)))
+    raw_expertise = (
+        0.40 * concordance + 0.35 * grounding_ratio + 0.15 * volume_ratio + 0.10 * longevity_ratio
+    ) * maturity_ramp
 
     # Apply exponential slashing penalties for disproven / hallucinated findings
     slashing_factor = 0.5 ** min(5, metrics.slashing_count)
@@ -213,37 +271,51 @@ def compute_effective_weight(
     return round(min(1.0, max(0.01, effective)), 4)
 
 
-async def get_node_subject_expertise(
+async def get_node_subject_metric_summary(
     session: AsyncSession,
     node_pubkey: str,
     subject_id: str,
-) -> float:
-    """Query or compute empirical expertise score for a node in a subject."""
-    # Check if exact subject or parent subject exists
+) -> tuple[float, int, int, float]:
+    """Return (expertise_score, evaluations_count, unique_domains_count, days_active) for a node in a subject."""
     stmt = select(DomainMetric).where(
         DomainMetric.node_pubkey == node_pubkey,
         DomainMetric.subject_id == subject_id,
     )
-    result = await session.exec(stmt)
-    record = result.first()
-
+    record = (await session.exec(stmt)).first()
     if record:
-        return record.expertise_score
+        return (
+            record.expertise_score,
+            record.evaluations_count,
+            record.unique_domains_count,
+            compute_metric_days_active(record.first_evaluated_at, record.last_evaluated_at),
+        )
 
-    # Check parent subject fallback (e.g. apiculture fallback for apiculture.equipment)
     if "." in subject_id:
         parent_id = subject_id.rsplit(".", 1)[0]
         stmt_parent = select(DomainMetric).where(
             DomainMetric.node_pubkey == node_pubkey,
             DomainMetric.subject_id == parent_id,
         )
-        parent_result = await session.exec(stmt_parent)
-        parent_record = parent_result.first()
+        parent_record = (await session.exec(stmt_parent)).first()
         if parent_record:
-            # Discount parent expertise slightly (85% transfer)
-            return round(max(0.05, parent_record.expertise_score * 0.85), 4)
+            return (
+                round(max(0.05, parent_record.expertise_score * 0.85), 4),
+                parent_record.evaluations_count,
+                parent_record.unique_domains_count,
+                compute_metric_days_active(parent_record.first_evaluated_at, parent_record.last_evaluated_at),
+            )
 
-    return 0.05
+    return 0.05, 0, 0, 0.0
+
+
+async def get_node_subject_expertise(
+    session: AsyncSession,
+    node_pubkey: str,
+    subject_id: str,
+) -> float:
+    """Query or compute empirical expertise score for a node in a subject."""
+    exp, _, _, _ = await get_node_subject_metric_summary(session, node_pubkey, subject_id)
+    return exp
 
 
 async def record_domain_evaluation(
@@ -269,8 +341,18 @@ async def record_domain_evaluation(
     record = result.first()
 
     now = utc_now()
+    norm_domain = _normalize_domain(origin_fqdn)
     if not record:
-        initial_domains = unique_domains if unique_domains is not None else 1
+        seen_domains: set[str] = {norm_domain} if norm_domain else set()
+        sorted_domains = sorted(seen_domains)[:MAX_SEEN_DOMAINS]
+        if unique_domains is not None:
+            initial_domains = max(0, int(unique_domains))
+        elif sorted_domains:
+            initial_domains = len(sorted_domains)
+        elif origin_fqdn is not None:
+            initial_domains = 0
+        else:
+            initial_domains = 1
         recent_devs = [dev]
         record = DomainMetric(
             node_pubkey=node_pubkey,
@@ -280,6 +362,7 @@ async def record_domain_evaluation(
             grounded_quotes_count=grounded_quotes,
             total_quotes_count=total_quotes,
             unique_domains_count=initial_domains,
+            seen_domains_json=json.dumps(sorted_domains),
             slashing_count=0,
             recent_deviations_json=json.dumps(recent_devs),
             consecutive_zero_dampening=0,
@@ -292,10 +375,15 @@ async def record_domain_evaluation(
         record.median_deviations_sum += dev
         record.grounded_quotes_count += grounded_quotes
         record.total_quotes_count += total_quotes
+        seen_domains = _parse_seen_domains(record.seen_domains_json)
+        if norm_domain and (norm_domain in seen_domains or len(seen_domains) < MAX_SEEN_DOMAINS):
+            seen_domains.add(norm_domain)
+        sorted_domains = sorted(seen_domains)[:MAX_SEEN_DOMAINS]
+        record.seen_domains_json = json.dumps(sorted_domains)
         if unique_domains is not None:
-            record.unique_domains_count = unique_domains
-        elif origin_fqdn and record.unique_domains_count < 5:
-            record.unique_domains_count = min(5, record.unique_domains_count + 1)
+            record.unique_domains_count = max(0, int(unique_domains))
+        elif sorted_domains:
+            record.unique_domains_count = len(sorted_domains)
         record.last_evaluated_at = now
 
         recent_devs = _parse_recent_deviations(record.recent_deviations_json)

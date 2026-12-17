@@ -187,26 +187,43 @@ async def test_worker_daemon_single_job_lifecycle(tmp_path: Path, monkeypatch: p
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
+        from credence.pipeline.schemas import AuditReport
+
+        prose = "A standard benign news article about garden vegetables."
         res_enq = await client.post(
             "/api/queue/enqueue",
             headers={"X-Credence-Admin-Key": test_operator_key},
             json={
                 "url": "https://example.com/volunteer-test",
-                "normalized_text": "A standard benign news article about garden vegetables.",
+                "normalized_text": prose,
                 "priority": 1,
                 "target_quorum": 1,
             },
         )
         assert res_enq.status_code == 200
 
-        await run_worker_daemon(
-            node_url="http://test",
-            model="google/gemini-3.7-flash",
-            continuous=False,
-            max_jobs=1,
-            key_file=key_file,
-            client=client,
+        llm_report = AuditReport(
+            url="https://example.com/volunteer-test",
+            content_sha256=compute_content_sha256(prose),
+            simhash_64=compute_simhash(prose),
+            suspicion_score=0.0,
+            suspicion_density=0.0,
+            confidence_score=0.95,
+            classification="CLEAN",
+            evaluation_method="llm_multi_agent_gemini-3.7-flash",
+            evaluation_model="gemini-3.7-flash",
         )
+        llm_report.tokens_used = 420
+
+        with patch("credence.worker.daemon.evaluate_snapshot", new_callable=AsyncMock, return_value=llm_report):
+            await run_worker_daemon(
+                node_url="http://test",
+                model="google/gemini-3.7-flash",
+                continuous=False,
+                max_jobs=1,
+                key_file=key_file,
+                client=client,
+            )
 
         res_stats = await client.get("/api/queue/stats")
         assert res_stats.json()["depth"] == 0

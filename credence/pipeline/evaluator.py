@@ -28,7 +28,7 @@ from credence.db import get_async_session, init_db
 from credence.identity import load_or_create_node_identity, sign_audit_report
 from credence.ingestion.extractor import ExtractedContent
 from credence.ingestion.snapshot import DualCaptureResult, capture_webpage_fastpath
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 from credence.pipeline.adapters import BaseLLMProvider, LLMResponse, get_llm_provider
 from credence.pipeline.governor import (
     check_budget_before_call,
@@ -304,7 +304,7 @@ async def audit_url(
 
         # Step 2: Check cache by content_sha256 unless forced
         if not force_refresh:
-            stmt = select(Audit).where(Audit.content_sha256 == snapshot_result.content_sha256)
+            stmt = select(Audit).where(public_audit_clause(), Audit.content_sha256 == snapshot_result.content_sha256)
             cached_audit = (await s.exec(stmt)).first()
             if cached_audit:
                 v_stmt = select(Violation).where(Violation.audit_id == cached_audit.id)

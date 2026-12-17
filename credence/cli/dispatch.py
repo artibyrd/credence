@@ -126,6 +126,7 @@ def dispatch_command(args: argparse.Namespace) -> None:
                 continuous=run_continuous,
                 max_jobs=getattr(args, "max_jobs", None),
                 key_file=getattr(args, "key_file", None),
+                no_fetch=getattr(args, "no_fetch", False),
             )
         )
     elif args.command in ("serve", "server"):

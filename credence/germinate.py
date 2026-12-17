@@ -30,6 +30,7 @@ from credence.models import (
     FeedSubscription,
     Snapshot,
     Violation,
+    public_audit_clause,
 )
 from credence.pipeline.evaluator import audit_url
 from credence.pipeline.governor import get_token_headroom_status
@@ -80,7 +81,7 @@ async def _inoculate_single_attestation(session: AsyncSession, item: Dict[str, A
         await session.commit()
         await session.refresh(existing_snap)
 
-    stmt_audit = select(Audit).where(Audit.content_sha256 == content_sha)
+    stmt_audit = select(Audit).where(public_audit_clause(), Audit.content_sha256 == content_sha)
     existing_audit = (await session.exec(stmt_audit)).first()
 
     if not existing_audit and existing_snap.id is not None:
@@ -181,7 +182,7 @@ async def _process_pending_burst_item(
     stmt_check = (
         select(Audit, Snapshot)
         .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
-        .where(Snapshot.url == item.item_url)
+        .where(public_audit_clause(), Snapshot.url == item.item_url)
     )
     if (await session.exec(stmt_check)).first():
         item.processing_status = "mesh_adopted"
@@ -286,6 +287,7 @@ async def export_catalog_to_disk(
     stmt = (
         select(Audit, Snapshot)
         .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+        .where(public_audit_clause())
         .order_by(col(Audit.audited_at).desc())
     )
     results = list((await session.exec(stmt)).all())
@@ -387,7 +389,7 @@ async def germinate_node(
     t_start = time.perf_counter()
     from sqlmodel import func
 
-    stmt_total_audits_init = select(func.count(col(Audit.id)))
+    stmt_total_audits_init = select(func.count(col(Audit.id))).where(public_audit_clause())
     initial_audits = (await session.exec(stmt_total_audits_init)).first() or 0
     is_incremental = initial_audits > 0
 
@@ -422,7 +424,7 @@ async def germinate_node(
     if verbose:
         logger.info("📦 Step 5/5: Exported static web catalogs (reports.json and genesis_attestations.json)")
 
-    total_reports = (await session.exec(select(func.count(col(Audit.id))))).first() or 0
+    total_reports = (await session.exec(select(func.count(col(Audit.id))).where(public_audit_clause()))).first() or 0
     total_feeds = (await session.exec(select(func.count(col(FeedSubscription.id))))).first() or 0
     duration = time.perf_counter() - t_start
 

@@ -14,6 +14,9 @@ from pydantic import BaseModel, Field
 from credence.pipeline.schemas import AuditReport
 from credence.pipeline.scoring import classify_verdict
 from credence.subjects.expertise import (
+    MIN_AUTHORITY_DAYS_ACTIVE,
+    MIN_AUTHORITY_DOMAINS,
+    MIN_AUTHORITY_EVALS,
     compute_divergence_acceleration_dampening,
     compute_effective_weight,
 )
@@ -85,6 +88,9 @@ class BayesianConsensusAggregator:
         exp_map: Dict[str, float],
         peer_recent_deviations: Optional[Dict[str, List[float]]] = None,
         peer_baseline_deviations: Optional[Dict[str, Optional[float]]] = None,
+        peer_eval_counts: Optional[Dict[str, int]] = None,
+        peer_unique_domains: Optional[Dict[str, int]] = None,
+        peer_days_active: Optional[Dict[str, float]] = None,
     ) -> List[Dict[str, Any]]:
         peer_meta: List[Dict[str, Any]] = []
         recent_map = peer_recent_deviations or {}
@@ -99,8 +105,22 @@ class BayesianConsensusAggregator:
             else:
                 grounded_ratio = 1.0
 
+            eval_count: Optional[int] = int(peer_eval_counts.get(pubkey, 0)) if peer_eval_counts is not None else None
+            unique_domains: Optional[int] = (
+                int(peer_unique_domains.get(pubkey, 0)) if peer_unique_domains is not None else None
+            )
+            days_active: Optional[float] = (
+                float(peer_days_active.get(pubkey, 0.0)) if peer_days_active is not None else None
+            )
+
             domain_exp = exp_map.get(pubkey, 0.05) if subject_id else 0.5
             if subject_id:
+                if eval_count is not None and eval_count < MIN_AUTHORITY_EVALS:
+                    domain_exp = min(domain_exp, max(0.05, domain_exp * (eval_count / float(MIN_AUTHORITY_EVALS))))
+                if unique_domains is not None and unique_domains < MIN_AUTHORITY_DOMAINS:
+                    domain_exp = min(
+                        domain_exp, max(0.05, domain_exp * (unique_domains / float(MIN_AUTHORITY_DOMAINS)))
+                    )
                 base_weight = compute_effective_weight(
                     node_pubkey=pubkey,
                     subject_id=subject_id,
@@ -123,6 +143,9 @@ class BayesianConsensusAggregator:
                     "subject_id": subject_id,
                     "weight": effective_weight,
                     "is_satire": att.is_satire,
+                    "evaluations_count": eval_count,
+                    "unique_domains_count": unique_domains,
+                    "days_active": days_active,
                     "recent_deviations": recent_map.get(pubkey, []),
                     "baseline_deviation": baseline_map.get(pubkey),
                     "galileo_dampening": 1.0,
@@ -133,6 +156,15 @@ class BayesianConsensusAggregator:
 
     @staticmethod
     def _is_verified_authority(p: Dict[str, Any]) -> bool:
+        eval_count = p.get("evaluations_count")
+        if eval_count is not None and int(eval_count) < MIN_AUTHORITY_EVALS:
+            return False
+        unique_domains = p.get("unique_domains_count")
+        if unique_domains is not None and int(unique_domains) < MIN_AUTHORITY_DOMAINS:
+            return False
+        days_active = p.get("days_active")
+        if days_active is not None and float(days_active) < MIN_AUTHORITY_DAYS_ACTIVE:
+            return False
         if p.get("domain_exp", 0.0) >= 0.70:
             return True
         if p.get("subject_id") is not None:
@@ -214,6 +246,9 @@ class BayesianConsensusAggregator:
         subject_expertise_map: Optional[Dict[str, float]] = None,
         peer_recent_deviations: Optional[Dict[str, List[float]]] = None,
         peer_baseline_deviations: Optional[Dict[str, Optional[float]]] = None,
+        peer_eval_counts: Optional[Dict[str, int]] = None,
+        peer_unique_domains: Optional[Dict[str, int]] = None,
+        peer_days_active: Optional[Dict[str, float]] = None,
     ) -> Optional[ConsensusVerdict]:
         """Calculate subject-weighted Bayesian consensus across signed attestations."""
         if not attestations:
@@ -227,6 +262,9 @@ class BayesianConsensusAggregator:
             exp_map=subject_expertise_map or {},
             peer_recent_deviations=peer_recent_deviations,
             peer_baseline_deviations=peer_baseline_deviations,
+            peer_eval_counts=peer_eval_counts,
+            peer_unique_domains=peer_unique_domains,
+            peer_days_active=peer_days_active,
         )
         self._apply_galileo_dampening(peer_meta)
         median_score = self._compute_median_score(peer_meta, subject_id)

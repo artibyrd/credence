@@ -13,7 +13,7 @@ from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.ingestion.extractor import extract_root_domain
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 from credence.pipeline.entropy import compute_topic_entropy
 from credence.subjects.models import (
     DomainRanking,
@@ -59,7 +59,11 @@ async def get_domain_leaderboard(
     min_audits: int = 1,
 ) -> List[DomainRanking]:
     """Retrieve ranked publisher domain leaderboards based on DEI scores."""
-    stmt = select(Audit, Snapshot).join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+    stmt = (
+        select(Audit, Snapshot)
+        .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+        .where(public_audit_clause())
+    )
     rows = list((await session.exec(stmt)).all())
 
     if not rows:
@@ -122,7 +126,7 @@ async def get_top_violated_rules(
     """Calculate the most frequently breached taxonomy rules across all stored audits using SQL aggregates."""
     from sqlalchemy import func
 
-    stmt_count = select(func.count(col(Audit.id)))
+    stmt_count = select(func.count(col(Audit.id))).where(public_audit_clause())
     total_audits_res = (await session.exec(stmt_count)).one_or_none()
     total_audits = max(1, total_audits_res or 1)
 
@@ -132,6 +136,8 @@ async def get_top_violated_rules(
             func.count(col(Violation.id)).label("v_count"),
             func.avg(col(Violation.severity)).label("v_avg_sev"),
         )
+        .join(Audit, col(Violation.audit_id) == col(Audit.id))
+        .where(public_audit_clause())
         .group_by(Violation.rule_id)
         .order_by(func.count(col(Violation.id)).desc(), func.avg(col(Violation.severity)).desc())
         .limit(limit)
@@ -148,8 +154,13 @@ async def get_top_violated_rules(
         name = rule_obj.name if rule_obj else rule_id
         pct = round((count_val / total_audits) * 100.0, 1)
 
-        # Retrieve a representative sample violation for quote and reasoning
-        sample_stmt = select(Violation).where(Violation.rule_id == rule_id).limit(1)
+        # Retrieve a representative sample violation for quote and reasoning (authoritative audits only)
+        sample_stmt = (
+            select(Violation)
+            .join(Audit, col(Violation.audit_id) == col(Audit.id))
+            .where(public_audit_clause(), Violation.rule_id == rule_id)
+            .limit(1)
+        )
         sample_v = (await session.exec(sample_stmt)).first()
 
         ex_quote = sample_v.quote_or_element if sample_v else ""

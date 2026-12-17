@@ -16,7 +16,7 @@ from starlette.responses import JSONResponse, Response
 
 from credence.db import get_async_session
 from credence.mesh.worker_badges import generate_worker_profile_badge_svg
-from credence.models import Audit, Snapshot, WorkerRecord, utc_now
+from credence.models import Audit, Snapshot, WorkerRecord, public_audit_clause, utc_now
 
 _PUBKEY_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -140,7 +140,11 @@ async def api_worker_dossier(request: Request) -> JSONResponse:
 
         audit_stmt = (
             select(Audit)
-            .where(Audit.node_pubkey == worker.worker_pubkey, Audit.evaluation_method == "worker_volunteer_mempool")
+            .where(
+                public_audit_clause(),
+                Audit.node_pubkey == worker.worker_pubkey,
+                Audit.evaluation_method == "worker_volunteer_mempool",
+            )
             .order_by(desc(Audit.audited_at))
             .limit(10)
         )
@@ -149,7 +153,7 @@ async def api_worker_dossier(request: Request) -> JSONResponse:
         if not audits_raw and worker.bounties_cleared == 0:
             fallback_stmt = (
                 select(Audit)
-                .where(Audit.node_pubkey == worker.worker_pubkey)
+                .where(public_audit_clause(), Audit.node_pubkey == worker.worker_pubkey)
                 .order_by(desc(Audit.audited_at))
                 .limit(10)
             )

@@ -14,7 +14,7 @@ from credence.cli.formatting.tables import build_violations_table
 from credence.config import COST_PROFILES, CostProfile
 from credence.db import get_async_session, init_db
 from credence.ingestion.snapshot import capture_webpage
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 from credence.pipeline.evaluator import evaluate_snapshot, evaluate_standalone_text
 from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
 
@@ -116,7 +116,11 @@ async def cli_lookup(
     """Look up an existing audit by URL or category from the database."""
     await init_db()
     async with get_async_session() as session:
-        stmt = select(Audit, Snapshot).join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
+        stmt = (
+            select(Audit, Snapshot)
+            .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
+            .where(public_audit_clause())
+        )
         if url:
             stmt = stmt.where(col(Snapshot.url) == url)
         if category:

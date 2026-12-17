@@ -728,3 +728,208 @@ async def test_slow_drip_and_alternating_pivots_caught_by_baseline(db_session):
     assert alt_rec is not None
     assert alt_rec.slashing_count >= 1
     assert alt_rec.expertise_score < 0.70
+
+
+@pytest.mark.unit
+def test_vector_17_single_eval_cannot_farm_expertise_or_verified_authority():
+    """Vector 17 (P0-4): 1 evaluation cannot cross E_i >= 0.70, and _is_verified_authority requires >= 25 evals across >= 5 domains."""
+    from credence.subjects.expertise import DomainMetrics, compute_subject_expertise
+
+    # 1. Single flawless evaluation (dev=0, G=1.0) MUST stay well below 0.70
+    one_eval = DomainMetrics(
+        evaluations_count=1,
+        median_deviations_sum=0.0,
+        grounded_quotes_count=5,
+        total_quotes_count=5,
+        unique_domains_count=1,
+    )
+    one_eval_exp = compute_subject_expertise(one_eval)
+    assert 0.05 < one_eval_exp < 0.30
+
+    # Even 10 flawless evaluations across 5 domains cannot cross 0.70
+    ten_evals = DomainMetrics(
+        evaluations_count=10,
+        median_deviations_sum=0.0,
+        grounded_quotes_count=20,
+        total_quotes_count=20,
+        unique_domains_count=5,
+    )
+    assert compute_subject_expertise(ten_evals) < 0.70
+
+    # 2. _is_verified_authority rejects nodes with < 25 evaluations OR < 5 unique domains even if domain_exp >= 0.70
+    aggregator = BayesianConsensusAggregator(outlier_delta_threshold=25.0)
+    swarm = [_make_mock_attestation(f"gen_{i}", 0.0, "CLEAN") for i in range(6)]
+    farmer = _make_mock_attestation("farmer", 85.0, "DECEPTIVE", is_grounded=True)
+    reps = {p.node_pubkey: 0.90 for p in swarm + [farmer]}
+    exp_map = {p.node_pubkey: 0.05 for p in swarm}
+    exp_map["farmer"] = 0.85
+    swarm_evals = {p.node_pubkey: 30 for p in swarm}
+    swarm_domains = {p.node_pubkey: 6 for p in swarm}
+
+    # Case A: only 1 evaluation (< 25) -> Galileo override blocked, farmer trimmed as outlier
+    v_low_evals = aggregator.compute_consensus(
+        attestations=swarm + [farmer],
+        node_reputations=reps,
+        subject_id="apiculture.equipment",
+        subject_expertise_map=exp_map,
+        peer_eval_counts={**swarm_evals, "farmer": 1},
+        peer_unique_domains={**swarm_domains, "farmer": 6},
+    )
+    assert v_low_evals is not None
+    assert v_low_evals.galileo_override is False
+    assert "farmer" in v_low_evals.outlier_nodes
+    assert v_low_evals.consensus_score == 0.0
+
+    # Case B: 30 evaluations on only 1 unique domain (< 5) -> Galileo override blocked!
+    v_low_domains = aggregator.compute_consensus(
+        attestations=swarm + [farmer],
+        node_reputations=reps,
+        subject_id="apiculture.equipment",
+        subject_expertise_map=exp_map,
+        peer_eval_counts={**swarm_evals, "farmer": 30},
+        peer_unique_domains={**swarm_domains, "farmer": 1},
+    )
+    assert v_low_domains is not None
+    assert v_low_domains.galileo_override is False
+    assert "farmer" in v_low_domains.outlier_nodes
+    assert v_low_domains.consensus_score == 0.0
+
+    # Case C: Earned multi-peer veteran (>= 25 evals across >= 5 domains) legitimately unlocks Galileo override
+    v_veteran = aggregator.compute_consensus(
+        attestations=swarm + [farmer],
+        node_reputations=reps,
+        subject_id="apiculture.equipment",
+        subject_expertise_map=exp_map,
+        peer_eval_counts={**swarm_evals, "farmer": 25},
+        peer_unique_domains={**swarm_domains, "farmer": 5},
+        peer_days_active={**{p.node_pubkey: 30.0 for p in swarm}, "farmer": 14.0},
+    )
+    assert v_veteran is not None
+    assert v_veteran.galileo_override is True
+    assert "farmer" not in v_veteran.outlier_nodes
+    assert v_veteran.consensus_score >= 70.0
+
+    # Case D (N11): 25 evals across 5 domains farmed in 15 minutes (< 14 days active) -> Galileo override blocked!
+    v_rapid_farm = aggregator.compute_consensus(
+        attestations=swarm + [farmer],
+        node_reputations=reps,
+        subject_id="apiculture.equipment",
+        subject_expertise_map=exp_map,
+        peer_eval_counts={**swarm_evals, "farmer": 25},
+        peer_unique_domains={**swarm_domains, "farmer": 5},
+        peer_days_active={**{p.node_pubkey: 30.0 for p in swarm}, "farmer": 0.01},
+    )
+    assert v_rapid_farm is not None
+    assert v_rapid_farm.galileo_override is False
+    assert "farmer" in v_rapid_farm.outlier_nodes
+    assert v_rapid_farm.consensus_score == 0.0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_n12_idna_normalization_and_ip_literal_breadth_exclusion(db_session) -> None:
+    """N12: Raw IPv4/IPv6/IPv4-mapped literals earn zero breadth credit; Unicode & Punycode FQDNs deduplicate."""
+    import json
+
+    from credence.ingestion.extractor import extract_root_domain
+    from credence.subjects.expertise import record_domain_evaluation
+
+    assert extract_root_domain("http://[::ffff:1.2.3.4]/a") == "1.2.3.4"
+    assert extract_root_domain("https://bücher.de/post-1") == "xn--bcher-kva.de"
+    assert extract_root_domain("https://xn--bcher-kva.de/post-2") == "xn--bcher-kva.de"
+
+    pubkey = "n12_breadth_node"
+    subject = "journalism.idna"
+    for origin in (
+        "http://1.2.3.4/a",
+        "http://1.2.3.5/b",
+        "http://[::ffff:1.2.3.4]/c",
+        "http://[2001:db8::1]/d",
+    ):
+        rec = await record_domain_evaluation(
+            session=db_session,
+            node_pubkey=pubkey,
+            subject_id=subject,
+            median_deviation=0.0,
+            grounded_quotes=1,
+            total_quotes=1,
+            origin_fqdn=origin,
+        )
+    assert rec.unique_domains_count == 0
+    assert json.loads(rec.seen_domains_json) == []
+
+    # Unicode and Punycode representations of the same domain count as exactly 1 domain
+    await record_domain_evaluation(
+        session=db_session,
+        node_pubkey=pubkey,
+        subject_id=subject,
+        median_deviation=0.0,
+        grounded_quotes=1,
+        total_quotes=1,
+        origin_fqdn="https://bücher.de/article-1",
+    )
+    rec_after = await record_domain_evaluation(
+        session=db_session,
+        node_pubkey=pubkey,
+        subject_id=subject,
+        median_deviation=0.0,
+        grounded_quotes=1,
+        total_quotes=1,
+        origin_fqdn="https://xn--bcher-kva.de/article-2",
+    )
+    assert rec_after.unique_domains_count == 1
+    assert json.loads(rec_after.seen_domains_json) == ["xn--bcher-kva.de"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_n14_legacy_domainmetric_inflated_counts_clamped_on_migration(tmp_path) -> None:
+    """N14: init_db() clamps pre-v2.29.0 DomainMetric rows lacking seen_domains_json provenance."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from credence.db import init_db
+
+    db_file = tmp_path / "legacy_n14.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    async with engine.begin() as conn:
+        await conn.exec_driver_sql(
+            """
+            CREATE TABLE domainmetric (
+                id INTEGER PRIMARY KEY,
+                node_pubkey VARCHAR NOT NULL,
+                subject_id VARCHAR NOT NULL,
+                evaluations_count INTEGER DEFAULT 0,
+                median_deviations_sum REAL DEFAULT 0.0,
+                grounded_quotes_count INTEGER DEFAULT 0,
+                total_quotes_count INTEGER DEFAULT 0,
+                unique_domains_count INTEGER DEFAULT 1,
+                slashing_count INTEGER DEFAULT 0,
+                expertise_score REAL DEFAULT 0.05,
+                first_evaluated_at DATETIME NOT NULL,
+                last_evaluated_at DATETIME NOT NULL
+            );
+            """
+        )
+        await conn.exec_driver_sql(
+            """
+            INSERT INTO domainmetric (
+                node_pubkey, subject_id, evaluations_count, unique_domains_count, expertise_score,
+                first_evaluated_at, last_evaluated_at
+            ) VALUES ('legacy_pk', 'apiculture', 30, 5, 0.91, '2026-01-01 00:00:00', '2026-02-01 00:00:00');
+            """
+        )
+
+    await init_db(engine)
+    async with engine.connect() as conn:
+        row = (
+            await conn.exec_driver_sql(
+                "SELECT unique_domains_count, expertise_score, seen_domains_json "
+                "FROM domainmetric WHERE node_pubkey = 'legacy_pk';"
+            )
+        ).first()
+    await engine.dispose()
+
+    assert row is not None
+    assert row[0] == 1
+    assert row[1] <= 0.65
+    assert row[2] == "[]"

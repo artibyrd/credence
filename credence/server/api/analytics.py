@@ -145,7 +145,7 @@ async def api_get_attestation_badge(request: Any) -> Any:
     from sqlmodel import col, select
 
     from credence.mesh.badges import generate_attestation_badge_svg
-    from credence.models import Audit, Snapshot
+    from credence.models import Audit, Snapshot, public_audit_clause
 
     ident = request.path_params.get("identifier", "").replace(".svg", "")
     style = request.query_params.get("style", "shield")
@@ -160,10 +160,19 @@ async def api_get_attestation_badge(request: Any) -> Any:
     async with get_async_session() as s:
         if ident.startswith("sha256:") or len(ident) == 64:
             clean_hash = ident if ident.startswith("sha256:") else f"sha256:{ident}"
-            stmt = select(Audit).where(Audit.content_sha256 == clean_hash).order_by(col(Audit.audited_at).desc())
+            stmt = (
+                select(Audit)
+                .where(public_audit_clause(), Audit.content_sha256 == clean_hash)
+                .order_by(col(Audit.audited_at).desc())
+            )
             audit = (await s.exec(stmt)).first()
         else:
-            stmt = select(Audit).join(Snapshot).where(Snapshot.url == ident).order_by(col(Audit.audited_at).desc())
+            stmt = (
+                select(Audit)
+                .join(Snapshot)
+                .where(public_audit_clause(), Snapshot.url == ident)
+                .order_by(col(Audit.audited_at).desc())
+            )
             audit = (await s.exec(stmt)).first()
 
         if audit:
