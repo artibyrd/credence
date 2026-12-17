@@ -28,7 +28,7 @@ Self-contained Credence pull-request titling, scoping, and review-brief policy. 
 For cross-repo milestones touching `credence-docs`, `credence-agent`, and `credence`, prohibit single-repo PR dropouts on cross-plane features. Synchronize changes across all affected repos and perform bidirectional documentation review (`test_docs_schema_and_blueprint_staleness_guard`) whenever models, heuristics, or invariants change. Every PR description MUST include:
 - **Triad PR Links:** Direct links to sibling PRs across all touched repos, plus an **Upstream Companion PR** link whenever a milestone or `/learn` pass also modifies `artibyrd/antigravity-customizations`.
 - **Explicit Topological Merge Order:** `credence-docs` -> `credence-agent` -> `credence` (plus `antigravity-customizations` **first** if modified—keeping `antigravity-customizations` on standard conventional PR titles without `[vX.Y.Z]` triad tags and strictly free of Credence-specific prose or code).
-- **Live Dev Verification Links:** Clickable links to the verified `deploy-dev.yml` Cloud Run health endpoint (`https://credence-dev-865363499314.us-central1.run.app/health`) and preview edge surfaces (`https://dev.credence.run/`, `https://dev.credence.run/docs/`) when applicable.
+- **Live Dev Verification Links:** Clickable links to the verified `deploy-dev.yml` Cloud Run health endpoint (`https://credence-dev-wukzqiyqbq-uc.a.run.app/health`) and preview edge surfaces (`https://dev.credence.run/`, `https://dev.credence.run/docs/`) when applicable.
 
 ### 2. Required Verification Checklist in PR Body
 Include exact command outcomes for:

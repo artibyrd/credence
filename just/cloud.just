@@ -70,7 +70,7 @@ cloud-probe service="credence-server" env="prod": (preflight "poetry")
     #!/usr/bin/env bash
     set -euo pipefail
     PROJECT="{{ if env == 'dev' { GCP_DEV_PROJECT } else { GCP_PROD_PROJECT } }}"
-    DEFAULT_URL="{{ if env == 'dev' { 'https://credence-dev-865363499314.us-central1.run.app' } else { 'https://credence-server-663899237633.us-central1.run.app' } }}"
+    DEFAULT_URL="{{ if env == 'dev' { 'https://credence-dev-wukzqiyqbq-uc.a.run.app' } else { 'https://credence-server-psgqr4nwoq-uc.a.run.app' } }}"
     SVC_URL=$(gcloud run services describe "{{service}}" --region "{{GCP_REGION}}" --project "$PROJECT" --format="value(status.url)" 2>/dev/null || echo "$DEFAULT_URL")
     echo "=== Probing Live Cloud Run Endpoints ({{service}} [{{env}}] -> $SVC_URL) ==="
     poetry run python scripts/probe_cloud_endpoints.py "$SVC_URL"
@@ -251,7 +251,7 @@ cloud-germinate burst="3" env="prod": (preflight "poetry")
     set -euo pipefail
     PROJECT="{{ if env == 'dev' { GCP_DEV_PROJECT } else { GCP_PROD_PROJECT } }}"
     SERVICE="{{ if env == 'dev' { 'credence-dev' } else { 'credence-server' } }}"
-    SVC_URL=$(gcloud run services describe "$SERVICE" --region "{{GCP_REGION}}" --project "$PROJECT" --format="value(status.url)" 2>/dev/null || echo "https://credence-server-663899237633.us-central1.run.app")
+    SVC_URL=$(gcloud run services describe "$SERVICE" --region "{{GCP_REGION}}" --project "$PROJECT" --format="value(status.url)" 2>/dev/null || echo "https://credence-server-psgqr4nwoq-uc.a.run.app")
     echo "=== Invoking Remote Miracle-Gro Germination Burst ({{burst}} items -> $SVC_URL) ==="
     poetry run python -c "import httpx, json, os, sys; r = httpx.post('$SVC_URL/api/germinate?burst={{burst}}', timeout=120.0); print('Status: ' + str(r.status_code)); print(json.dumps(r.json(), indent=2)) if r.status_code == 200 else sys.exit(1)"
 
