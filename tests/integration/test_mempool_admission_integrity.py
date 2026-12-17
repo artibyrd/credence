@@ -707,3 +707,224 @@ async def test_vector_19_xff_spoofing_text_exemption_and_per_client_rate_limiter
         assert (
             await client.get("/api/health", headers={"X-Forwarded-For": "10.1.0.99, 198.51.100.10"})
         ).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_vector_17_and_18_mempool_expertise_telemetry_n4_n10_admission_gates(
+    admission_identities: dict[str, NodeIdentity],
+):
+    """Vectors 17 & 18 + N4 & N10: Quorum<3, text://, pre-consensus, and self-enqueued jobs block expertise/telemetry farming; anon enqueues ignore forged pubkeys; repeated FQDNs dedup."""
+    w1, w2, w3 = admission_identities["w1"], admission_identities["w2"], admission_identities["w3"]
+    subject = "apiculture.equipment"
+
+    async def _submit_clean_pass(
+        client: AsyncClient,
+        job_id: str,
+        url: str,
+        prose: str,
+        ident: NodeIdentity,
+        slug: str,
+    ) -> dict:
+        claim = await client.post("/api/queue/claim", json=_claim_body(ident, slug))
+        assert claim.status_code == 200
+        assert claim.json()["job"] is not None
+        assert claim.json()["job"]["job_id"] == job_id
+        rep = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=compute_content_sha256(prose),
+                simhash_64=compute_simhash(prose),
+                suspicion_score=0.0,
+                suspicion_density=0.0,
+                confidence_score=0.95,
+                classification="CLEAN",
+                violations=[],
+            ),
+            ident,
+        )
+        sub = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": ident.public_key_hex,
+                "model_slug": slug,
+                "tokens_donated": 500,
+                "report": rep.model_dump(mode="json"),
+            },
+        )
+        assert sub.status_code == 200
+        return sub.json()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 17a. Operator quorum-1 job with subject_id MUST NOT accrue DomainMetric expertise
+        q1_url = "https://apiary-q1.example.org/post-1"
+        q1_prose = "Quorum 1 operator test article on hive ventilation."
+        enq_q1 = await client.post(
+            "/api/queue/enqueue",
+            headers=OPERATOR_HEADERS,
+            json={"url": q1_url, "normalized_text": q1_prose, "target_quorum": 1, "subject_id": subject},
+        )
+        assert enq_q1.status_code == 200
+        sub_q1 = await _submit_clean_pass(
+            client, enq_q1.json()["job_id"], q1_url, q1_prose, w1, "google/gemini-3.8-flash"
+        )
+        assert sub_q1["is_consensus_ready"] is True
+
+        async with get_async_session() as session:
+            dm_after_q1 = (await session.exec(select(DomainMetric).where(DomainMetric.subject_id == subject))).all()
+            assert len(dm_after_q1) == 0
+
+        # 17b. N10: Anonymous text:// 3-worker job MUST NOT accrue DomainMetric OR worker reputation telemetry
+        async with get_async_session() as session:
+            await session.exec(delete(WorkerRecord))
+            await session.exec(delete(AuditJob))
+            await session.commit()
+
+        text_url = "text://vector17-farming-attempt"
+        text_prose = "Self-authored text attempting to farm worker_qualities and domain expertise."
+        enq_text = await client.post(
+            "/api/queue/enqueue",
+            json={"url": text_url, "normalized_text": text_prose, "subject_id": subject},
+        )
+        assert enq_text.status_code == 200
+        text_job_id = enq_text.json()["job_id"]
+        for ident, slug in (
+            (w1, "google/gemini-3.8-flash"),
+            (w2, "anthropic/claude-3-7-sonnet"),
+            (w3, "deepseek/deepseek-r1"),
+        ):
+            res_t = await _submit_clean_pass(client, text_job_id, text_url, text_prose, ident, slug)
+            assert res_t["badges_awarded"] == []
+
+        async with get_async_session() as session:
+            assert len((await session.exec(select(DomainMetric).where(DomainMetric.subject_id == subject))).all()) == 0
+            for ident in (w1, w2, w3):
+                w_rec = (
+                    await session.exec(select(WorkerRecord).where(WorkerRecord.worker_pubkey == ident.public_key_hex))
+                ).first()
+                assert w_rec is not None
+                assert w_rec.total_completed == 0
+                assert w_rec.bounties_cleared == 0
+                assert w_rec.quality_score == 0.50
+                assert json.loads(w_rec.badges_unlocked_json or "[]") == []
+
+        # 17c. N10 pre-consensus gate + N4 anti-DoS:
+        # Anonymous caller attempts to forge enqueued_by_pubkey=w1 (victim DoS!) -> MUST be ignored.
+        # Pass 1 & Pass 2 MUST NOT accrue telemetry; Pass 3 finalizes -> ALL 3 workers accrue telemetry & DomainMetric!
+        async with get_async_session() as session:
+            await session.exec(delete(AuditJob))
+            await session.commit()
+
+        n4_url = "https://sub1.beehive-journal.org/veil-review"
+        n4_prose = "Detailed beekeeping review of ventilated cotton veils."
+        fake_capture = DualCaptureResult(
+            url=n4_url,
+            content_sha256=compute_content_sha256(n4_prose),
+            simhash_64=compute_simhash(n4_prose),
+            raw_html=f"<html><body><p>{n4_prose}</p></body></html>",
+            extracted=ExtractedContent(url=n4_url, clean_text=n4_prose, word_count=len(n4_prose.split())),
+        )
+        with patch(
+            "credence.server.api.queue_guards.capture_webpage_fastpath",
+            new_callable=AsyncMock,
+            return_value=fake_capture,
+        ):
+            enq_n4 = await client.post(
+                "/api/queue/enqueue",
+                json={
+                    "url": n4_url,
+                    "subject_id": subject,
+                    "enqueued_by_pubkey": w1.public_key_hex,
+                    "worker_pubkey": w1.public_key_hex,
+                    "client_affinity": w1.public_key_hex,
+                },
+            )
+            assert enq_n4.status_code == 200
+            n4_job_id = enq_n4.json()["job_id"]
+
+        async with get_async_session() as session:
+            n4_job = (await session.exec(select(AuditJob).where(AuditJob.job_id == n4_job_id))).first()
+            assert n4_job is not None
+            assert n4_job.is_operator_enqueued is False
+            assert n4_job.enqueued_by_pubkey is None
+
+        sub_p1 = await _submit_clean_pass(client, n4_job_id, n4_url, n4_prose, w1, "google/gemini-3.8-flash")
+        assert sub_p1["is_consensus_ready"] is False
+        assert sub_p1["bounties_cleared"] == 0
+        assert sub_p1["badges_awarded"] == []
+
+        sub_p2 = await _submit_clean_pass(client, n4_job_id, n4_url, n4_prose, w2, "anthropic/claude-3-7-sonnet")
+        assert sub_p2["is_consensus_ready"] is False
+        assert sub_p2["bounties_cleared"] == 0
+
+        sub_p3 = await _submit_clean_pass(client, n4_job_id, n4_url, n4_prose, w3, "deepseek/deepseek-r1")
+        assert sub_p3["is_consensus_ready"] is True
+        assert sub_p3["bounties_cleared"] == 1
+        assert "first_bounty" in sub_p3["badges_awarded"]
+
+        async with get_async_session() as session:
+            for ident in (w1, w2, w3):
+                w_after = (
+                    await session.exec(select(WorkerRecord).where(WorkerRecord.worker_pubkey == ident.public_key_hex))
+                ).first()
+                assert w_after is not None and w_after.total_completed == 1 and w_after.bounties_cleared == 1
+            dm_w1 = (
+                await session.exec(
+                    select(DomainMetric).where(
+                        DomainMetric.node_pubkey == w1.public_key_hex,
+                        DomainMetric.subject_id == subject,
+                    )
+                )
+            ).first()
+            assert dm_w1 is not None
+            assert dm_w1.evaluations_count == 1
+            assert dm_w1.unique_domains_count == 1
+            assert json.loads(dm_w1.seen_domains_json) == ["beehive-journal.org"]
+            assert dm_w1.expertise_score < 0.70
+
+        # 17d. Operator-authenticated self-enqueued quorum-3 job excludes ONLY w1, while w2/w3 accrue
+        # and subdomain on beehive-journal.org keeps unique_domains_count == 1 (Vector 18 E2E)
+        self_url = "https://blog.BEEHIVE-JOURNAL.org:8443/article-2"
+        self_prose = "Second beekeeping review on a subdomain of the same root FQDN."
+        enq_self = await client.post(
+            "/api/queue/enqueue",
+            headers=OPERATOR_HEADERS,
+            json={
+                "url": self_url,
+                "normalized_text": self_prose,
+                "target_quorum": 3,
+                "subject_id": subject,
+                "enqueued_by_pubkey": w1.public_key_hex,
+            },
+        )
+        assert enq_self.status_code == 200
+        self_job_id = enq_self.json()["job_id"]
+        for ident, slug in (
+            (w1, "google/gemini-3.8-flash"),
+            (w2, "anthropic/claude-3-7-sonnet"),
+            (w3, "deepseek/deepseek-r1"),
+        ):
+            await _submit_clean_pass(client, self_job_id, self_url, self_prose, ident, slug)
+
+        async with get_async_session() as session:
+            dm_w1_after = (
+                await session.exec(
+                    select(DomainMetric).where(
+                        DomainMetric.node_pubkey == w1.public_key_hex,
+                        DomainMetric.subject_id == subject,
+                    )
+                )
+            ).first()
+            dm_w2_after = (
+                await session.exec(
+                    select(DomainMetric).where(
+                        DomainMetric.node_pubkey == w2.public_key_hex,
+                        DomainMetric.subject_id == subject,
+                    )
+                )
+            ).first()
+            assert dm_w1_after is not None and dm_w1_after.evaluations_count == 1
+            assert dm_w2_after is not None and dm_w2_after.evaluations_count == 2
+            assert dm_w2_after.unique_domains_count == 1
+            assert json.loads(dm_w2_after.seen_domains_json) == ["beehive-journal.org"]

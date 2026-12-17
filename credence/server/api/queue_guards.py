@@ -218,16 +218,18 @@ def validate_enqueue_payload(
             return None, "Invalid client_affinity format"
         affinity = affinity.strip()
 
-    raw_enq_pubkey = (
-        body.get("enqueued_by_pubkey") if body.get("enqueued_by_pubkey") is not None else body.get("worker_pubkey")
-    )
+    # N4: Only bind enqueued_by_pubkey for authenticated operators (never trust unverified anonymous assertions)
     enqueued_by_pubkey: Optional[str] = None
-    if raw_enq_pubkey is not None and str(raw_enq_pubkey).strip() != "":
-        if not validate_worker_pubkey(raw_enq_pubkey):
-            return None, "Invalid enqueued_by_pubkey format"
-        enqueued_by_pubkey = str(raw_enq_pubkey).strip().lower()
-    elif affinity and validate_worker_pubkey(affinity):
-        enqueued_by_pubkey = affinity.lower()
+    if is_operator:
+        raw_enq_pubkey = (
+            body.get("enqueued_by_pubkey") if body.get("enqueued_by_pubkey") is not None else body.get("worker_pubkey")
+        )
+        if raw_enq_pubkey is not None and str(raw_enq_pubkey).strip() != "":
+            if not validate_worker_pubkey(raw_enq_pubkey):
+                return None, "Invalid enqueued_by_pubkey format"
+            enqueued_by_pubkey = str(raw_enq_pubkey).strip().lower()
+        elif affinity and validate_worker_pubkey(affinity):
+            enqueued_by_pubkey = affinity.lower()
 
     raw_subject = body.get("subject_id") if body.get("subject_id") is not None else body.get("subject_tag")
     subject_id: Optional[str] = None
@@ -335,6 +337,8 @@ def compute_consensus_verdict(
     subject_id: Optional[str] = None,
     subject_expertise_map: Optional[Dict[str, float]] = None,
     peer_baseline_deviations: Optional[Dict[str, Optional[float]]] = None,
+    peer_eval_counts: Optional[Dict[str, int]] = None,
+    peer_unique_domains: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     """Compute quality-weighted Bayesian consensus verdict with acceleration-dampened Galileo Rule."""
     if not audits:
@@ -407,6 +411,8 @@ def compute_consensus_verdict(
         subject_expertise_map=subject_expertise_map,
         peer_recent_deviations=peer_recent_deviations,
         peer_baseline_deviations=peer_baseline_deviations,
+        peer_eval_counts=peer_eval_counts,
+        peer_unique_domains=peer_unique_domains,
     )
     sorted_scores = sorted(scores)
     mid = len(sorted_scores) // 2

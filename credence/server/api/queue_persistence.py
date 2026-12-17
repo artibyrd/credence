@@ -1,8 +1,9 @@
-"""Submission Persistence, Worker Telemetry Updates & Consensus Finalization for Mempool API.
+"""Submission Persistence & Consensus Finalization for Mempool API.
 
-Extracted from queue.py to keep modules cohesive under the 1,000-LOC safety rail with strict DAG imports.
+Extracted from queue.py to keep modules cohesive under the 500-LOC soft trigger with strict DAG imports.
 Verified worker submissions are staged on AuditJob.staged_submissions_json until consensus quorum
-finalizes, ensuring zero pre-consensus or anonymous text:// rows ever leak into public Audit/Violation tables.
+finalizes, ensuring zero pre-consensus or anonymous text:// rows leak into public Audit/Violation tables
+or inflate worker reputation telemetry / domain expertise.
 """
 
 from __future__ import annotations
@@ -10,14 +11,12 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
 
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.config import settings
 from credence.mesh.models import BadgeAward
-from credence.mesh.worker_badges import evaluate_worker_badges
 from credence.models import Audit, AuditJob, DomainMetric, FeedItem, Snapshot, Violation, WorkerRecord
 from credence.pipeline.schemas import AuditReport
 from credence.server.api.queue_guards import (
@@ -26,15 +25,13 @@ from credence.server.api.queue_guards import (
     compute_effective_quorum,
     has_met_consensus_quorum,
 )
+from credence.server.api.worker_telemetry import credit_finalized_worker_telemetry
 from credence.server.api.workers import compute_worker_quality_score
 from credence.subjects.expertise import (
-    RECENT_WINDOW_SIZE,
-    SLASH_STREAK_THRESHOLD,
     _compute_prior_baseline,
     _parse_recent_deviations,
     compute_divergence_acceleration_dampening,
-    get_node_subject_expertise,
-    record_domain_evaluation,
+    get_node_subject_metric_summary,
 )
 from credence.worker.leases import resolve_model_family
 
@@ -161,21 +158,18 @@ async def persist_verified_submission(
     raw_tokens: Any,
     now: datetime,
 ) -> Tuple[List[BadgeAward], bool]:
-    """Stage verified worker submission, update telemetry/badges, and materialize Audits only on consensus."""
-    # Check Model Pioneer status across existing workers before recording this family
-    existing_workers = (await session.exec(select(WorkerRecord))).all()
-    known_families = set()
-    for ew in existing_workers:
-        if ew.worker_pubkey == worker_pubkey and ew.total_completed == 0:
-            continue
-        if ew.total_completed > 0 and ew.model_family:
-            known_families.add(ew.model_family)
-        for mf in json.loads(ew.distinct_models_json or "[]"):
-            known_families.add(mf)
-    if model_family not in known_families:
-        worker.pioneer_families_count += 1
+    """Stage verified worker submission and materialize Audits, telemetry, and expertise only on consensus."""
+    try:
+        clamped_tokens = max(0, min(int(raw_tokens), MAX_TOKENS_DONATED_PER_SUBMIT))
+    except (TypeError, ValueError):
+        clamped_tokens = 0
 
-    # Update job lease, completion sets, and staged submission buffer (zero pre-consensus Audit writes)
+    elapsed_sec: Optional[float] = None
+    acquired_raw: Optional[str] = matched_lease.get("acquired_at")
+    if acquired_raw:
+        elapsed_sec = round(max(0.0, (now - parse_iso_utc(acquired_raw)).total_seconds()), 3)
+
+    # Update job lease, completion sets, and staged buffer (zero pre-consensus Audit or telemetry writes)
     job.active_leases_json = json.dumps(remaining_leases)
     completed_models.append(model_family)
     completed_workers.append(worker_pubkey)
@@ -192,6 +186,9 @@ async def persist_verified_submission(
             "worker_pubkey": worker_pubkey,
             "model_family": model_family,
             "model_slug": model_slug,
+            "tokens_donated": clamped_tokens,
+            "elapsed_sec": elapsed_sec,
+            "submitted_at": now.isoformat(),
             "report": report_obj.model_dump(mode="json"),
         }
     )
@@ -203,49 +200,14 @@ async def persist_verified_submission(
 
     is_anonymous_text = (not job.is_operator_enqueued) and job.url.lower().startswith("text://")
 
-    # Update worker telemetry, quality score, and all 10 achievement badges
-    try:
-        clamped_tokens = max(0, min(int(raw_tokens), MAX_TOKENS_DONATED_PER_SUBMIT))
-    except (TypeError, ValueError):
-        clamped_tokens = 0
-
-    distinct_models = json.loads(worker.distinct_models_json or "[]")
-    if model_family not in distinct_models:
-        distinct_models.append(model_family)
-    worker.distinct_models_json = json.dumps(distinct_models)
-
-    acquired_raw: Optional[str] = matched_lease.get("acquired_at")
-    if acquired_raw:
-        elapsed = max(0.0, (now - parse_iso_utc(acquired_raw)).total_seconds())
-        if worker.fastest_turnaround_sec is None or elapsed < worker.fastest_turnaround_sec:
-            worker.fastest_turnaround_sec = round(elapsed, 3)
-
-    if now.weekday() >= 5:
-        worker.weekend_completed_count += 1
-    if 0 <= now.hour < 6:
-        worker.night_owl_completed_count += 1
-
+    # Record worker liveness only until consensus finalizes (N10)
     worker.model_slug = model_slug
     worker.model_family = model_family
-    worker.total_completed += 1
-    worker.bounties_cleared += 1
-    worker.tokens_donated += clamped_tokens
-    worker.grounded_violations_count += len(report_obj.violations)
     worker.last_seen = now
-    worker.quality_score = compute_worker_quality_score(
-        worker.total_completed,
-        worker.bounties_cleared,
-        worker.grounded_violations_count,
-        worker.first_seen,
-        worker.grounding_rejections_count,
-        worker.divergence_slashes_count,
-    )
-
-    awards = evaluate_worker_badges(worker)
-    worker.badges_unlocked_json = json.dumps([a.model_dump() for a in awards])
     session.add(worker)
 
-    # Finalize Bayesian consensus scoped strictly to this job's participating workers
+    awards: List[BadgeAward] = []
+
     if quorum_met:
         await session.flush()
 
@@ -284,21 +246,22 @@ async def persist_verified_submission(
         peer_baseline_deviations: Dict[str, Optional[float]] = {}
         for w in participating_workers:
             w_recent = _parse_recent_deviations(w.recent_deviations_json)
-            prior_evals = (
-                w.consensus_evaluations_count
-                if w.consensus_evaluations_count > 0
-                else max(0, w.total_completed - (1 if w.worker_pubkey == worker_pubkey else 0))
-            )
+            prior_evals = w.consensus_evaluations_count if w.consensus_evaluations_count > 0 else w.total_completed
             w_baseline = _compute_prior_baseline(prior_evals, w.median_deviations_sum, w_recent)
             peer_recent_deviations[w.worker_pubkey] = w_recent
             peer_baseline_deviations[w.worker_pubkey] = w_baseline
 
         subject_expertise_map: Optional[Dict[str, float]] = None
+        peer_eval_counts: Dict[str, int] = {}
+        peer_unique_domains: Optional[Dict[str, int]] = None
         if subject_id:
-            subject_expertise_map = {
-                w.worker_pubkey: await get_node_subject_expertise(session, w.worker_pubkey, subject_id)
-                for w in participating_workers
-            }
+            subject_expertise_map = {}
+            peer_unique_domains = {}
+            for w in participating_workers:
+                exp_val, eval_cnt, dom_cnt = await get_node_subject_metric_summary(session, w.worker_pubkey, subject_id)
+                subject_expertise_map[w.worker_pubkey] = exp_val
+                peer_eval_counts[w.worker_pubkey] = eval_cnt
+                peer_unique_domains[w.worker_pubkey] = dom_cnt
             dm_rows = (
                 await session.exec(
                     select(DomainMetric).where(
@@ -318,6 +281,9 @@ async def persist_verified_submission(
                 if dm_damp < w_damp:
                     peer_recent_deviations[dm.node_pubkey] = dm_recent
                     peer_baseline_deviations[dm.node_pubkey] = dm_baseline
+        else:
+            for w in participating_workers:
+                peer_eval_counts[w.worker_pubkey] = max(w.consensus_evaluations_count, w.total_completed)
 
         audits_list: List[Dict[str, Any]] = []
         scores_by_pubkey: Dict[str, float] = {}
@@ -377,6 +343,8 @@ async def persist_verified_submission(
             subject_id=subject_id,
             subject_expertise_map=subject_expertise_map,
             peer_baseline_deviations=peer_baseline_deviations,
+            peer_eval_counts=peer_eval_counts,
+            peer_unique_domains=peer_unique_domains,
         )
 
         # Single-Lineage Galileo Auto-Escalation: expand quorum +1 (up to cap 4) before materializing Audits
@@ -404,7 +372,14 @@ async def persist_verified_submission(
             job.consensus_verdict_json = json.dumps(verdict_dict)
             session.add(job)
             await session.commit()
-            return awards, False
+            return [], False
+
+        job.status = "completed"
+        job.is_consensus_ready = True
+        job.completed_at = now
+        job.staged_submissions_json = "[]"
+        job.consensus_verdict_json = None if is_anonymous_text else json.dumps(verdict_dict)
+        session.add(job)
 
         if not is_anonymous_text:
             await _materialize_finalized_audits(
@@ -414,72 +389,20 @@ async def persist_verified_submission(
                 staged_by_pubkey=staged_by_pubkey,
                 legacy_audit_by_pubkey=legacy_audit_by_pubkey,
             )
-
-        job.status = "completed"
-        job.is_consensus_ready = True
-        job.completed_at = now
-        job.staged_submissions_json = "[]"
-        job.consensus_verdict_json = None if is_anonymous_text else json.dumps(verdict_dict)
-        worker.consensus_anchors_count += 1
-        session.add(worker)
-
-        # Record live worker deviations, divergence slashing, and optional subject DomainMetric
-        median_score = float(verdict_dict["median_score"])
-        parsed_host = urlparse(job.url).netloc or None
-        for pubkey in completed_workers:
-            w_rec = worker_by_pubkey.get(pubkey)
-            if not w_rec or pubkey not in scores_by_pubkey:
-                continue
-
-            deviation = abs(scores_by_pubkey[pubkey] - median_score)
-            prior_evals = (
-                w_rec.consensus_evaluations_count
-                if w_rec.consensus_evaluations_count > 0
-                else max(0, w_rec.total_completed - (1 if w_rec.worker_pubkey == worker_pubkey else 0))
+            awards = await credit_finalized_worker_telemetry(
+                session=session,
+                job=job,
+                completed_workers=completed_workers,
+                completed_models=completed_models,
+                worker_by_pubkey=worker_by_pubkey,
+                staged_by_pubkey=staged_by_pubkey,
+                scores_by_pubkey=scores_by_pubkey,
+                viol_counts_by_pubkey=viol_counts_by_pubkey,
+                submitting_pubkey=worker_pubkey,
+                median_score=float(verdict_dict["median_score"]),
+                subject_id=subject_id,
+                now=now,
             )
-            w_rec.consensus_evaluations_count = prior_evals + 1
-            w_rec.median_deviations_sum += deviation
-
-            recent_devs = _parse_recent_deviations(w_rec.recent_deviations_json)
-            recent_devs = (recent_devs + [deviation])[-RECENT_WINDOW_SIZE:]
-            w_rec.recent_deviations_json = json.dumps(recent_devs)
-
-            baseline = _compute_prior_baseline(
-                max(w_rec.consensus_evaluations_count, w_rec.total_completed),
-                w_rec.median_deviations_sum,
-                recent_devs,
-            )
-            dampening = compute_divergence_acceleration_dampening(recent_devs, baseline_deviation=baseline)
-            if dampening == 0.0:
-                w_rec.consecutive_zero_dampening += 1
-            else:
-                w_rec.consecutive_zero_dampening = 0
-
-            if w_rec.consecutive_zero_dampening >= SLASH_STREAK_THRESHOLD:
-                w_rec.divergence_slashes_count += 1
-                w_rec.consecutive_zero_dampening = 0
-
-            w_rec.quality_score = compute_worker_quality_score(
-                w_rec.total_completed,
-                w_rec.bounties_cleared,
-                w_rec.grounded_violations_count,
-                w_rec.first_seen,
-                w_rec.grounding_rejections_count,
-                w_rec.divergence_slashes_count,
-            )
-            session.add(w_rec)
-
-            if subject_id and not job.url.lower().startswith("text://"):
-                viol_count = viol_counts_by_pubkey.get(pubkey, 0)
-                await record_domain_evaluation(
-                    session=session,
-                    node_pubkey=w_rec.worker_pubkey,
-                    subject_id=subject_id,
-                    median_deviation=deviation,
-                    grounded_quotes=viol_count,
-                    total_quotes=viol_count,
-                    origin_fqdn=parsed_host,
-                )
 
     session.add(job)
     await session.commit()

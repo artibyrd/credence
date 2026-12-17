@@ -97,19 +97,27 @@ def _register_consensus_tools(server: MCPServer) -> None:
                     )
                 )
 
-            # Load domain expertise map if subject_id specified
+            # Load domain expertise and earned-history counts if subject_id specified
             exp_map = {}
+            eval_counts: Optional[dict[str, int]] = None
+            unique_domains: Optional[dict[str, int]] = None
             if subject_id:
+                eval_counts = {}
+                unique_domains = {}
                 stmt_metrics = select(DomainMetric).where(DomainMetric.subject_id == subject_id)
                 metrics = (await s.exec(stmt_metrics)).all()
                 for m in metrics:
                     exp_map[m.node_pubkey] = m.expertise_score
+                    eval_counts[m.node_pubkey] = m.evaluations_count
+                    unique_domains[m.node_pubkey] = m.unique_domains_count
 
             aggregator = BayesianConsensusAggregator()
             verdict = aggregator.compute_consensus(
                 attestations=reports,
                 subject_id=subject_id,
                 subject_expertise_map=exp_map,
+                peer_eval_counts=eval_counts,
+                peer_unique_domains=unique_domains,
             )
             if verdict:
                 return json.dumps(verdict.model_dump(mode="json"), indent=2)

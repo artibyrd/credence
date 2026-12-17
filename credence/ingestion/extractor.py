@@ -10,6 +10,7 @@ Extracts:
 from __future__ import annotations
 
 import html as html_lib
+import ipaddress
 import json
 import re
 from typing import List, Optional
@@ -18,6 +19,26 @@ from urllib.parse import urlparse
 import trafilatura
 from pydantic import BaseModel, Field
 from trafilatura.settings import use_config
+
+_MULTI_PART_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "co.jp",
+        "co.nz",
+        "co.uk",
+        "co.za",
+        "com.au",
+        "com.br",
+        "com.cn",
+        "com.mx",
+        "com.sg",
+        "edu.au",
+        "gov.au",
+        "gov.uk",
+        "net.au",
+        "org.au",
+        "org.uk",
+    }
+)
 
 # Configure Trafilatura for rigorous extraction
 _traf_config = use_config()
@@ -426,12 +447,33 @@ def extract_clean_content(html: str, url: str = "") -> ExtractedContent:
 
 
 def extract_root_domain(url: str) -> str:
-    """Extract root domain from URL string."""
+    """Extract canonical registrable root domain from a URL or bare FQDN (handling case, port, subdomains, and trailing dots)."""
+    if not url or not isinstance(url, str):
+        return "unknown-domain"
+    raw = url.strip()
+    if not raw or raw.lower().startswith(("text://", "file://", "sha256:", "data:", "javascript:")):
+        return "unknown-domain"
+
     try:
-        parsed = urlparse(url)
-        netloc = parsed.netloc.split(":")[0].lower()
-        if netloc.startswith("www."):
-            netloc = netloc[4:]
-        return netloc or "unknown-domain"
+        target = raw if "://" in raw else f"https://{raw}"
+        parsed = urlparse(target)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
     except Exception:
         return "unknown-domain"
+
+    if not host or host == "unknown-domain":
+        return "unknown-domain"
+
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        pass
+
+    labels = [lbl for lbl in host.split(".") if lbl]
+    if not labels:
+        return "unknown-domain"
+    if len(labels) <= 2:
+        return ".".join(labels)
+    if ".".join(labels[-2:]) in _MULTI_PART_PUBLIC_SUFFIXES and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])

@@ -157,7 +157,7 @@ async def test_enqueue_claim_and_submit_lifecycle(worker_identities: dict[str, N
         assert res_claim2.json()["job"] is not None
         assert res_claim2.json()["job"]["job_id"] == job_id
 
-        # 5. Worker 1 submits valid signed report
+        # 5. Worker 1 submits pass 1 (pre-consensus -> zero badges/telemetry until quorum 2 finalizes per N10)
         res_sub1 = await client.post(
             "/api/queue/submit",
             json={
@@ -171,8 +171,41 @@ async def test_enqueue_claim_and_submit_lifecycle(worker_identities: dict[str, N
         assert res_sub1.status_code == 200
         data_sub1 = res_sub1.json()
         assert data_sub1["status"] == "accepted"
-        assert "first_bounty" in data_sub1["badges_awarded"]
-        assert "model_pioneer" in data_sub1["badges_awarded"]
+        assert data_sub1["is_consensus_ready"] is False
+        assert data_sub1["badges_awarded"] == []
+
+        # 5b. Worker 3 submits pass 2 (finalizes quorum 2 -> badges & telemetry credited!)
+        sample_signed_report_w3 = sign_audit_report(
+            AuditReport(
+                url="https://example.com/breaking-leak",
+                content_sha256=sha,
+                simhash_64=compute_simhash(prose),
+                suspicion_score=24.8,
+                suspicion_density=2.0,
+                confidence_score=0.92,
+                classification="LOW_SUSPICION",
+                is_satire=False,
+                content_type="NEWS_ARTICLE",
+                violations=[violation],
+            ),
+            w3,
+        )
+        res_sub2 = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": w3.public_key_hex,
+                "model_slug": "anthropic/claude-3-7-sonnet",
+                "tokens_donated": 1200,
+                "report": sample_signed_report_w3.model_dump(mode="json"),
+            },
+        )
+        assert res_sub2.status_code == 200
+        data_sub2 = res_sub2.json()
+        assert data_sub2["status"] == "accepted"
+        assert data_sub2["is_consensus_ready"] is True
+        assert "first_bounty" in data_sub2["badges_awarded"]
+        assert "model_pioneer" in data_sub2["badges_awarded"]
 
         # 6. Queue stats & leaderboard validation
         res_qstats = await client.get("/api/queue/stats")
