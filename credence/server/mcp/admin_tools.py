@@ -7,9 +7,10 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 
 from credence.db import get_async_session, init_db
+from credence.server.middleware.security import OperatorAuthError, require_operator
 from credence.storage.backup import (
     create_database_backup,
     export_attestation_pack,
@@ -21,7 +22,16 @@ from credence.storage.backup import (
 logger = logging.getLogger("credence.server.mcp.admin")
 
 
-def _register_admin_tools(server: MCPServer) -> None:
+def _guard_operator(ctx: Optional[Context], transport_mode: str) -> Optional[str]:
+    """Enforce action-level operator authorization for all sovereign admin tools."""
+    try:
+        require_operator(ctx, transport_mode=transport_mode, allow_loopback=False)
+        return None
+    except OperatorAuthError as exc:
+        return json.dumps({"status": "unauthorized", "error": str(exc)}, indent=2)
+
+
+def _register_admin_tools(server: MCPServer, transport_mode: str = "stdio") -> None:
     """Register sovereign administrative backup, recovery, and Curiosity Loop FastMCP tools."""
 
     @server.tool(
@@ -31,7 +41,10 @@ def _register_admin_tools(server: MCPServer) -> None:
     async def admin_backup_db_tool(
         output_path: Optional[str] = None,
         upload_cloud: bool = True,
+        ctx: Optional[Context] = None,
     ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         try:
             out = Path(output_path) if output_path else None
             meta = create_database_backup(output_path=out, upload_cloud=upload_cloud)
@@ -58,7 +71,10 @@ def _register_admin_tools(server: MCPServer) -> None:
     async def admin_restore_db_tool(
         source_path: str,
         force: bool = False,
+        ctx: Optional[Context] = None,
     ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         try:
             src = Path(source_path)
             res = restore_database_backup(source_path=src, force=force)
@@ -72,7 +88,10 @@ def _register_admin_tools(server: MCPServer) -> None:
     )
     async def admin_export_attestations_tool(
         output_path: Optional[str] = None,
+        ctx: Optional[Context] = None,
     ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         await init_db()
         async with get_async_session() as session:
             try:
@@ -95,7 +114,10 @@ def _register_admin_tools(server: MCPServer) -> None:
     )
     async def admin_import_attestations_tool(
         source_path: str,
+        ctx: Optional[Context] = None,
     ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         await init_db()
         async with get_async_session() as session:
             try:
@@ -111,7 +133,10 @@ def _register_admin_tools(server: MCPServer) -> None:
     async def admin_trigger_boredom_tool(
         burst: int = 3,
         ratio: float = 0.60,
+        ctx: Optional[Context] = None,
     ) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         import dataclasses
 
         from credence.feeds.boredom import run_boredom_cycle
@@ -135,6 +160,8 @@ def _register_admin_tools(server: MCPServer) -> None:
         name="credence_admin_backup_status",
         description="Retrieve database storage, backup inventory, and latest snapshot telemetry.",
     )
-    async def admin_backup_status_tool() -> str:
+    async def admin_backup_status_tool(ctx: Optional[Context] = None) -> str:
+        if (auth_err := _guard_operator(ctx, transport_mode)) is not None:
+            return auth_err
         status = get_backup_status()
         return json.dumps(status, indent=2)

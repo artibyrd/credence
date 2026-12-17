@@ -19,11 +19,11 @@ import socket
 from pathlib import Path
 from typing import List, Optional
 
-import httpx
 from sqlmodel import col, select
 
 from credence.config import settings
 from credence.db import get_async_session
+from credence.ingestion import security as ingestion_security
 from credence.mesh.seed import BootstrapSeedFile, verify_seed_file
 from credence.models import PeerMetric
 
@@ -40,12 +40,14 @@ class BootstrapDiscovery:
         enable_local_beacon: bool = True,
         beacon_port: Optional[int] = None,
         timeout_sec: float = 2.0,
+        allow_local: bool = False,
     ) -> None:
         self.seed_url = seed_url or settings.DEFAULT_SEED_URL
         self.trusted_root_pubkey = trusted_root_pubkey or settings.TRUSTED_ROOT_PUBKEY
         self.enable_local_beacon = enable_local_beacon and settings.ENABLE_LOCAL_DISCOVERY
         self.beacon_port = beacon_port or settings.DISCOVERY_BEACON_PORT
         self.timeout_sec = timeout_sec
+        self.allow_local = allow_local
 
     async def discover_peers(self) -> List[str]:
         """Execute 4-tier discovery fallback chain and return prioritized peer WebSocket URLs."""
@@ -154,7 +156,10 @@ class BootstrapDiscovery:
         raw_text: str = ""
 
         if url_or_path.startswith("http://") or url_or_path.startswith("https://"):
-            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+            async with ingestion_security.create_safe_async_client(
+                timeout=self.timeout_sec,
+                allow_local=self.allow_local,
+            ) as client:
                 response = await client.get(url_or_path)
                 if response.status_code != 200:
                     logger.warning(f"Seed manifest fetch returned HTTP {response.status_code} from {url_or_path}")

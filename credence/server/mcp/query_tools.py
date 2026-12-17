@@ -93,7 +93,7 @@ async def _execute_browse_audits(category: str = "recent", limit: int = 10, form
             return json.dumps(records, indent=2, default=str)
 
 
-def _register_query_tools(server: MCPServer) -> None:
+def _register_query_tools(server: MCPServer, transport_mode: str = "http") -> None:
     """Register cache lookup and quota tools."""
 
     @server.tool(
@@ -231,6 +231,8 @@ def _register_query_tools(server: MCPServer) -> None:
         snapshot = global_telemetry.get_snapshot()
         async with get_async_session() as s:
             stats = await compute_mesh_stats(s, telemetry_snapshot=snapshot)
+            if transport_mode != "stdio" and isinstance(stats.get("storage_gravity"), dict):
+                stats["storage_gravity"] = {k: v for k, v in stats["storage_gravity"].items() if k != "database_path"}
             return json.dumps(stats, indent=2)
         return "{}"
 

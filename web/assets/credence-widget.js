@@ -30,7 +30,7 @@ class CredenceBadge extends HTMLElement {
       activeLens: 'surface',
       url: '',
       pubkey: '',
-      version: 'v2.27.3',
+      version: 'v2.28.0',
       violationsCount: 0,
       groundingPct: 100.0,
       auditsCount: 1,

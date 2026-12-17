@@ -30,8 +30,8 @@ def temp_mcp_env(tmp_path: Path, monkeypatch):
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_fastmcp_admin_tools_registration(temp_mcp_env: Path):
-    """Verify that all admin tools are properly registered on the FastMCP server."""
-    server = create_mcp_server()
+    """Verify that all admin tools are registered on local stdio and excluded from public HTTP."""
+    server = create_mcp_server(transport_mode="stdio")
     tool_names = [t.name for t in server._tool_manager.list_tools()]
 
     assert "credence_admin_backup_db" in tool_names
@@ -40,6 +40,11 @@ async def test_fastmcp_admin_tools_registration(temp_mcp_env: Path):
     assert "credence_admin_import_attestations" in tool_names
     assert "credence_admin_trigger_boredom" in tool_names
     assert "credence_admin_backup_status" in tool_names
+
+    http_server = create_mcp_server(transport_mode="http")
+    http_tool_names = {t.name for t in http_server._tool_manager.list_tools()}
+    assert "credence_admin_backup_db" not in http_tool_names
+    assert "credence_admin_restore_db" not in http_tool_names
 
 
 @pytest.mark.unit
@@ -70,7 +75,7 @@ async def test_fastmcp_admin_backup_and_restore_roundtrip(temp_mcp_env: Path):
         session.add(audit)
         await session.commit()
 
-    server = create_mcp_server()
+    server = create_mcp_server(transport_mode="stdio")
 
     # Call backup tool
     backup_tool = server._tool_manager.get_tool("credence_admin_backup_db")

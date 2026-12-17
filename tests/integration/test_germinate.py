@@ -114,20 +114,29 @@ async def test_germinate_governor_headroom_guard(db_session: AsyncSession) -> No
 
 
 @pytest.mark.asyncio
-async def test_germinate_rest_endpoint(db_session: Any) -> None:
+async def test_germinate_rest_endpoint(db_session: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Starlette POST /api/germinate endpoint returns valid GerminationSummary JSON."""
     import httpx
     from httpx import ASGITransport
 
+    from credence.config import settings as app_settings
     from credence.server.app import create_server_app
 
+    monkeypatch.setattr(app_settings, "CREDENCE_ADMIN_API_KEY", "test_germinate_operator_key")
     mock_feed = ParsedFeed(title="Mock Stream", is_modified=True, entries=[])
 
-    with patch("credence.feeds.worker.fetch_and_parse_feed", new_callable=AsyncMock, return_value=mock_feed):
+    with (
+        patch("credence.feeds.worker.fetch_and_parse_feed", new_callable=AsyncMock, return_value=mock_feed),
+        patch("credence.germinate.export_catalog_to_disk", new_callable=AsyncMock),
+    ):
         app = create_server_app()
         transport = ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            res = await client.post("/api/germinate", json={"burst": 0, "sync_mesh": True})
+            res = await client.post(
+                "/api/germinate",
+                headers={"Authorization": "Bearer test_germinate_operator_key"},
+                json={"burst": 0, "sync_mesh": True},
+            )
             assert res.status_code == 200
             data = res.json()
             assert data["status"] in ("germinated", "incremental_ready")

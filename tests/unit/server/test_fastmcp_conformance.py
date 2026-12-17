@@ -11,8 +11,8 @@ from credence.server.app import create_mcp_server
 
 @pytest.mark.asyncio
 async def test_fastmcp_tool_and_resource_registry_conformance() -> None:
-    """Verify that create_mcp_server() correctly registers tools, resources, and prompts."""
-    server = create_mcp_server()
+    """Verify that create_mcp_server() registers full operator tools on stdio and public allowlist on http."""
+    server = create_mcp_server(transport_mode="stdio")
     assert server is not None
 
     # Retrieve registered tool names from FastMCP server instance
@@ -37,6 +37,15 @@ async def test_fastmcp_tool_and_resource_registry_conformance() -> None:
 
     for expected in expected_tools:
         assert expected in tool_names, f"Expected FastMCP tool '{expected}' not registered"
+
+    # Public HTTP transport must exclude privileged mutator/egress tools
+    http_server = create_mcp_server(transport_mode="http")
+    http_tool_names = {t.name for t in await http_server.list_tools()}
+    assert "credence_check_url" in http_tool_names
+    assert "credence_verify_attestation" in http_tool_names
+    assert "credence_sync_feeds" not in http_tool_names
+    assert "credence_add_feed_subscription" not in http_tool_names
+    assert "credence_get_seed_nodes" not in http_tool_names
 
     # Retrieve registered resource templates
     resources = await server.list_resources()

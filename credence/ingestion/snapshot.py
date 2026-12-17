@@ -48,17 +48,30 @@ async def capture_webpage_fastpath(
     allow_playwright_fallback: bool = True,
 ) -> DualCaptureResult:
     """Capture webpage using Trafilatura fast-path (50ms), falling back to Playwright if needed."""
-    from credence.ingestion.security import MAX_INGESTION_PAYLOAD_BYTES, create_safe_async_client, validate_safe_url
+    from credence.ingestion.security import (
+        MAX_INGESTION_PAYLOAD_BYTES,
+        create_safe_async_client,
+        validate_safe_url,
+        validate_safe_url_syntax,
+    )
     from credence.storage.base import get_blob_storage
 
-    is_local_file = url.startswith("file://") or url.startswith("text://")
-    clean_url = validate_safe_url(url, allow_local=is_local_file)
+    stripped_url = url.strip()
+    lower_url = stripped_url.lower()
+    is_local_file = lower_url.startswith("file://") or lower_url.startswith("text://")
 
     # If force_playwright requested or local file, use Playwright engine
     if force_playwright or is_local_file:
+        clean_url = validate_safe_url(stripped_url, allow_local=is_local_file, require_resolvable=not is_local_file)
         if not allow_playwright_fallback:
             raise ValueError("Playwright capture is disabled for fastpath-only ingestion.")
-        return await capture_webpage(url, output_dir=output_dir, save_artifacts=save_artifacts, timeout_ms=timeout_ms)
+        return await capture_webpage(
+            clean_url, output_dir=output_dir, save_artifacts=save_artifacts, timeout_ms=timeout_ms
+        )
+
+    # Validate HTTP(S) syntax/scheme/blocked-literals without duplicate DNS;
+    # create_safe_async_client enforces single-resolution DNS pinning at connect time on every hop.
+    clean_url = validate_safe_url_syntax(stripped_url, allow_local=False, http_only=True)
 
     # 1. Fast-Path HTTP GET via Safe Async Client with strict streaming byte cap
     raw_html: Optional[str] = None

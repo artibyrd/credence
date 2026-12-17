@@ -1,11 +1,12 @@
 """Configuration, cost profile presets, and environment settings for Credence."""
 
+import os
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, ClassVar, Dict, Optional
 
-from pydantic import BaseModel, Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import BaseModel, Field, model_validator
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 
 class CostProfile(str, Enum):
@@ -193,8 +194,38 @@ COST_PROFILES: Dict[CostProfile, CostProfileConfig] = {
 }
 
 
+class _DefaultAwareDotEnvSource(PydanticBaseSettingsSource):
+    """Prevent boilerplate default DATABASE_URL in .env from shadowing an explicit DB_PATH override."""
+
+    def __init__(
+        self,
+        settings_cls: type[BaseSettings],
+        inner: PydanticBaseSettingsSource,
+        default_db_url: str,
+    ) -> None:
+        super().__init__(settings_cls)
+        self._inner = inner
+        self._default_db_url = default_db_url
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        return self._inner.get_field_value(field, field_name)
+
+    def __call__(self) -> dict[str, Any]:
+        data = dict(self._inner())
+        prior = self.current_state
+        db_path_explicit = any(k.lower() == "db_path" for k in prior) or any(k.lower() == "db_path" for k in data)
+        db_url_explicit = any(k.lower() == "database_url" for k in prior)
+        if db_path_explicit and not db_url_explicit:
+            for key in list(data):
+                if key.lower() == "database_url" and str(data[key]).strip() == self._default_db_url:
+                    data.pop(key, None)
+        return data
+
+
 class Settings(BaseSettings):
     """Application settings with .env file support and environment variable overrides."""
+
+    _DEFAULT_DATABASE_URL: ClassVar[str] = "sqlite+aiosqlite:///data/credence.db"
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -203,13 +234,40 @@ class Settings(BaseSettings):
     )
 
     # Core environment & paths
-    ENV: str = "development"
+    ENV: str = "production"
     DATA_DIR: Path = Path("data")
     DB_PATH: Path = Path("data/credence.db")
     DATABASE_URL: str = f"sqlite+aiosqlite:///{Path('data/credence.db')}"
     SNAPSHOT_DIR: Path = Path("data/snapshots")
     NODE_KEY_PATH: Path = Path("data/node_identity.key")
     TAXONOMY_DIR: Path = Path("credence/taxonomies")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Allow explicit DB_PATH overrides to derive DATABASE_URL even when .env has the default URL."""
+        return (
+            init_settings,
+            env_settings,
+            _DefaultAwareDotEnvSource(settings_cls, dotenv_settings, cls._DEFAULT_DATABASE_URL),
+            file_secret_settings,
+        )
+
+    @model_validator(mode="after")
+    def _sync_database_url_from_db_path(self) -> "Settings":
+        """Derive DATABASE_URL from DB_PATH whenever DB_PATH is explicitly overridden without DATABASE_URL."""
+        if "DB_PATH" in self.model_fields_set and (
+            "DATABASE_URL" not in self.model_fields_set or not self.DATABASE_URL.strip()
+        ):
+            normalized = Path(os.path.normpath(self.DB_PATH))
+            self.DATABASE_URL = f"sqlite+aiosqlite:///{normalized.as_posix()}"
+        return self
 
     # Node Identity and Authoritative Server Naming
     NODE_ALIAS: Optional[str] = None
@@ -287,6 +345,9 @@ class Settings(BaseSettings):
     # Administrative Security & Alert Webhooks
     CREDENCE_ADMIN_API_KEY: Optional[str] = None
     CREDENCE_ADMIN_EMAILS: str = ""
+    CREDENCE_TRUST_LOOPBACK: bool = False
+    CREDENCE_CF_ACCESS_TEAM_DOMAIN: Optional[str] = None
+    CREDENCE_CF_ACCESS_AUD: Optional[str] = None
     CREDENCE_OAUTH_GOOGLE_CLIENT_ID: Optional[str] = None
     CREDENCE_OAUTH_GITHUB_CLIENT_ID: Optional[str] = None
     DISCORD_ALERT_WEBHOOK_URL: Optional[str] = None

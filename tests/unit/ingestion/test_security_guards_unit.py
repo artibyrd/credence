@@ -6,6 +6,7 @@ import pytest
 from starlette.requests import Request
 
 from credence.cache.distributed import get_state_store
+from credence.config import settings
 from credence.ingestion.security import is_safe_url
 from credence.server.app import _check_admin_auth
 
@@ -21,9 +22,13 @@ def test_ssrf_blocked_hosts_and_ips():
 
 
 @pytest.mark.unit
-def test_admin_auth_constant_time_comparison():
-    """Test administrator bearer token authentication."""
-    # When ENV is development and request comes from localhost, allows dev access
+def test_admin_auth_constant_time_comparison(monkeypatch: pytest.MonkeyPatch):
+    """Test administrator bearer token authentication and fail-closed loopback policy."""
+    monkeypatch.setattr(settings, "CREDENCE_ADMIN_API_KEY", "test_guard_admin_secret_987")
+    monkeypatch.setattr(settings, "ENV", "production")
+    monkeypatch.setattr(settings, "CREDENCE_TRUST_LOOPBACK", False)
+
+    # Loopback without explicit opt-in or credentials is rejected
     scope_local = {
         "type": "http",
         "method": "POST",
@@ -31,8 +36,38 @@ def test_admin_auth_constant_time_comparison():
         "headers": [(b"host", b"localhost:8000")],
         "client": ("127.0.0.1", 50000),
     }
-    req_local = Request(scope_local)
-    assert _check_admin_auth(req_local) is True
+    assert _check_admin_auth(Request(scope_local)) is False
+
+    # Valid configured Bearer token succeeds
+    scope_valid = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/cost/budget",
+        "headers": [
+            (b"host", b"localhost:8000"),
+            (b"authorization", b"Bearer test_guard_admin_secret_987"),
+        ],
+        "client": ("203.0.113.10", 50000),
+    }
+    assert _check_admin_auth(Request(scope_valid)) is True
+
+    # Invalid token fails closed
+    scope_wrong = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/cost/budget",
+        "headers": [
+            (b"host", b"localhost:8000"),
+            (b"authorization", b"Bearer wrong_token"),
+        ],
+        "client": ("127.0.0.1", 50000),
+    }
+    assert _check_admin_auth(Request(scope_wrong)) is False
+
+    # Explicit opt-in (ENV != production AND CREDENCE_TRUST_LOOPBACK=True) permits local loopback
+    monkeypatch.setattr(settings, "ENV", "development")
+    monkeypatch.setattr(settings, "CREDENCE_TRUST_LOOPBACK", True)
+    assert _check_admin_auth(Request(scope_local)) is True
 
 
 @pytest.mark.unit

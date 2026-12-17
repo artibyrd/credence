@@ -163,12 +163,15 @@ async def test_non_gemini_providers_execute_llm_pipeline_without_gemini_key(monk
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_worker_daemon_single_job_lifecycle(tmp_path: Path):
+async def test_worker_daemon_single_job_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Verify worker daemon claims with Ed25519 PoP, evaluates, signs, and submits."""
     from sqlmodel import delete
 
     from credence.db import get_async_session, init_db
     from credence.models import Audit, AuditJob, Snapshot, Violation, WorkerRecord
+
+    test_operator_key = "test-worker-daemon-operator-key"
+    monkeypatch.setattr(settings, "CREDENCE_ADMIN_API_KEY", test_operator_key)
 
     await init_db()
     async with get_async_session() as session:
@@ -186,7 +189,7 @@ async def test_worker_daemon_single_job_lifecycle(tmp_path: Path):
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         res_enq = await client.post(
             "/api/queue/enqueue",
-            headers={"X-Credence-Admin-Key": "dev_admin_key"},
+            headers={"X-Credence-Admin-Key": test_operator_key},
             json={
                 "url": "https://example.com/volunteer-test",
                 "normalized_text": "A standard benign news article about garden vegetables.",

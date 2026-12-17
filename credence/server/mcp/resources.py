@@ -21,7 +21,7 @@ from credence.taxonomy_loader import registry
 logger = logging.getLogger("credence.server.mcp")
 
 
-def _register_taxonomy_resources(server: MCPServer) -> None:
+def _register_taxonomy_resources(server: MCPServer, transport_mode: str = "http") -> None:
     """Register taxonomy, profile, identity, and seed resources."""
 
     @server.resource("credence://profiles")
@@ -67,13 +67,10 @@ def _register_taxonomy_resources(server: MCPServer) -> None:
     @server.resource("credence://node/identity")
     def get_node_identity_resource() -> str:
         identity = load_or_create_node_identity()
-        return json.dumps(
-            {
-                "public_key_hex": identity.public_key_hex,
-                "key_path": str(identity.key_path),
-            },
-            indent=2,
-        )
+        payload = {"public_key_hex": identity.public_key_hex}
+        if transport_mode == "stdio":
+            payload["key_path"] = str(identity.key_path)
+        return json.dumps(payload, indent=2)
 
     @server.resource("credence://node/health")
     def get_node_health_resource() -> str:
@@ -105,6 +102,8 @@ def _register_taxonomy_resources(server: MCPServer) -> None:
         snapshot = global_telemetry.get_snapshot()
         async with get_async_session() as s:
             stats = await compute_mesh_stats(s, telemetry_snapshot=snapshot)
+            if transport_mode != "stdio" and isinstance(stats.get("storage_gravity"), dict):
+                stats["storage_gravity"] = {k: v for k, v in stats["storage_gravity"].items() if k != "database_path"}
             return json.dumps(stats, indent=2)
         return "{}"
 
@@ -288,12 +287,24 @@ def _register_domain_resources(server: MCPServer) -> None:
     @server.resource("credence://domain/{domain}/reputation")
     async def get_domain_reputation_resource(domain: str) -> str:
         from credence.db import get_async_session, init_db
-        from credence.feeds.reputation import get_or_create_domain_reputation, normalize_domain
+        from credence.feeds.reputation import normalize_domain
+        from credence.models import DomainReputation
 
+        clean_domain = normalize_domain(domain)
         await init_db()
         async with get_async_session() as session:
-            rec = await get_or_create_domain_reputation(session, normalize_domain(domain))
-            return json.dumps(rec.model_dump(mode="json"), indent=2)
+            rec = (await session.exec(select(DomainReputation).where(DomainReputation.domain == clean_domain))).first()
+            if rec is not None:
+                return json.dumps(rec.model_dump(mode="json"), indent=2)
+            return json.dumps(
+                {
+                    "domain": clean_domain,
+                    "reputation_score": 50.0,
+                    "status": "NEUTRAL",
+                    "polling_backoff_factor": 1.0,
+                },
+                indent=2,
+            )
         return "{}"
 
     @server.resource("credence://domain/quarantine")

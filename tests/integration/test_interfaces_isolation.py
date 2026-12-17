@@ -118,8 +118,8 @@ async def test_interface_parity_cli_mcp_equivalence(tmp_path: Path) -> None:
 
 @pytest.mark.integration
 async def test_fastmcp_feed_discovery_and_digest_tools(db_session: Any) -> None:
-    """Verify that FastMCP tools for feed autodiscovery and digest generation respond synchronously."""
-    server = create_mcp_server()
+    """Verify that FastMCP stdio tools for feed autodiscovery and digest generation respond synchronously."""
+    server = create_mcp_server(transport_mode="stdio")
 
     # 1. Test credence_generate_digest tool
     digest_res: Any = await server.call_tool(
@@ -144,8 +144,8 @@ async def test_complete_4_way_feature_parity_matrix() -> None:
     """Explicitly verify 4-way parity across CLI, FastMCP 2.0, Textual TUI, and Zero-Build Web."""
     from credence.tui.app import CredenceApp
 
-    # 1. FastMCP 2.0 Parity Gate
-    server = create_mcp_server()
+    # 1. FastMCP 2.0 Parity Gate (local stdio operator surface)
+    server = create_mcp_server(transport_mode="stdio")
     tools = await server.list_tools()
     tool_names = {t.name for t in tools}
 

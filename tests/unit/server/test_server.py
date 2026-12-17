@@ -15,7 +15,7 @@ from credence.server.app import create_mcp_server
 @pytest.mark.unit
 async def test_fastmcp_server_initialization() -> None:
     """Verify FastMCP server initializes with expected name, tools, resources, and prompts."""
-    server = create_mcp_server()
+    server = create_mcp_server(transport_mode="stdio")
     assert server.name == "credence"
 
     tools = await server.list_tools()
@@ -58,8 +58,8 @@ async def test_fastmcp_server_initialization() -> None:
 
 @pytest.mark.unit
 async def test_fastmcp_evaluate_text_tool() -> None:
-    """Verify credence_evaluate_text tool directly audits raw text without network requests."""
-    server = create_mcp_server()
+    """Verify credence_evaluate_text tool signs in stdio mode and stays unsigned on unauth HTTP."""
+    server = create_mcp_server(transport_mode="stdio")
 
     raw_text = (
         "Either you are 100% on our side, or you are an enemy of the people! Those ignorant cowards hate progress."
@@ -75,6 +75,17 @@ async def test_fastmcp_evaluate_text_tool() -> None:
     assert len(data["violations"]) >= 2
     assert any(v["rule_id"] == "FALLACY-2.2" for v in data["violations"])
     assert data["node_signature"] is not None
+
+    # Unauthenticated HTTP transport must run offline heuristics unsigned
+    http_server = create_mcp_server(transport_mode="http")
+    http_res: Any = await http_server.call_tool(
+        "credence_evaluate_text",
+        {"text": raw_text, "title": "Test Fallacy Snippet"},
+    )
+    http_data = json.loads(http_res.content[0].text)
+    assert http_data["suspicion_score"] > 0.0
+    assert http_data["node_signature"] is None
+    assert http_data["node_pubkey"] is None
 
 
 @pytest.mark.unit
@@ -150,7 +161,7 @@ async def test_fastmcp_quota_and_resources() -> None:
 @pytest.mark.unit
 async def test_fastmcp_human_report_resource_and_prompt(db_session: Any) -> None:
     """Verify human report resource formatting and explain prompt template."""
-    server = create_mcp_server()
+    server = create_mcp_server(transport_mode="stdio")
 
     # 1. Test explain prompt template
     prompt_res: Any = await server.get_prompt("explain_audit_report_prompt", {"identifier": "https://example.com/news"})
@@ -231,13 +242,15 @@ async def test_fastmcp_human_report_resource_and_prompt(db_session: Any) -> None
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_starlette_rest_endpoints(db_session: Any) -> None:
+async def test_starlette_rest_endpoints(db_session: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Starlette REST API endpoints (/health, /api/reports, /api/sifter/status, /api/feeds/stream)."""
     import httpx
     from httpx import ASGITransport
 
+    from credence.config import settings as app_settings
     from credence.server.app import create_server_app
 
+    monkeypatch.setattr(app_settings, "CREDENCE_ADMIN_API_KEY", "test_starlette_rest_operator_key")
     app = create_server_app()
     transport = ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -290,9 +303,13 @@ async def test_starlette_rest_endpoints(db_session: Any) -> None:
         stream_data = res_stream.json()
         assert "items" in stream_data
 
-        # 5. Germinate endpoint
+        # 5. Germinate endpoint (authenticated operator)
         with patch("credence.germinate.export_catalog_to_disk", new_callable=AsyncMock):
-            res_germ = await client.post("/api/germinate", json={"burst": 0, "sync_mesh": False})
+            res_germ = await client.post(
+                "/api/germinate",
+                headers={"Authorization": "Bearer test_starlette_rest_operator_key"},
+                json={"burst": 0, "sync_mesh": False},
+            )
             assert res_germ.status_code == 200
             germ_data = res_germ.json()
             assert germ_data["status"] in ("germinated", "incremental_ready")
@@ -333,7 +350,11 @@ async def test_starlette_rest_endpoints(db_session: Any) -> None:
         )
 
         with patch("credence.feeds.boredom.run_boredom_cycle", new=AsyncMock(return_value=mock_summary)):
-            res_b_cycle = await client.post("/api/boredom/cycle", json={"burst": 1, "expand_roots": False})
+            res_b_cycle = await client.post(
+                "/api/boredom/cycle",
+                headers={"Authorization": "Bearer test_starlette_rest_operator_key"},
+                json={"burst": 1, "expand_roots": False},
+            )
             assert res_b_cycle.status_code == 200
             cycle_data = res_b_cycle.json()
             assert "headroom_daily_pct" in cycle_data
@@ -445,8 +466,8 @@ async def test_fastmcp_health_tool_and_resource() -> None:
 
 @pytest.mark.unit
 async def test_fastmcp_sentinel_tools() -> None:
-    """Verify FastMCP credence_set_feed_sentinel_mode and credence_list_sentinel_sources tools."""
-    server = create_mcp_server()
+    """Verify FastMCP credence_set_feed_sentinel_mode and credence_list_sentinel_sources tools (stdio)."""
+    server = create_mcp_server(transport_mode="stdio")
 
     # 1. Enable sentinel mode via FastMCP tool
     set_res: Any = await server.call_tool(
