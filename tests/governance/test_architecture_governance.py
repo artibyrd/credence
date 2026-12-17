@@ -498,15 +498,26 @@ def test_just_release_respects_protected_main_and_topological_tag_order() -> Non
 
 @pytest.mark.unit
 def test_hermetic_unit_env_scrubs_ambient_llm_keys() -> None:
-    """Verify tests/conftest.py scrubs ambient commercial LLM API keys for @pytest.mark.unit runs."""
+    """Verify tests/conftest.py scrubs ambient LLM env vars and settings singleton for @pytest.mark.unit runs."""
+    from credence.pipeline.adapters import get_llm_provider
+
     conftest_text = (REPO_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
     assert "def auto_hermetic_unit_env" in conftest_text
     for var in (
         "ANTHROPIC_API_KEY",
+        "CREDENCE_GEMINI_API_KEY",
+        "CREDENCE_LLM_PROVIDER",
+        "CREDENCE_MODEL_API_KEY",
+        "DEEPSEEK_API_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_HOST",
         "OPENAI_API_KEY",
+        "OPENAI_COMPATIBLE_BASE_URL",
         "OPENROUTER_API_KEY",
+        "VERTEX_BEARER_TOKEN",
     ):
         assert var in conftest_text, f"tests/conftest.py must scrub {var} during unit tests"
         assert os.environ.get(var) is None, f"Ambient {var} leaked into hermetic unit test environment"
+    assert get_llm_provider() is None, "Ambient LLM provider leaked via pre-loaded settings singleton in unit tests"
