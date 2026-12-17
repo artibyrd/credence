@@ -548,17 +548,26 @@ def test_all_audit_queries_enforce_public_audit_clause() -> None:
                     return True
         return False
 
-    def _stmt_selects_audit(node: ast.AST) -> list[int]:
+    def _stmt_queries_audit(node: ast.AST) -> list[int]:
         lines: list[int] = []
+        has_select = False
+        join_audit_lines: list[int] = []
         for sub in ast.walk(node):
             if isinstance(sub, ast.Call):
                 fn = sub.func
                 is_select = (isinstance(fn, ast.Name) and fn.id == "select") or (
                     isinstance(fn, ast.Attribute) and fn.attr == "select"
                 )
-                if is_select and any(_references_audit_model(arg) for arg in sub.args):
-                    lines.append(sub.lineno)
-        return lines
+                if is_select:
+                    has_select = True
+                    if any(_references_audit_model(arg) for arg in sub.args):
+                        lines.append(sub.lineno)
+                elif isinstance(fn, ast.Attribute) and fn.attr in ("join", "outerjoin"):
+                    if any(_references_audit_model(arg) for arg in sub.args):
+                        join_audit_lines.append(sub.lineno)
+        if has_select and join_audit_lines:
+            lines.extend(join_audit_lines)
+        return sorted(set(lines))
 
     violations: list[str] = []
     for py_file in sorted(SRC_ROOT.rglob("*.py")):
@@ -572,7 +581,7 @@ def test_all_audit_queries_enforce_public_audit_clause() -> None:
         for stmt in ast.walk(tree):
             if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)):
                 continue
-            select_lines = _stmt_selects_audit(stmt)
+            select_lines = _stmt_queries_audit(stmt)
             if not select_lines:
                 continue
             # Require public_audit_clause() on the query expression itself (not just somewhere else in the file)
@@ -580,6 +589,6 @@ def test_all_audit_queries_enforce_public_audit_clause() -> None:
                 rel = py_file.relative_to(REPO_ROOT)
                 violations.append(f"{rel}:L{select_lines[0]}")
 
-    assert not violations, "Unfiltered select(...Audit...) queries missing public_audit_clause():\n" + "\n".join(
+    assert not violations, "Unfiltered select/join Audit queries missing public_audit_clause():\n" + "\n".join(
         f"  - {v}" for v in sorted(set(violations))
     )
