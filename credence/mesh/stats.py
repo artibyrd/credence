@@ -20,7 +20,7 @@ from credence.config import settings
 from credence.identity import load_or_create_node_identity
 from credence.mesh.merit import get_local_node_merit
 from credence.mesh.topology import compute_network_mesh_health
-from credence.models import Audit, FeedItem, Snapshot, Violation, utc_now
+from credence.models import Audit, FeedItem, Snapshot, Violation, public_audit_clause, utc_now
 from credence.pipeline.governor import get_token_headroom_status
 
 
@@ -45,6 +45,7 @@ async def _compute_audit_aggregates(
     stmt_audits = (
         select(Audit, Snapshot)
         .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+        .where(public_audit_clause())
         .order_by(col(Audit.audited_at).desc())
     )
     audit_rows = list((await session.exec(stmt_audits)).all())

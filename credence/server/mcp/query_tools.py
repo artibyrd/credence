@@ -9,9 +9,10 @@ from mcp.server.mcpserver import MCPServer
 from sqlmodel import col, select
 
 from credence.db import get_async_session, init_db
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 from credence.pipeline.governor import get_token_headroom_status
 from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
+from credence.server.mcp.anchor_service import wrap_untrusted_mcp_text
 from credence.server.middleware.telemetry import global_telemetry
 
 logger = logging.getLogger("credence.server.mcp")
@@ -24,7 +25,7 @@ async def _execute_browse_audits(category: str = "recent", limit: int = 10, form
     from sqlmodel import select
 
     from credence.db import get_async_session, init_db
-    from credence.models import Audit
+    from credence.models import Audit, public_audit_clause
 
     await init_db()
     async with get_async_session() as s:
@@ -32,23 +33,28 @@ async def _execute_browse_audits(category: str = "recent", limit: int = 10, form
         if cat in ("best", "clean"):
             stmt = (
                 select(Audit)
-                .where(Audit.suspicion_score <= 15.0)
+                .where(public_audit_clause(), Audit.suspicion_score <= 15.0)
                 .order_by(col(Audit.suspicion_score).asc(), col(Audit.audited_at).desc())
                 .limit(limit)
             )
         elif cat in ("worst", "flagged", "deceptive"):
             stmt = (
                 select(Audit)
-                .where(Audit.suspicion_score >= 60.0)
+                .where(public_audit_clause(), Audit.suspicion_score >= 60.0)
                 .order_by(col(Audit.suspicion_score).desc(), col(Audit.audited_at).desc())
                 .limit(limit)
             )
         elif cat == "satire":
-            stmt = select(Audit).where(Audit.is_satire).order_by(col(Audit.audited_at).desc()).limit(limit)
+            stmt = (
+                select(Audit)
+                .where(public_audit_clause(), Audit.is_satire)
+                .order_by(col(Audit.audited_at).desc())
+                .limit(limit)
+            )
         elif cat == "random":
-            stmt = select(Audit).limit(limit * 3)
+            stmt = select(Audit).where(public_audit_clause()).limit(limit * 3)
         else:  # "recent"
-            stmt = select(Audit).order_by(col(Audit.audited_at).desc()).limit(limit)
+            stmt = select(Audit).where(public_audit_clause()).order_by(col(Audit.audited_at).desc()).limit(limit)
 
         audits = list((await s.exec(stmt)).all())
         if cat == "random" and audits:
@@ -114,13 +120,13 @@ def _register_query_tools(server: MCPServer, transport_mode: str = "http") -> No
         async with get_async_session() as s:
             if identifier.startswith("sha256:") or len(identifier) == 64:
                 clean_hash = identifier if identifier.startswith("sha256:") else f"sha256:{identifier}"
-                stmt = select(Audit).where(Audit.content_sha256 == clean_hash)
+                stmt = select(Audit).where(public_audit_clause(), Audit.content_sha256 == clean_hash)
             else:
                 snap_stmt = select(Snapshot).where(Snapshot.url == identifier)
                 snap = (await s.exec(snap_stmt)).first()
                 if not snap:
                     return json.dumps({"error": f"No cached snapshot found for URL: {identifier}"})
-                stmt = select(Audit).where(Audit.content_sha256 == snap.content_sha256)
+                stmt = select(Audit).where(public_audit_clause(), Audit.content_sha256 == snap.content_sha256)
 
             audit = (await s.exec(stmt)).first()
             if not audit:
@@ -137,9 +143,9 @@ def _register_query_tools(server: MCPServer, transport_mode: str = "http") -> No
                     cluster_id=v.cluster_id,
                     severity=v.severity,
                     confidence=v.confidence,
-                    quote_or_element=v.quote_or_element,
-                    reasoning=v.reasoning,
-                    line_or_selector=v.line_or_selector,
+                    quote_or_element=wrap_untrusted_mcp_text(v.quote_or_element) or "",
+                    reasoning=wrap_untrusted_mcp_text(v.reasoning) or "",
+                    line_or_selector=wrap_untrusted_mcp_text(v.line_or_selector),
                     is_grounded=True,
                 )
                 for v in violations
@@ -161,7 +167,7 @@ def _register_query_tools(server: MCPServer, transport_mode: str = "http") -> No
                 classification=audit.classification,
                 is_satire=audit.is_satire,
                 content_type=audit.content_type,
-                satire_notes=audit.satire_notes,
+                satire_notes=wrap_untrusted_mcp_text(audit.satire_notes),
                 violations=v_schemas,
                 taxonomies_used=tax_map,
                 node_pubkey=audit.node_pubkey,
@@ -182,11 +188,13 @@ def _register_query_tools(server: MCPServer, transport_mode: str = "http") -> No
                     f"URL: {report.url} | Score: {report.suspicion_score:.1f}/100.0 ({badge}) | Density: {report.suspicion_density:.1f}/1k | Confidence: {report.confidence_score * 100:.0f}%",
                     f"SHA-256: {report.content_sha256} | Signer: {report.node_pubkey or 'unsigned'}",
                 ]
-                if report.violations:
+                if violations:
                     lines.append("Findings:")
-                    for v in report.violations:
+                    for raw_v in violations:
+                        safe_quote = wrap_untrusted_mcp_text((raw_v.quote_or_element or "")[:60]) or ""
+                        safe_reason = wrap_untrusted_mcp_text(raw_v.reasoning) or ""
                         lines.append(
-                            f'  • [{v.rule_id}] {v.domain} (Sev {v.severity}/5): "{v.quote_or_element[:60]}" - {v.reasoning}'
+                            f'  • [{raw_v.rule_id}] {raw_v.domain} (Sev {raw_v.severity}/5): "{safe_quote}" - {safe_reason}'
                         )
                 else:
                     lines.append("Findings: High epistemic integrity. No grounded violations.")

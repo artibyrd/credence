@@ -20,7 +20,7 @@ from rich.table import Table
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 
 console = Console()
 
@@ -125,7 +125,7 @@ async def generate_morning_digest(
     stmt = (
         select(Audit, Snapshot)
         .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
-        .where(Audit.audited_at >= cutoff)
+        .where(public_audit_clause(), Audit.audited_at >= cutoff)
     )
     results = (await session.exec(stmt)).all()
 

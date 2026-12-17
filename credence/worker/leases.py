@@ -62,13 +62,13 @@ def resolve_model_family(model_slug: str) -> str:
         return "openai/gpt"
     if "deepseek" in clean or re.search(r"(?:^|[/:_-])r1(?:$|[/:_.-])", clean):
         return "deepseek/deepseek"
-    if any(k in clean for k in ("llama", "meta-llama")):
+    if re.search(r"(?:^|[/:_-])(?:meta-|code)?llama(?:$|[/:_.\-0-9])", clean):
         return "meta/llama"
     if any(k in clean for k in ("qwen", "qwq")):
         return "qwen/qwen"
     if any(k in clean for k in ("mistral", "mixtral", "codestral")):
         return "mistral/mistral"
-    if any(k in clean for k in ("phi", "microsoft/phi")):
+    if re.search(r"(?:^|[/:_-])phi(?:$|[/:_.\-0-9])", clean):
         return "microsoft/phi"
     if any(k in clean for k in ("grok", "xai")):
         return "xai/grok"

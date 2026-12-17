@@ -15,7 +15,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.feeds.dedup import check_mesh_effort_avoidance
 from credence.feeds.parser import fetch_and_parse_feed
-from credence.models import Audit, FeedItem, FeedSubscription, Snapshot, utc_now
+from credence.models import Audit, FeedItem, FeedSubscription, Snapshot, public_audit_clause, utc_now
 from credence.pipeline.governor import get_token_headroom_status
 from credence.subjects.registry import classify_subject
 
@@ -65,7 +65,9 @@ async def _process_single_entry(
             return
 
         stmt_audit_exists = (
-            select(Audit).join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id)).where(Snapshot.url == entry.url)
+            select(Audit)
+            .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
+            .where(public_audit_clause(), Snapshot.url == entry.url)
         )
         existing_audit = (await session.exec(stmt_audit_exists)).first()
         if existing_audit and not force_refresh:

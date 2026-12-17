@@ -21,7 +21,7 @@ from credence.db import get_async_session
 from credence.feeds.health import compute_feed_quality_score
 from credence.feeds.worker import FeedSyncSummary, sync_subscribed_feeds
 from credence.mesh.relay import MeshGossipRelay
-from credence.models import Audit, FeedItem, FeedSubscription, Snapshot
+from credence.models import Audit, FeedItem, FeedSubscription, Snapshot, public_audit_clause
 
 console = Console()
 
@@ -48,7 +48,7 @@ async def run_sifting_cycle(
         stmt_audits = (
             select(Audit)
             .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
-            .where(col(Snapshot.url).like(f"%{domain_pattern}%"))
+            .where(public_audit_clause(), col(Snapshot.url).like(f"%{domain_pattern}%"))
             .limit(10)
         )
         recent_audits = (await session.exec(stmt_audits)).all()
@@ -87,7 +87,7 @@ async def get_sifter_status(session: AsyncSession) -> dict:
     stmt_pending = select(func.count(col(FeedItem.id))).where(FeedItem.processing_status == "pending")
     pending_items = (await session.exec(stmt_pending)).first() or 0
 
-    stmt_last_audit = select(Audit).order_by(col(Audit.audited_at).desc()).limit(1)
+    stmt_last_audit = select(Audit).where(public_audit_clause()).order_by(col(Audit.audited_at).desc()).limit(1)
     last_audit = (await session.exec(stmt_last_audit)).first()
 
     return {

@@ -9,14 +9,26 @@ Defines schemas for:
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from sqlmodel import Field, Relationship, SQLModel
+from sqlalchemy import or_
+from sqlmodel import Field, Relationship, SQLModel, col
+
+REMOTE_WORKER_ANCHOR_METHOD = "fastmcp_remote_worker_anchor"
+NON_AUTHORITATIVE_AUDIT_METHODS: frozenset[str] = frozenset({"fastmcp_remote_worker_anchor"})
 
 
 def utc_now() -> datetime:
     """Return current UTC timestamp."""
     return datetime.now(timezone.utc)
+
+
+def public_audit_clause() -> Any:
+    """SQLModel WHERE clause excluding non-authoritative single-key remote anchor receipts."""
+    return or_(
+        col(Audit.evaluation_method).is_(None),
+        col(Audit.evaluation_method).notin_(NON_AUTHORITATIVE_AUDIT_METHODS),
+    )
 
 
 class Snapshot(SQLModel, table=True):

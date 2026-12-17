@@ -13,7 +13,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.config import settings
 from credence.identity import canonical_json_bytes, load_or_create_node_identity
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 
 logger = logging.getLogger("credence.storage.backup.packs")
 
@@ -30,6 +30,7 @@ async def export_attestation_pack(
     stmt = (
         select(Audit, Snapshot)
         .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+        .where(public_audit_clause())
         .order_by(col(Audit.audited_at).desc())
     )
     results = list((await session.exec(stmt)).all())

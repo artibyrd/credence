@@ -34,6 +34,7 @@ from credence.server.api.queue_guards import (
     resolve_authoritative_enqueue_content,
     sanitize_worker_alias,
     validate_enqueue_payload,
+    validate_submit_model_binding,
     validate_violation_safety,
     validate_worker_pubkey,
     verify_claim_proof,
@@ -358,6 +359,15 @@ async def api_queue_submit(request: Request) -> JSONResponse:
             if matched_lease is None:
                 return JSONResponse({"error": "No active unexpired lease held by worker for this job"}, status_code=403)
 
+            model_bind_err = validate_submit_model_binding(
+                matched_lease=matched_lease,
+                model_slug=model_slug,
+                model_family=model_family,
+                evaluation_model=report_obj.evaluation_model,
+            )
+            if model_bind_err:
+                return JSONResponse({"error": model_bind_err}, status_code=422)
+
             completed_models = json.loads(job.completed_models_json or "[]")
             completed_workers = json.loads(job.completed_workers_json or "[]")
             if worker_pubkey in completed_workers or model_family in completed_models:
@@ -419,8 +429,12 @@ async def api_queue_submit(request: Request) -> JSONResponse:
             )
 
             is_anon_text = (not job.is_operator_enqueued) and job.url.lower().startswith("text://")
-            if not is_anon_text and (job.is_operator_enqueued or is_consensus_ready):
-                _COMPLETED_REPORTS[job.url] = report_dict
+            if not is_anon_text and is_consensus_ready and job.consensus_verdict_json:
+                _COMPLETED_REPORTS[job.url] = {
+                    "url": job.url,
+                    "status": "completed",
+                    "consensus": json.loads(job.consensus_verdict_json),
+                }
                 _COMPLETED_REPORTS.move_to_end(job.url)
                 _evict_if_over_cap(_COMPLETED_REPORTS)
                 if job.url in _COMPLETION_EVENTS:

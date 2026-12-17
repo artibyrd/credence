@@ -11,7 +11,7 @@ Enforces Decision 1 (Combined Synthesis Trust Boundary):
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from sqlmodel import desc, select
@@ -20,10 +20,33 @@ from credence.db import get_async_session, init_db
 from credence.identity import load_or_create_node_identity, sign_audit_report, verify_audit_signature
 from credence.ingestion.hasher import compute_content_sha256, compute_simhash
 from credence.ingestion.security import is_safe_url
-from credence.models import Audit, Snapshot, Violation, utc_now
+from credence.models import REMOTE_WORKER_ANCHOR_METHOD, Audit, Snapshot, Violation, utc_now
 from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
-from credence.pipeline.subagents import validate_grounded_quote
-from credence.server.api.queue_guards import validate_violation_safety, validate_worker_pubkey
+from credence.pipeline.scoring import validate_score_and_classification_consistency
+from credence.pipeline.subagents import sanitize_untrusted_source_text, validate_grounded_quote
+from credence.server.api.queue_guards import MODEL_SLUG_REGEX, validate_violation_safety, validate_worker_pubkey
+
+MAX_FUTURE_ANCHOR_SKEW = timedelta(minutes=5)
+MAX_PAST_ANCHOR_AGE = timedelta(days=365)
+
+
+def wrap_untrusted_mcp_text(value: Optional[str]) -> Optional[str]:
+    """Wrap worker-authored or external text in sanitized <untrusted_source_text> delimiters for MCP."""
+    if value is None:
+        return None
+    if not value:
+        return ""
+    return f"<untrusted_source_text>{sanitize_untrusted_source_text(value)}</untrusted_source_text>"
+
+
+def serialize_violation_for_mcp(violation: Violation) -> dict[str, Any]:
+    """Serialize a persisted Violation row with <untrusted_source_text> boundaries on free-text fields."""
+    data = violation.model_dump()
+    data["quote_or_element"] = wrap_untrusted_mcp_text(violation.quote_or_element) or ""
+    data["reasoning"] = wrap_untrusted_mcp_text(violation.reasoning) or ""
+    if violation.line_or_selector is not None:
+        data["line_or_selector"] = wrap_untrusted_mcp_text(violation.line_or_selector)
+    return data
 
 
 async def execute_verify_and_anchor(
@@ -47,6 +70,11 @@ async def execute_verify_and_anchor(
         return json.dumps({"status": "rejected", "error": "Target URL blocked by SSRF security policy"}, indent=2)
     if not normalized_text or not normalized_text.strip():
         return json.dumps({"status": "rejected", "error": "normalized_text must be non-empty"}, indent=2)
+    clean_model = (model_name or "").strip()
+    if not clean_model or not MODEL_SLUG_REGEX.match(clean_model) or ".." in clean_model:
+        return json.dumps({"status": "rejected", "error": "Invalid model_name format"}, indent=2)
+    if isinstance(suspicion_score, bool) or not isinstance(suspicion_score, (int, float)):
+        return json.dumps({"status": "rejected", "error": "suspicion_score must be between 0.0 and 100.0"}, indent=2)
     if not (0.0 <= float(suspicion_score) <= 100.0):
         return json.dumps({"status": "rejected", "error": "suspicion_score must be between 0.0 and 100.0"}, indent=2)
 
@@ -86,10 +114,40 @@ async def execute_verify_and_anchor(
                 indent=2,
             )
 
+    clean_classification = str(classification or "").strip().upper()
+    score_err = validate_score_and_classification_consistency(
+        violations=validated_violations,
+        suspicion_score=float(suspicion_score),
+        classification=clean_classification,
+        is_satire=False,
+    )
+    if score_err:
+        return json.dumps({"status": "rejected", "error": score_err}, indent=2)
+
+    now = utc_now()
+    parsed_audited_at = now
+    if audited_at:
+        try:
+            dt = datetime.fromisoformat(audited_at.strip().replace("Z", "+00:00"))
+            parsed_audited_at = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        except ValueError:
+            return json.dumps({"status": "rejected", "error": "Invalid audited_at ISO-8601 timestamp"}, indent=2)
+        if parsed_audited_at > now + MAX_FUTURE_ANCHOR_SKEW:
+            return json.dumps(
+                {"status": "rejected", "error": "audited_at cannot be more than 5 minutes in the future"},
+                indent=2,
+            )
+        if parsed_audited_at < now - MAX_PAST_ANCHOR_AGE:
+            return json.dumps(
+                {"status": "rejected", "error": "audited_at is outside the allowed historical window"},
+                indent=2,
+            )
+
     sha256 = compute_content_sha256(normalized_text)
     simhash = compute_simhash(normalized_text)
     word_count = len(normalized_text.split())
     density = round((len(validated_violations) / max(1, word_count)) * 1000, 2)
+    persisted_method = "fastmcp_in_chat_verified" if can_sign_locally else REMOTE_WORKER_ANCHOR_METHOD
 
     await init_db()
     async with get_async_session() as s:
@@ -124,14 +182,6 @@ async def execute_verify_and_anchor(
                 indent=2,
             )
 
-        parsed_audited_at = utc_now()
-        if audited_at:
-            try:
-                dt = datetime.fromisoformat(audited_at.replace("Z", "+00:00"))
-                parsed_audited_at = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
-            except ValueError:
-                return json.dumps({"status": "rejected", "error": "Invalid audited_at ISO-8601 timestamp"}, indent=2)
-
         report = AuditReport(
             url=clean_url,
             content_sha256=sha256,
@@ -140,12 +190,12 @@ async def execute_verify_and_anchor(
             suspicion_score=float(suspicion_score),
             suspicion_density=density,
             confidence_score=0.95,
-            classification=classification.upper(),
+            classification=clean_classification,
             is_satire=False,
             content_type="NEWS_ARTICLE",
             violations=validated_violations,
-            evaluation_method="fastmcp_in_chat_verified",
-            evaluation_model=model_name,
+            evaluation_method=persisted_method,
+            evaluation_model=clean_model,
         )
 
         # 3. Trust Boundary Enforcement
@@ -157,7 +207,12 @@ async def execute_verify_and_anchor(
                 )
             report.node_pubkey = str(worker_pubkey).strip().lower()
             report.node_signature = str(worker_signature).strip().lower()
-            if not verify_audit_signature(report):
+            sig_ok = verify_audit_signature(report)
+            if not sig_ok and not can_sign_locally:
+                # Backward-compatible verification for remote clients signing ADR-0001's original method tag
+                compat_report = report.model_copy(update={"evaluation_method": "fastmcp_in_chat_verified"})
+                sig_ok = verify_audit_signature(compat_report)
+            if not sig_ok:
                 return json.dumps(
                     {"status": "rejected", "error": "Invalid Ed25519 worker_signature for AuditReport"},
                     indent=2,
@@ -200,8 +255,8 @@ async def execute_verify_and_anchor(
             classification=signed.classification,
             node_pubkey=signed.node_pubkey,
             node_signature=signed.node_signature,
-            evaluation_method="fastmcp_in_chat_verified",
-            evaluation_model=model_name,
+            evaluation_method=persisted_method,
+            evaluation_model=clean_model,
         )
         s.add(audit_rec)
         await s.flush()

@@ -11,7 +11,7 @@ from sqlmodel import select
 
 from credence.db import get_async_session, init_db
 from credence.identity import verify_attestation_signature
-from credence.models import Audit, Violation
+from credence.models import Audit, Violation, public_audit_clause
 from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
 
 logger = logging.getLogger("credence.server.mcp")
@@ -53,7 +53,7 @@ def _register_consensus_tools(server: MCPServer) -> None:
         await init_db()
         clean_hash = content_sha256 if content_sha256.startswith("sha256:") else f"sha256:{content_sha256}"
         async with get_async_session() as s:
-            stmt = select(Audit).where(Audit.content_sha256 == clean_hash)
+            stmt = select(Audit).where(public_audit_clause(), Audit.content_sha256 == clean_hash)
             audits = (await s.exec(stmt)).all()
             if not audits:
                 return json.dumps({"error": f"No audit records found for hash: {clean_hash}"})

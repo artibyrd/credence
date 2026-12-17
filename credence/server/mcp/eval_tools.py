@@ -16,7 +16,7 @@ from credence.config import COST_PROFILES, CostProfile, CostProfileConfig
 from credence.db import get_async_session, init_db
 from credence.ingestion.hasher import compute_content_sha256, compute_simhash
 from credence.ingestion.security import MAX_INGESTION_PAYLOAD_BYTES, is_safe_url
-from credence.models import Audit, AuditJob, Snapshot, Violation, WorkerRecord, utc_now
+from credence.models import Audit, AuditJob, Snapshot, Violation, WorkerRecord, public_audit_clause, utc_now
 from credence.pipeline.evaluator import evaluate_snapshot
 from credence.server.api.queue_guards import (
     PUBLIC_MIN_QUORUM,
@@ -24,7 +24,11 @@ from credence.server.api.queue_guards import (
     has_met_consensus_quorum,
     resolve_authoritative_enqueue_content,
 )
-from credence.server.mcp.anchor_service import execute_verify_and_anchor
+from credence.server.mcp.anchor_service import (
+    execute_verify_and_anchor,
+    serialize_violation_for_mcp,
+    wrap_untrusted_mcp_text,
+)
 from credence.server.mcp.query_tools import _execute_browse_audits  # noqa: F401
 from credence.server.middleware.security import OperatorAuthError, _extract_http_request, require_operator
 
@@ -128,26 +132,28 @@ def _register_eval_tools(
                 if snap and snap.id is not None:
                     cached_audit = (
                         await s.exec(
-                            select(Audit).where(Audit.snapshot_id == snap.id).order_by(desc(Audit.audited_at)).limit(1)
+                            select(Audit)
+                            .where(public_audit_clause(), Audit.snapshot_id == snap.id)
+                            .order_by(desc(Audit.audited_at))
+                            .limit(1)
                         )
                     ).first()
                     if cached_audit:
                         viols = (await s.exec(select(Violation).where(Violation.audit_id == cached_audit.id))).all()
-                        return json.dumps(
-                            {
-                                "url": url,
-                                "status": "cached",
-                                "content_sha256": cached_audit.content_sha256,
-                                "suspicion_score": cached_audit.suspicion_score,
-                                "classification": cached_audit.classification,
-                                "confidence_score": cached_audit.confidence_score,
-                                "node_pubkey": cached_audit.node_pubkey,
-                                "node_signature": cached_audit.node_signature,
-                                "violations": [v.model_dump() for v in viols],
-                            },
-                            indent=2,
-                            default=str,
-                        )
+                        payload = {
+                            "url": url,
+                            "status": "cached",
+                            "content_sha256": cached_audit.content_sha256,
+                            "suspicion_score": cached_audit.suspicion_score,
+                            "classification": cached_audit.classification,
+                            "confidence_score": cached_audit.confidence_score,
+                            "node_pubkey": cached_audit.node_pubkey,
+                            "node_signature": cached_audit.node_signature,
+                            "violations": [serialize_violation_for_mcp(v) for v in viols],
+                        }
+                        if cached_audit.satire_notes:
+                            payload["satire_notes"] = wrap_untrusted_mcp_text(cached_audit.satire_notes)
+                        return json.dumps(payload, indent=2, default=str)
         else:
             clear_completion_state(url)
 

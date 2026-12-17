@@ -88,8 +88,8 @@ async def test_fastmcp_verify_and_anchor_stdio_inline_and_snapshot_trust_boundar
         await verify_fn(
             url="https://example.com/moon-cheese",
             normalized_text=source,
-            suspicion_score=80.0,
-            classification="DECEPTIVE",
+            suspicion_score=27.1,
+            classification="LOW_SUSPICION",
             violations=violations,
         )
     )
@@ -101,8 +101,8 @@ async def test_fastmcp_verify_and_anchor_stdio_inline_and_snapshot_trust_boundar
         await verify_fn(
             url="text://inline",
             normalized_text=source,
-            suspicion_score=80.0,
-            classification="DECEPTIVE",
+            suspicion_score=27.1,
+            classification="LOW_SUSPICION",
             violations=violations,
             model_name="anthropic/claude-3-7-sonnet",
         )
@@ -157,8 +157,8 @@ async def test_fastmcp_verify_and_anchor_remote_http_requires_caller_signature(t
         await verify_fn(
             url=url,
             normalized_text=source,
-            suspicion_score=80.0,
-            classification="DECEPTIVE",
+            suspicion_score=27.1,
+            classification="LOW_SUSPICION",
             violations=violations_in,
         )
     )
@@ -172,10 +172,10 @@ async def test_fastmcp_verify_and_anchor_remote_http_requires_caller_signature(t
         url=url,
         content_sha256=sha,
         simhash_64=simhash,
-        suspicion_score=80.0,
+        suspicion_score=27.1,
         suspicion_density=density,
         confidence_score=0.95,
-        classification="DECEPTIVE",
+        classification="LOW_SUSPICION",
         is_satire=False,
         content_type="NEWS_ARTICLE",
         violations=[SpecialistViolationFinding.model_validate(violations_in[0])],
@@ -188,8 +188,8 @@ async def test_fastmcp_verify_and_anchor_remote_http_requires_caller_signature(t
         await verify_fn(
             url=url,
             normalized_text=source,
-            suspicion_score=80.0,
-            classification="DECEPTIVE",
+            suspicion_score=27.1,
+            classification="LOW_SUSPICION",
             violations=violations_in,
             model_name="anthropic/claude-3-7-sonnet",
             worker_pubkey=signed.node_pubkey,

@@ -10,7 +10,7 @@ from starlette.responses import JSONResponse
 
 from credence.config import COST_PROFILES, CostProfile
 from credence.db import get_async_session, init_db
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 from credence.pipeline.evaluator import audit_url
 from credence.server.middleware.security import _check_admin_auth
 
@@ -87,14 +87,18 @@ async def _reconstitute_report_from_db(identifier: str) -> Optional[dict]:
     """Reconstitute full audit report JSON from SQLite."""
     await init_db()
     async with get_async_session() as session:
-        stmt = select(Audit).where(Audit.content_sha256 == identifier).order_by(col(Audit.audited_at).desc())
+        stmt = (
+            select(Audit)
+            .where(public_audit_clause(), Audit.content_sha256 == identifier)
+            .order_by(col(Audit.audited_at).desc())
+        )
         audit = (await session.exec(stmt)).first()
 
         if not audit:
             stmt_url = (
                 select(Audit)
                 .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
-                .where(col(Snapshot.url) == identifier)
+                .where(public_audit_clause(), col(Snapshot.url) == identifier)
                 .order_by(col(Audit.audited_at).desc())
             )
             audit = (await session.exec(stmt_url)).first()
@@ -168,7 +172,11 @@ async def api_reports(request: Any) -> Any:
 
     await init_db()
     async with get_async_session() as s:
-        stmt = select(Audit, Snapshot).join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+        stmt = (
+            select(Audit, Snapshot)
+            .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+            .where(public_audit_clause())
+        )
         if domain:
             stmt = stmt.where(col(Snapshot.url).like(f"%{domain}%"))
         stmt = stmt.order_by(col(Audit.audited_at).desc())

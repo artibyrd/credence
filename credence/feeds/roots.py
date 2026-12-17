@@ -21,7 +21,7 @@ from credence.feeds.discovery import DiscoveredFeedCandidate, discover_feed_endp
 from credence.feeds.parser import fetch_and_parse_feed
 from credence.ingestion.extractor import extract_outbound_links
 from credence.ingestion.security import is_safe_url
-from credence.models import Audit, FeedItem, FeedSubscription, Snapshot, utc_now
+from credence.models import Audit, FeedItem, FeedSubscription, Snapshot, public_audit_clause, utc_now
 from credence.subjects.registry import classify_subject
 
 console = Console()
@@ -135,7 +135,9 @@ async def extract_root_candidates(
     subscribed_domains = {_normalize_domain(s.feed_url) for s in subs}
 
     # 2. Fetch audit records based on requested soil_type
-    stmt_audits = select(Audit, Snapshot).join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
+    stmt_audits = (
+        select(Audit, Snapshot).join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id)).where(public_audit_clause())
+    )
     if soil_type == "clean":
         stmt_audits = stmt_audits.where(Audit.suspicion_score <= max_suspicion)
     elif soil_type == "adversarial":

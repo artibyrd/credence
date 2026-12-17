@@ -35,7 +35,7 @@ from credence.pipeline.scoring import classify_verdict
 from credence.server.middleware.rate_limit import compute_rate_limit_key, extract_client_ip
 from credence.server.middleware.security import get_auth_identity
 from credence.storage.base import get_blob_storage
-from credence.worker.leases import build_claim_proof_payload
+from credence.worker.leases import build_claim_proof_payload, resolve_model_family
 
 MODEL_SLUG_REGEX = re.compile(r"^(?!.*\.\.)[a-zA-Z0-9_\-\.\/]{1,64}(?::[a-zA-Z0-9_\-\.]{1,32})?$")
 PUBKEY_HEX_REGEX = re.compile(r"^[0-9a-f]{64}$")
@@ -54,6 +54,28 @@ PUBLIC_ENQUEUE_LIMIT_PER_MIN = 30
 PUBLIC_MIN_MODEL_FAMILIES = 2
 PUBLIC_MIN_QUORUM = 3
 _ENQUEUE_RATE_BUCKETS: Dict[str, Deque[float]] = {}
+
+
+def validate_submit_model_binding(
+    matched_lease: Dict[str, Any],
+    model_slug: str,
+    model_family: str,
+    evaluation_model: Optional[str],
+) -> Optional[str]:
+    """Ensure submitted model_slug and signed report.evaluation_model match the claimed lease."""
+    lease_slug = str(matched_lease.get("model_slug") or "").strip()
+    if not lease_slug or lease_slug != model_slug:
+        return "Submitted model_slug does not match claimed lease model_slug"
+    lease_family = str(matched_lease.get("model_family") or "").strip()
+    if lease_family and lease_family != model_family:
+        return "Submitted model_family does not match claimed lease model_family"
+    if evaluation_model is not None:
+        clean_eval = str(evaluation_model).strip()
+        if not clean_eval or not MODEL_SLUG_REGEX.match(clean_eval) or ".." in clean_eval:
+            return "Invalid report evaluation_model format"
+        if resolve_model_family(clean_eval) != model_family:
+            return "Signed report evaluation_model family does not match claimed lease model family"
+    return None
 
 
 def compute_effective_quorum(job: AuditJob) -> int:

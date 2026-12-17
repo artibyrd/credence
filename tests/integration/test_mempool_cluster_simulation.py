@@ -245,7 +245,7 @@ async def test_scenario_04_soft_lease_reclamation(cluster_identities: dict[str, 
 
 @pytest.mark.asyncio
 async def test_scenario_05_fast_provisional_unblocking(cluster_identities: dict[str, NodeIdentity]):
-    """Scenario 5: First worker submission populates completion report and unblocks listeners."""
+    """Scenario 5 (P1-3): Pre-quorum passes stay isolated; consensus finalization populates completion report."""
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         prose = "Breaking story with target quote for scenario 5."
@@ -256,19 +256,31 @@ async def test_scenario_05_fast_provisional_unblocking(cluster_identities: dict[
         )
         job_id = enq.json()["job_id"]
 
-        await client.post("/api/queue/claim", json=_claim_body(cluster_identities["alpha"], "google/gemini-3.8-flash"))
-        report = make_cluster_report("https://example.com/scen5", prose, cluster_identities["alpha"], score=15.0)
-        sub = await client.post(
-            "/api/queue/submit",
-            json={
-                "job_id": job_id,
-                "worker_pubkey": cluster_identities["alpha"].public_key_hex,
-                "model_slug": "google/gemini-3.8-flash",
-                "report": report.model_dump(mode="json"),
-            },
-        )
-        assert sub.status_code == 200
-        assert get_completed_report("https://example.com/scen5") is not None
+        workers = [
+            ("alpha", "google/gemini-3.8-flash"),
+            ("beta", "anthropic/claude-3-7-sonnet"),
+            ("gamma", "deepseek/deepseek-r1"),
+        ]
+        for idx, (name, slug) in enumerate(workers):
+            await client.post("/api/queue/claim", json=_claim_body(cluster_identities[name], slug))
+            report = make_cluster_report("https://example.com/scen5", prose, cluster_identities[name], score=15.0)
+            sub = await client.post(
+                "/api/queue/submit",
+                json={
+                    "job_id": job_id,
+                    "worker_pubkey": cluster_identities[name].public_key_hex,
+                    "model_slug": slug,
+                    "report": report.model_dump(mode="json"),
+                },
+            )
+            assert sub.status_code == 200
+            if idx < 2:
+                assert get_completed_report("https://example.com/scen5") is None
+            else:
+                completed = get_completed_report("https://example.com/scen5")
+                assert completed is not None
+                assert completed["status"] == "completed"
+                assert "consensus" in completed
 
 
 @pytest.mark.asyncio

@@ -11,9 +11,10 @@ from sqlmodel import col, select
 from credence.config import COST_PROFILES
 from credence.db import get_async_session, init_db
 from credence.identity import load_or_create_node_identity
-from credence.models import Audit, Snapshot, Violation
+from credence.models import Audit, Snapshot, Violation, public_audit_clause
 from credence.pipeline.governor import get_token_headroom_status
 from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
+from credence.server.mcp.anchor_service import wrap_untrusted_mcp_text
 from credence.server.mcp.query_tools import _execute_browse_audits
 from credence.server.middleware.telemetry import global_telemetry
 from credence.taxonomy_loader import registry
@@ -174,7 +175,7 @@ def _register_feed_and_root_resources(server: MCPServer) -> None:
     async def get_feeds_status_resource() -> str:
         from credence.db import get_async_session, init_db
         from credence.feeds.boredom import compute_curiosity_excitement
-        from credence.models import Audit, FeedItem, FeedSubscription
+        from credence.models import Audit, FeedItem, FeedSubscription, public_audit_clause
         from credence.pipeline.governor import get_token_headroom_status
 
         await init_db()
@@ -184,11 +185,11 @@ def _register_feed_and_root_resources(server: MCPServer) -> None:
             stmt_items = select(FeedItem)
             items = (await session.exec(stmt_items)).all()
 
-            stmt_a = select(Audit).order_by(col(Audit.audited_at).desc()).limit(1)
+            stmt_a = select(Audit).where(public_audit_clause()).order_by(col(Audit.audited_at).desc()).limit(1)
             latest_audit = (await session.exec(stmt_a)).first()
             last_time = latest_audit.audited_at if latest_audit else None
             headroom = await get_token_headroom_status(session)
-            total_audits_cnt = len((await session.exec(select(Audit.id))).all())
+            total_audits_cnt = len((await session.exec(select(Audit.id).where(public_audit_clause()))).all())
 
             decision = compute_curiosity_excitement(
                 total_audits=total_audits_cnt,
@@ -328,13 +329,13 @@ def _register_report_resources(server: MCPServer) -> None:
         async with get_async_session() as s:
             if identifier.startswith("sha256:") or len(identifier) == 64:
                 clean_hash = identifier if identifier.startswith("sha256:") else f"sha256:{identifier}"
-                stmt = select(Audit).where(Audit.content_sha256 == clean_hash)
+                stmt = select(Audit).where(public_audit_clause(), Audit.content_sha256 == clean_hash)
             else:
                 snap_stmt = select(Snapshot).where(Snapshot.url == identifier)
                 snap = (await s.exec(snap_stmt)).first()
                 if not snap:
                     return json.dumps({"error": f"No cached snapshot found for URL: {identifier}"})
-                stmt = select(Audit).where(Audit.content_sha256 == snap.content_sha256)
+                stmt = select(Audit).where(public_audit_clause(), Audit.content_sha256 == snap.content_sha256)
 
             audit = (await s.exec(stmt)).first()
             if not audit:
@@ -350,9 +351,9 @@ def _register_report_resources(server: MCPServer) -> None:
                     cluster_id=v.cluster_id,
                     severity=v.severity,
                     confidence=v.confidence,
-                    quote_or_element=v.quote_or_element,
-                    reasoning=v.reasoning,
-                    line_or_selector=v.line_or_selector,
+                    quote_or_element=wrap_untrusted_mcp_text(v.quote_or_element) or "",
+                    reasoning=wrap_untrusted_mcp_text(v.reasoning) or "",
+                    line_or_selector=wrap_untrusted_mcp_text(v.line_or_selector),
                     is_grounded=True,
                 )
                 for v in violations
@@ -374,7 +375,7 @@ def _register_report_resources(server: MCPServer) -> None:
                 classification=audit.classification,
                 is_satire=audit.is_satire,
                 content_type=audit.content_type,
-                satire_notes=audit.satire_notes,
+                satire_notes=wrap_untrusted_mcp_text(audit.satire_notes),
                 violations=v_schemas,
                 taxonomies_used=tax_map,
                 node_pubkey=audit.node_pubkey,
@@ -417,7 +418,7 @@ def _register_report_resources(server: MCPServer) -> None:
                 lines.append("Findings:")
                 for v in report.violations:
                     lines.append(
-                        f'  • [{v.rule_id}] {v.domain} (Sev {v.severity}/5): "{v.quote_or_element[:60]}" - {v.reasoning}'
+                        f'  • [{v.rule_id}] {v.domain} (Sev {v.severity}/5): "{v.quote_or_element}" - {v.reasoning}'
                     )
             else:
                 lines.append("Findings: High epistemic integrity. No grounded violations.")

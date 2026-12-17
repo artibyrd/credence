@@ -17,7 +17,16 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.config import settings
 from credence.mesh.models import BadgeAward
-from credence.models import Audit, AuditJob, DomainMetric, FeedItem, Snapshot, Violation, WorkerRecord
+from credence.models import (
+    Audit,
+    AuditJob,
+    DomainMetric,
+    FeedItem,
+    Snapshot,
+    Violation,
+    WorkerRecord,
+    public_audit_clause,
+)
 from credence.pipeline.schemas import AuditReport
 from credence.server.api.queue_guards import (
     MAX_TOKENS_DONATED_PER_SUBMIT,
@@ -227,6 +236,7 @@ async def persist_verified_submission(
                     await session.exec(
                         select(Audit)
                         .where(
+                            public_audit_clause(),
                             Audit.snapshot_id == existing_snap.id,
                             col(Audit.node_pubkey).in_(missing_pubkeys),
                         )

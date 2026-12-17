@@ -11,7 +11,7 @@ from typing import Optional
 from sqlmodel import Field, SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from credence.models import Audit, FeedItem, PeerMetric, Snapshot, utc_now
+from credence.models import Audit, FeedItem, PeerMetric, Snapshot, public_audit_clause, utc_now
 
 
 class MeshAttestationLookupResult(SQLModel):
@@ -43,7 +43,7 @@ async def check_mesh_effort_avoidance(
     stmt_local = (
         select(Audit, Snapshot)
         .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
-        .where(Snapshot.url == item_url)
+        .where(public_audit_clause(), Snapshot.url == item_url)
     )
     result_local = await session.exec(stmt_local)
     row = result_local.first()
@@ -62,7 +62,9 @@ async def check_mesh_effort_avoidance(
     # 2. Check if a high-quality mesh peer has signed an attestation for this URL / hash
     if content_sha256:
         stmt_peer = (
-            select(Audit).where(Audit.content_sha256 == content_sha256).where(col(Audit.node_pubkey).isnot(None))
+            select(Audit)
+            .where(public_audit_clause(), Audit.content_sha256 == content_sha256)
+            .where(col(Audit.node_pubkey).isnot(None))
         )
         peer_audits = (await session.exec(stmt_peer)).all()
 
