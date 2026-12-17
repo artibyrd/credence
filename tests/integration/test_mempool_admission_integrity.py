@@ -1,0 +1,709 @@
+"""Integration tests for Wave 1 Plan B: Mempool Admission, Consensus & Verdict Integrity.
+
+Covers Vectors 16-21 across real ASGI HTTP, FastMCP, and database seams (zero internal mocking).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from mcp.server.mcpserver import MCPServer
+from sqlmodel import delete, select
+from starlette.requests import Request
+
+import credence.server.mcp.eval_tools as eval_tools_mod
+from credence.config import settings
+from credence.db import get_async_session, init_db
+from credence.identity import NodeIdentity, load_or_create_node_identity, sign_audit_report
+from credence.ingestion.extractor import ExtractedContent
+from credence.ingestion.hasher import compute_content_sha256, compute_simhash
+from credence.ingestion.snapshot import DualCaptureResult
+from credence.models import Audit, AuditJob, DomainMetric, Snapshot, Violation, WorkerRecord
+from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
+from credence.pipeline.scoring import compute_calibrated_score, compute_raw_suspicion
+from credence.server.api.queue import get_completed_report
+from credence.server.api.queue_guards import (
+    PUBLIC_ENQUEUE_LIMIT_PER_MIN,
+    reset_public_enqueue_rate_limit,
+)
+from credence.server.app import app
+from credence.server.mcp.eval_tools import _register_eval_tools
+from credence.server.middleware.rate_limit import http_api_limiter, reset_rate_limiters
+from credence.worker.leases import sign_claim_proof
+
+pytestmark = pytest.mark.integration
+
+TEST_OPERATOR_KEY = "test-admission-operator-secret-key"
+OPERATOR_HEADERS = {"X-Credence-Admin-Key": TEST_OPERATOR_KEY}
+
+
+def _claim_body(ident: NodeIdentity, model_slug: str) -> dict:
+    ts, sig = sign_claim_proof(ident, model_slug)
+    return {
+        "worker_pubkey": ident.public_key_hex,
+        "model_slug": model_slug,
+        "claim_timestamp": ts,
+        "claim_signature": sig,
+    }
+
+
+@pytest.fixture(autouse=True)
+def inject_admission_operator_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "CREDENCE_ADMIN_API_KEY", TEST_OPERATOR_KEY)
+
+
+@pytest.fixture(autouse=True)
+async def setup_admission_db():
+    await init_db()
+    async with get_async_session() as session:
+        await session.exec(delete(Violation))
+        await session.exec(delete(Audit))
+        await session.exec(delete(Snapshot))
+        await session.exec(delete(AuditJob))
+        await session.exec(delete(WorkerRecord))
+        await session.exec(delete(DomainMetric))
+        await session.commit()
+
+
+@pytest.fixture
+def admission_identities(tmp_path: Path) -> dict[str, NodeIdentity]:
+    return {name: load_or_create_node_identity(tmp_path / f"admission_{name}.key") for name in ("w1", "w2", "w3")}
+
+
+@pytest.mark.asyncio
+async def test_vector_16_single_key_zero_evidence_score_poisoning_and_quorum_clamping_blocked(
+    admission_identities: dict[str, NodeIdentity],
+):
+    """Vector 16 (P0-3): Public enqueue clamps quorum to 3; zero-evidence score=95 & inconsistent classifications return HTTP 422 with zero consensus_verdict_json."""
+    w1, w2 = admission_identities["w1"], admission_identities["w2"]
+    url = "https://example.com/vector16-target"
+    prose = (
+        "Municipal council voted on park funding Tuesday. "
+        "Officials also refuted a fabricated rumor about wiretapping at city hall."
+    )
+    sha = compute_content_sha256(prose)
+    simhash = compute_simhash(prose)
+    fake_capture = DualCaptureResult(
+        url=url,
+        content_sha256=sha,
+        simhash_64=simhash,
+        raw_html=f"<html><body><p>{prose}</p></body></html>",
+        extracted=ExtractedContent(url=url, clean_text=prose, word_count=len(prose.split())),
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        with patch(
+            "credence.server.api.queue_guards.capture_webpage_fastpath",
+            new_callable=AsyncMock,
+            return_value=fake_capture,
+        ):
+            enq = await client.post(
+                "/api/queue/enqueue",
+                json={"url": url, "target_quorum": 1, "is_operator_enqueued": True},
+            )
+            assert enq.status_code == 200
+            assert enq.json()["target_quorum"] == 3
+            job_id = enq.json()["job_id"]
+
+        c1 = await client.post("/api/queue/claim", json=_claim_body(w1, "google/gemini-3.8-flash"))
+        assert c1.status_code == 200 and c1.json()["job"]["job_id"] == job_id
+
+        # 16a. Zero-evidence suspicion_score=95.0 MUST be rejected HTTP 422
+        zero_ev_poison = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=sha,
+                simhash_64=simhash,
+                suspicion_score=95.0,
+                suspicion_density=0.0,
+                confidence_score=0.95,
+                classification="DECEPTIVE",
+                violations=[],
+            ),
+            w1,
+        )
+        res_poison = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": w1.public_key_hex,
+                "model_slug": "google/gemini-3.8-flash",
+                "report": zero_ev_poison.model_dump(mode="json"),
+            },
+        )
+        assert res_poison.status_code == 422
+
+        # 16b. Boundary 15.1 with zero violations MUST be rejected HTTP 422
+        zero_ev_boundary = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=sha,
+                simhash_64=simhash,
+                suspicion_score=15.1,
+                suspicion_density=0.0,
+                confidence_score=0.90,
+                classification="LOW_SUSPICION",
+                violations=[],
+            ),
+            w1,
+        )
+        res_boundary = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": w1.public_key_hex,
+                "model_slug": "google/gemini-3.8-flash",
+                "report": zero_ev_boundary.model_dump(mode="json"),
+            },
+        )
+        assert res_boundary.status_code == 422
+
+        # 16c. Fabricated / mismatched classification MUST be rejected HTTP 422
+        for bad_class in ("DECEPTIVE", "TOTALLY_FAKE_BAND", "CLOAKED_DISINFORMATION"):
+            bad_cls_rep = sign_audit_report(
+                AuditReport(
+                    url=url,
+                    content_sha256=sha,
+                    simhash_64=simhash,
+                    suspicion_score=5.0,
+                    suspicion_density=0.0,
+                    confidence_score=0.90,
+                    classification=bad_class,
+                    violations=[],
+                ),
+                w1,
+            )
+            res_cls = await client.post(
+                "/api/queue/submit",
+                json={
+                    "job_id": job_id,
+                    "worker_pubkey": w1.public_key_hex,
+                    "model_slug": "google/gemini-3.8-flash",
+                    "report": bad_cls_rep.model_dump(mode="json"),
+                },
+            )
+            assert res_cls.status_code == 422, f"Fabricated/mismatched class '{bad_class}' was not rejected"
+
+        # 16d. Inflated score far above grounded evidence recomputation MUST be rejected HTTP 422
+        minor_v = SpecialistViolationFinding(
+            rule_id="SPJ-1.1",
+            rule_uri="journalistic-ethics:seek-truth/SPJ-1.1@v1.0.0",
+            domain="JOURNALISTIC_ETHICS",
+            cluster_id="SEEK_TRUTH",
+            severity=1,
+            confidence=0.8,
+            quote_or_element="Municipal council voted on park funding Tuesday.",
+            reasoning="Minor phrasing note.",
+        )
+        inflated_rep = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=sha,
+                simhash_64=simhash,
+                suspicion_score=85.0,
+                suspicion_density=5.0,
+                confidence_score=0.90,
+                classification="DECEPTIVE",
+                violations=[minor_v],
+            ),
+            w1,
+        )
+        res_inflated = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": w1.public_key_hex,
+                "model_slug": "google/gemini-3.8-flash",
+                "report": inflated_rep.model_dump(mode="json"),
+            },
+        )
+        assert res_inflated.status_code == 422
+
+        # 16e. Self-reported is_satire=True whitewashing with DECEPTIVE_PATTERN violation MUST be rejected HTTP 422
+        deceptive_v = SpecialistViolationFinding(
+            rule_id="DP-1.1",
+            rule_uri="deceptive-patterns:ui/DP-1.1@v1.0.0",
+            domain="DECEPTIVE_PATTERN",
+            cluster_id="DARK_PATTERNS",
+            severity=4,
+            confidence=0.95,
+            quote_or_element="Municipal council voted on park funding Tuesday.",
+            reasoning="Deceptive framing.",
+        )
+        satire_whitewash = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=sha,
+                simhash_64=simhash,
+                suspicion_score=0.0,
+                suspicion_density=5.0,
+                confidence_score=0.95,
+                classification="SATIRE_PARODY",
+                is_satire=True,
+                violations=[deceptive_v],
+            ),
+            w1,
+        )
+        res_whitewash = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": w1.public_key_hex,
+                "model_slug": "google/gemini-3.8-flash",
+                "report": satire_whitewash.model_dump(mode="json"),
+            },
+        )
+        assert res_whitewash.status_code == 422
+
+        # Confirm zero consensus_verdict_json and zero Audit rows after all poisoned attempts
+        async with get_async_session() as session:
+            job = (await session.exec(select(AuditJob).where(AuditJob.job_id == job_id))).first()
+            assert job is not None
+            assert job.is_consensus_ready is False
+            assert job.consensus_verdict_json is None
+            assert len((await session.exec(select(Audit))).all()) == 0
+
+        # 16f. Honest worker with grounded SPJ-1.6 + CLOAKED_DISINFORMATION + matching calibrated score succeeds (200),
+        # yet still does NOT finalize consensus or materialize Audit rows on a public quorum-3 job
+        spj16_v = SpecialistViolationFinding(
+            rule_id="SPJ-1.6",
+            rule_uri="journalistic-ethics:seek-truth/SPJ-1.6@v1.0.0",
+            domain="JOURNALISTIC_ETHICS",
+            cluster_id="SEEK_TRUTH",
+            severity=4,
+            confidence=0.95,
+            quote_or_element="fabricated rumor about wiretapping",
+            reasoning="Cloaked disinformation under SPJ-1.6.",
+        )
+        expected_spj16_score = compute_calibrated_score(compute_raw_suspicion([spj16_v]), has_cloaked_disinfo=True)
+        honest_cloaked = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=sha,
+                simhash_64=simhash,
+                suspicion_score=expected_spj16_score,
+                suspicion_density=5.0,
+                confidence_score=0.95,
+                classification="CLOAKED_DISINFORMATION",
+                is_satire=False,
+                violations=[spj16_v],
+            ),
+            w1,
+        )
+        res_honest = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": w1.public_key_hex,
+                "model_slug": "google/gemini-3.8-flash",
+                "report": honest_cloaked.model_dump(mode="json"),
+            },
+        )
+        assert res_honest.status_code == 200
+        assert res_honest.json()["is_consensus_ready"] is False
+
+        # 16g. Honest zero-violation CLEAN submission at boundary 15.0 succeeds (200), still quorum < 3 -> no consensus
+        c2 = await client.post("/api/queue/claim", json=_claim_body(w2, "anthropic/claude-3-7-sonnet"))
+        assert c2.status_code == 200 and c2.json()["job"]["job_id"] == job_id
+        clean_boundary = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=sha,
+                simhash_64=simhash,
+                suspicion_score=15.0,
+                suspicion_density=0.0,
+                confidence_score=0.90,
+                classification="CLEAN",
+                violations=[],
+            ),
+            w2,
+        )
+        res_clean = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": w2.public_key_hex,
+                "model_slug": "anthropic/claude-3-7-sonnet",
+                "report": clean_boundary.model_dump(mode="json"),
+            },
+        )
+        assert res_clean.status_code == 200
+        assert res_clean.json()["is_consensus_ready"] is False
+
+        async with get_async_session() as session:
+            job = (await session.exec(select(AuditJob).where(AuditJob.job_id == job_id))).first()
+            assert job is not None
+            assert job.is_consensus_ready is False
+            assert job.consensus_verdict_json is None
+            assert len((await session.exec(select(Audit))).all()) == 0
+
+
+@pytest.mark.asyncio
+async def test_b1_pre_consensus_submission_does_not_leak_to_badge_history_or_public_audit_table(
+    admission_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """B1 regression: 1 anonymous key submitting grounded score 95 DECEPTIVE cannot poison badge SVG, history, reports, or Audit table before quorum 3."""
+    w1, w2, w3 = admission_identities["w1"], admission_identities["w2"], admission_identities["w3"]
+    url = "https://example.com/b1-pre-consensus-isolation"
+    prose = (
+        "City transit board approved the autumn bus timetable on Wednesday. "
+        "Riders can view updated route maps at downtown kiosks starting Monday."
+    )
+    sha = compute_content_sha256(prose)
+    simhash = compute_simhash(prose)
+    fake_capture = DualCaptureResult(
+        url=url,
+        content_sha256=sha,
+        simhash_64=simhash,
+        raw_html=f"<html><body><p>{prose}</p></body></html>",
+        extracted=ExtractedContent(url=url, clean_text=prose, word_count=len(prose.split())),
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        with patch(
+            "credence.server.api.queue_guards.capture_webpage_fastpath",
+            new_callable=AsyncMock,
+            return_value=fake_capture,
+        ):
+            enq = await client.post("/api/queue/enqueue", json={"url": url, "target_quorum": 1})
+            assert enq.status_code == 200
+            assert enq.json()["target_quorum"] == 3
+            job_id = enq.json()["job_id"]
+
+        # Single key claims and submits score 95 DECEPTIVE with 4 verbatim grounded quotes
+        c1 = await client.post("/api/queue/claim", json=_claim_body(w1, "google/gemini-3.8-flash"))
+        assert c1.json()["job"]["job_id"] == job_id
+        quotes = (
+            "City transit board",
+            "autumn bus timetable",
+            "updated route maps",
+            "downtown kiosks",
+        )
+        poison_rep = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=sha,
+                simhash_64=simhash,
+                suspicion_score=95.0,
+                suspicion_density=10.0,
+                confidence_score=1.0,
+                classification="DECEPTIVE",
+                violations=[
+                    SpecialistViolationFinding(
+                        rule_id=f"DP-1.{idx}",
+                        rule_uri=f"deceptive-patterns:ui/DP-1.{idx}@v1.0.0",
+                        domain="DECEPTIVE_PATTERN",
+                        cluster_id="UI",
+                        severity=5,
+                        confidence=1.0,
+                        quote_or_element=q,
+                        reasoning="Adversarial pre-consensus smear attempt.",
+                    )
+                    for idx, q in enumerate(quotes, start=1)
+                ],
+            ),
+            w1,
+        )
+        sub1 = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": w1.public_key_hex,
+                "model_slug": "google/gemini-3.8-flash",
+                "report": poison_rep.model_dump(mode="json"),
+            },
+        )
+        assert sub1.status_code == 200
+        assert sub1.json()["is_consensus_ready"] is False
+
+        # Structural guarantee: ZERO Audit/Violation rows materialized before quorum 3
+        async with get_async_session() as session:
+            assert len((await session.exec(select(Audit))).all()) == 0
+            assert len((await session.exec(select(Violation))).all()) == 0
+
+        # Public badge SVG, history trajectory, JSON badge, and report endpoints MUST NOT show poisoned score 95 / FLAGGED
+        unaudited_baseline = await client.get("/api/badge/attestation/https://example.com/never-audited-baseline")
+        badge_svg = await client.get(f"/api/badge/attestation/{url}")
+        assert badge_svg.status_code == 200
+        assert badge_svg.text == unaudited_baseline.text
+        assert "FLAGGED" not in badge_svg.text
+        assert "DECEPTIVE" not in badge_svg.text
+
+        history_res = await client.get(f"/api/v1/history/{url}")
+        assert history_res.status_code == 404
+        assert (await client.get(f"/api/reports/{url}")).status_code == 404
+        assert (await client.get(f"/api/v1/badge/{url}")).status_code == 404
+
+        # N5 check: a legacy pre-upgrade completed quorum-1 non-operator AuditJob is also ignored by credence_check_url
+        monkeypatch.setattr(eval_tools_mod, "_MEMPOOL_WAIT_TIMEOUT_SECONDS", 0.05)
+        legacy_url = "https://example.com/n5-legacy-poison"
+        async with get_async_session() as session:
+            session.add(
+                AuditJob(
+                    job_id="legacy-poison-001",
+                    url=legacy_url,
+                    content_sha256="sha256:" + "9" * 64,
+                    normalized_text="Clean text.",
+                    target_quorum=1,
+                    is_operator_enqueued=False,
+                    status="completed",
+                    is_consensus_ready=True,
+                    completed_workers_json=json.dumps([w1.public_key_hex]),
+                    completed_models_json=json.dumps(["google/gemini"]),
+                    consensus_verdict_json=json.dumps({"consensus_score": 95.0, "classification": "DECEPTIVE"}),
+                )
+            )
+            await session.commit()
+
+        mcp_server = MCPServer(name="test_n5_legacy")
+        _register_eval_tools(mcp_server, transport_mode="http", include_privileged=False)
+        check_fn = mcp_server._tool_manager._tools["credence_check_url"].fn
+        fake_req = Request(
+            {"type": "http", "method": "POST", "path": "/mcp", "headers": [], "client": ("198.51.100.88", 1234)}
+        )
+        fake_ctx = SimpleNamespace(_request_context=SimpleNamespace(request=fake_req))
+        with patch(
+            "credence.server.mcp.eval_tools.resolve_authoritative_enqueue_content",
+            new_callable=AsyncMock,
+            return_value=("Clean text.", "sha256:" + "9" * 64, None),
+        ):
+            n5_res = json.loads(await check_fn(url=legacy_url, ctx=fake_ctx))
+        assert n5_res["status"] == "queued"
+        assert "consensus" not in n5_res
+
+        # Now 2 honest distinct-family workers complete the original quorum-3 job -> consensus finalizes CLEAN & materializes Audits
+        for ident, slug in (
+            (w2, "anthropic/claude-3-7-sonnet"),
+            (w3, "deepseek/deepseek-r1"),
+        ):
+            # Remove the N5 queued job so workers claim our B1 target job deterministically
+            async with get_async_session() as session:
+                other_jobs = (await session.exec(select(AuditJob).where(AuditJob.job_id != job_id))).all()
+                for oj in other_jobs:
+                    await session.delete(oj)
+                await session.commit()
+
+            claim = await client.post("/api/queue/claim", json=_claim_body(ident, slug))
+            assert claim.json()["job"]["job_id"] == job_id
+            clean_rep = sign_audit_report(
+                AuditReport(
+                    url=url,
+                    content_sha256=sha,
+                    simhash_64=simhash,
+                    suspicion_score=0.0,
+                    suspicion_density=0.0,
+                    confidence_score=0.95,
+                    classification="CLEAN",
+                    violations=[],
+                ),
+                ident,
+            )
+            sub = await client.post(
+                "/api/queue/submit",
+                json={
+                    "job_id": job_id,
+                    "worker_pubkey": ident.public_key_hex,
+                    "model_slug": slug,
+                    "report": clean_rep.model_dump(mode="json"),
+                },
+            )
+            assert sub.status_code == 200
+
+        async with get_async_session() as session:
+            final_job = (await session.exec(select(AuditJob).where(AuditJob.job_id == job_id))).first()
+            assert final_job is not None
+            assert final_job.is_consensus_ready is True
+            assert final_job.staged_submissions_json == "[]"
+            verdict = json.loads(final_job.consensus_verdict_json or "{}")
+            assert verdict["classification"] == "CLEAN"
+            assert verdict["consensus_score"] <= 15.0
+            assert len((await session.exec(select(Audit))).all()) == 3
+
+        assert (await client.get(f"/api/v1/history/{url}")).status_code == 200
+        assert (await client.get(f"/api/reports/{url}")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_vector_19_xff_spoofing_text_exemption_and_per_client_rate_limiter_isolation(
+    admission_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Vector 19 (P0-3): Spoofed leftmost XFF rotation and text:// enqueues hit HTTP 429; ServerRateLimiter isolates clients and exempts /health."""
+    w1, w2, w3 = admission_identities["w1"], admission_identities["w2"], admission_identities["w3"]
+
+    reset_rate_limiters()
+    reset_public_enqueue_rate_limit()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 19a. Behind 1 trusted proxy hop: rotating spoofed leftmost XFF on text:// enqueues MUST hit HTTP 429
+        monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
+        for i in range(PUBLIC_ENQUEUE_LIMIT_PER_MIN):
+            res = await client.post(
+                "/api/queue/enqueue",
+                headers={"X-Forwarded-For": f"10.0.0.{i + 1}, 198.51.100.77"},
+                json={
+                    "url": f"text://vector19-rate-{i}",
+                    "normalized_text": f"Inline text payload #{i} for rate limit check.",
+                },
+            )
+            assert res.status_code == 200, f"Unexpected status on text:// enqueue #{i + 1}: {res.text}"
+
+        res_31 = await client.post(
+            "/api/queue/enqueue",
+            headers={"X-Forwarded-For": "10.0.0.250, 198.51.100.77"},
+            json={
+                "url": "text://vector19-rate-overflow",
+                "normalized_text": "Overflow inline text payload.",
+            },
+        )
+        assert res_31.status_code == 429
+
+        # 19b. Direct mode (TRUSTED_PROXY_HOPS=0): single-entry XFF rotation is ignored completely -> HTTP 429
+        reset_public_enqueue_rate_limit()
+        reset_rate_limiters()
+        monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 0)
+        for i in range(PUBLIC_ENQUEUE_LIMIT_PER_MIN):
+            res = await client.post(
+                "/api/queue/enqueue",
+                headers={"X-Forwarded-For": f"203.0.113.{i + 1}"},
+                json={
+                    "url": f"text://vector19-direct-{i}",
+                    "normalized_text": f"Direct mode text payload #{i}.",
+                },
+            )
+            assert res.status_code == 200
+
+        res_direct_31 = await client.post(
+            "/api/queue/enqueue",
+            headers={"X-Forwarded-For": "203.0.113.250"},
+            json={
+                "url": "text://vector19-direct-overflow",
+                "normalized_text": "Direct overflow payload.",
+            },
+        )
+        assert res_direct_31.status_code == 429
+
+        # 19c. Anonymous text:// completion writes ZERO Snapshot/Audit/Violation rows, ZERO consensus_verdict_json, and ZERO DomainMetric rows
+        reset_public_enqueue_rate_limit()
+        reset_rate_limiters()
+        anon_text_url = "text://vector19-anon-isolation"
+        anon_prose = "Anonymous inline prose with no public cache or expertise impact."
+        anon_sha = compute_content_sha256(anon_prose)
+        anon_simhash = compute_simhash(anon_prose)
+
+        enq_anon = await client.post(
+            "/api/queue/enqueue",
+            json={
+                "url": anon_text_url,
+                "normalized_text": anon_prose,
+                "subject_id": "apiculture.equipment",
+            },
+        )
+        assert enq_anon.status_code == 200
+        assert enq_anon.json()["target_quorum"] == 3
+        anon_job_id = enq_anon.json()["job_id"]
+
+        for ident, slug in (
+            (w1, "google/gemini-3.8-flash"),
+            (w2, "anthropic/claude-3-7-sonnet"),
+            (w3, "deepseek/deepseek-r1"),
+        ):
+            async with get_async_session() as session:
+                jobs_to_clear = (await session.exec(select(AuditJob).where(AuditJob.job_id != anon_job_id))).all()
+                for stale in jobs_to_clear:
+                    await session.delete(stale)
+                await session.commit()
+
+            claim = await client.post("/api/queue/claim", json=_claim_body(ident, slug))
+            assert claim.json()["job"]["job_id"] == anon_job_id
+            rep = sign_audit_report(
+                AuditReport(
+                    url=anon_text_url,
+                    content_sha256=anon_sha,
+                    simhash_64=anon_simhash,
+                    suspicion_score=0.0,
+                    suspicion_density=0.0,
+                    confidence_score=0.95,
+                    classification="CLEAN",
+                    violations=[],
+                ),
+                ident,
+            )
+            sub = await client.post(
+                "/api/queue/submit",
+                json={
+                    "job_id": anon_job_id,
+                    "worker_pubkey": ident.public_key_hex,
+                    "model_slug": slug,
+                    "report": rep.model_dump(mode="json"),
+                },
+            )
+            assert sub.status_code == 200
+
+        assert get_completed_report(anon_text_url) is None
+        assert (await client.get(f"/api/reports/{anon_text_url}")).status_code == 404
+        assert (await client.get(f"/api/v1/history/{anon_text_url}")).status_code == 404
+        async with get_async_session() as session:
+            anon_job = (await session.exec(select(AuditJob).where(AuditJob.job_id == anon_job_id))).first()
+            assert anon_job is not None
+            assert anon_job.consensus_verdict_json is None
+            assert len((await session.exec(select(Audit))).all()) == 0
+            assert len((await session.exec(select(Snapshot))).all()) == 0
+            dm_rows = (
+                await session.exec(select(DomainMetric).where(DomainMetric.subject_id == "apiculture.equipment"))
+            ).all()
+            assert len(dm_rows) == 0
+
+        # 19d. Mounted per-client ServerRateLimiter middleware: isolates clients, buckets IPv6 /64, and exempts /health
+        reset_rate_limiters()
+        monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
+        monkeypatch.setattr(http_api_limiter, "max_requests", 5)
+
+        for i in range(5):
+            r_ok = await client.get(
+                "/api/queue/stats",
+                headers={"X-Forwarded-For": f"10.1.0.{i + 1}, 198.51.100.10"},
+            )
+            assert r_ok.status_code == 200
+
+        r_blocked = await client.get(
+            "/api/queue/stats",
+            headers={"X-Forwarded-For": "10.1.0.99, 198.51.100.10"},
+        )
+        assert r_blocked.status_code == 429
+        assert "Retry-After" in r_blocked.headers
+
+        # Client B on a distinct rightmost-hop IP is NOT blocked (zero cross-client DoS)
+        r_other = await client.get(
+            "/api/queue/stats",
+            headers={"X-Forwarded-For": "10.2.0.1, 198.51.100.20"},
+        )
+        assert r_other.status_code == 200
+
+        # Rotating IPv6 host bits within the same /64 shares one rate-limit bucket (N7)
+        for host_hex in ("1", "2", "3", "4", "5"):
+            r_v6 = await client.get(
+                "/api/queue/stats",
+                headers={"X-Forwarded-For": f"2001:db8:abcd:1234::{host_hex}"},
+            )
+            assert r_v6.status_code == 200
+        r_v6_6 = await client.get(
+            "/api/queue/stats",
+            headers={"X-Forwarded-For": "2001:db8:abcd:1234::beef"},
+        )
+        assert r_v6_6.status_code == 429
+
+        # Health endpoints remain exempt even from Client A's throttled IP
+        assert (await client.get("/health", headers={"X-Forwarded-For": "10.1.0.99, 198.51.100.10"})).status_code == 200
+        assert (
+            await client.get("/api/health", headers={"X-Forwarded-For": "10.1.0.99, 198.51.100.10"})
+        ).status_code == 200

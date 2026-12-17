@@ -91,21 +91,34 @@ def make_cluster_report(
     score: float = 20.0,
     violation_quote: str | None = None,
 ) -> AuditReport:
-    violations = []
-    if violation_quote:
-        assert violation_quote in prose
-        violations.append(
-            SpecialistViolationFinding(
-                rule_id="SPJ-1.1",
-                rule_uri="journalistic-ethics:seek-truth-and-report/SPJ-1.1@v1.0.0",
-                domain="JOURNALISTIC_ETHICS",
-                cluster_id="SEEK_TRUTH_AND_REPORT",
-                severity=3,
-                confidence=0.95,
-                quote_or_element=violation_quote,
-                reasoning="Forensic quote grounded in article text.",
+    import math
+
+    violations: list[SpecialistViolationFinding] = []
+    if violation_quote or score > 15.0:
+        quote = violation_quote or prose.strip()
+        assert quote in prose
+        # Calibrate grounded violation weights so server-side scoring matches requested score
+        raw_needed = max(0.6, -12.0 * math.log(max(0.005, 1.0 - min(score, 99.5) / 100.0)))
+        remaining = raw_needed
+        idx = 1
+        while remaining > 1e-6:
+            # JOURNALISTIC_ETHICS domain weight is 1.2 -> max 6.0 per severity=5, confidence=1.0 finding
+            chunk = min(6.0, remaining)
+            conf = round(max(0.1, min(1.0, chunk / 6.0)), 3)
+            violations.append(
+                SpecialistViolationFinding(
+                    rule_id=f"SPJ-1.{idx}",
+                    rule_uri=f"journalistic-ethics:seek-truth-and-report/SPJ-1.{idx}@v1.0.0",
+                    domain="JOURNALISTIC_ETHICS",
+                    cluster_id="SEEK_TRUTH_AND_REPORT",
+                    severity=5,
+                    confidence=conf,
+                    quote_or_element=quote,
+                    reasoning="Forensic quote grounded in article text.",
+                )
             )
-        )
+            remaining -= 5.0 * conf * 1.2
+            idx += 1
     report = AuditReport(
         url=url,
         content_sha256=compute_content_sha256(prose),
@@ -711,8 +724,12 @@ async def test_mempool_worker_deviation_tracking_slashing_and_domain_wiring(
 @pytest.mark.asyncio
 async def test_mempool_slow_drip_and_periodic_hijack_blocked_on_worker_record(
     cluster_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """WorkerRecord baseline_deviation catches slow-drip (+0.5/eval) and 1-in-4 periodic hijacks in standard mempool."""
+    # Disable single-lineage quorum expansion so 3-worker rounds finalize directly for deviation tracking
+    monkeypatch.setattr(settings, "MEMPOOL_GALILEO_ESCALATION_ENABLED", False)
+
     # 1. Slow-drip (+0.5/eval) on WorkerRecord in standard mempool (subject_id=None) triggers slashing
     drip_worker = cluster_identities["alpha"]
     async with get_async_session() as session:

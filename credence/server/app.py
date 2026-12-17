@@ -102,7 +102,7 @@ from credence.server.api.workers import (
 from credence.server.lifespan import combined_lifespan
 from credence.server.mcp.server import create_mcp_server
 from credence.server.middleware.cors import setup_cors
-from credence.server.middleware.rate_limit import ServerRateLimiter
+from credence.server.middleware.rate_limit import HttpRateLimitMiddleware, ServerRateLimiter, http_api_limiter
 from credence.server.middleware.security import _check_admin_auth
 from credence.server.middleware.telemetry import global_telemetry
 
@@ -259,6 +259,7 @@ def create_server_app(enable_sifter: bool = True, enable_boredom: bool = True) -
             )
         app.mount("/web", StaticFiles(directory=str(web_dir), html=True), name="web")
 
+    app.add_middleware(HttpRateLimitMiddleware, limiter=http_api_limiter)
     setup_cors(app)
     app.add_middleware(TelemetryMiddleware)
 

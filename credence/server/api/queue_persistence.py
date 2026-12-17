@@ -1,6 +1,8 @@
 """Submission Persistence, Worker Telemetry Updates & Consensus Finalization for Mempool API.
 
 Extracted from queue.py to keep modules cohesive under the 1,000-LOC safety rail with strict DAG imports.
+Verified worker submissions are staged on AuditJob.staged_submissions_json until consensus quorum
+finalizes, ensuring zero pre-consensus or anonymous text:// rows ever leak into public Audit/Violation tables.
 """
 
 from __future__ import annotations
@@ -21,6 +23,8 @@ from credence.pipeline.schemas import AuditReport
 from credence.server.api.queue_guards import (
     MAX_TOKENS_DONATED_PER_SUBMIT,
     compute_consensus_verdict,
+    compute_effective_quorum,
+    has_met_consensus_quorum,
 )
 from credence.server.api.workers import compute_worker_quality_score
 from credence.subjects.expertise import (
@@ -39,6 +43,81 @@ def parse_iso_utc(raw: str) -> datetime:
     """Parse an ISO-8601 timestamp string and ensure UTC timezone awareness."""
     dt = datetime.fromisoformat(raw)
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def _parse_staged_submissions(raw_json: Optional[str]) -> List[Dict[str, Any]]:
+    """Decode staged pre-consensus worker submissions safely."""
+    if not raw_json:
+        return []
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return []
+    return [entry for entry in parsed if isinstance(entry, dict) and entry.get("worker_pubkey")]
+
+
+async def _materialize_finalized_audits(
+    session: AsyncSession,
+    job: AuditJob,
+    completed_workers: List[str],
+    staged_by_pubkey: Dict[str, Dict[str, Any]],
+    legacy_audit_by_pubkey: Dict[str, Audit],
+) -> None:
+    """Persist Snapshot, Audit, and Violation rows strictly once consensus has finalized."""
+    snapshot = (await session.exec(select(Snapshot).where(Snapshot.url == job.url))).first()
+    if not snapshot:
+        first_rep_dict = next(
+            (staged_by_pubkey[pk].get("report", {}) for pk in completed_workers if pk in staged_by_pubkey),
+            {},
+        )
+        snapshot = Snapshot(
+            url=job.url,
+            content_sha256=job.content_sha256 or str(first_rep_dict.get("content_sha256") or ""),
+            simhash_64=str(first_rep_dict.get("simhash_64") or "0x0"),
+            clean_text_length=len(job.normalized_text or ""),
+            word_count=len((job.normalized_text or "").split()),
+        )
+        session.add(snapshot)
+        await session.flush()
+
+    for pubkey in completed_workers:
+        if pubkey in legacy_audit_by_pubkey and pubkey not in staged_by_pubkey:
+            continue
+        entry = staged_by_pubkey.get(pubkey)
+        if not entry:
+            continue
+        rep = AuditReport.model_validate(entry["report"])
+        audit_record = Audit(
+            snapshot_id=snapshot.id,
+            content_sha256=snapshot.content_sha256,
+            suspicion_score=rep.suspicion_score,
+            suspicion_density=rep.suspicion_density,
+            confidence_score=rep.confidence_score,
+            classification=rep.classification,
+            is_satire=rep.is_satire,
+            content_type=rep.content_type,
+            node_pubkey=rep.node_pubkey,
+            node_signature=rep.node_signature,
+            evaluation_method="worker_volunteer_mempool",
+            evaluation_model=str(entry.get("model_slug") or rep.evaluation_model or ""),
+        )
+        session.add(audit_record)
+        await session.flush()
+
+        for v in rep.violations:
+            session.add(
+                Violation(
+                    audit_id=audit_record.id,
+                    rule_id=v.rule_id,
+                    rule_uri=v.rule_uri,
+                    domain=v.domain,
+                    cluster_id=v.cluster_id,
+                    severity=v.severity,
+                    confidence=v.confidence,
+                    quote_or_element=v.quote_or_element,
+                    reasoning=v.reasoning,
+                )
+            )
 
 
 async def record_grounding_rejection(
@@ -82,7 +161,7 @@ async def persist_verified_submission(
     raw_tokens: Any,
     now: datetime,
 ) -> Tuple[List[BadgeAward], bool]:
-    """Persist verified worker audit, update telemetry/badges, and finalize consensus if quorum met."""
+    """Stage verified worker submission, update telemetry/badges, and materialize Audits only on consensus."""
     # Check Model Pioneer status across existing workers before recording this family
     existing_workers = (await session.exec(select(WorkerRecord))).all()
     known_families = set()
@@ -96,59 +175,33 @@ async def persist_verified_submission(
     if model_family not in known_families:
         worker.pioneer_families_count += 1
 
-    # Update job lease & completion sets
+    # Update job lease, completion sets, and staged submission buffer (zero pre-consensus Audit writes)
     job.active_leases_json = json.dumps(remaining_leases)
     completed_models.append(model_family)
     completed_workers.append(worker_pubkey)
     job.completed_models_json = json.dumps(completed_models)
     job.completed_workers_json = json.dumps(completed_workers)
-    if not remaining_leases and len(completed_models) < job.target_quorum:
+
+    staged_submissions = [
+        entry
+        for entry in _parse_staged_submissions(job.staged_submissions_json)
+        if entry.get("worker_pubkey") != worker_pubkey
+    ]
+    staged_submissions.append(
+        {
+            "worker_pubkey": worker_pubkey,
+            "model_family": model_family,
+            "model_slug": model_slug,
+            "report": report_obj.model_dump(mode="json"),
+        }
+    )
+    job.staged_submissions_json = json.dumps(staged_submissions)
+
+    quorum_met = has_met_consensus_quorum(job, completed_workers, completed_models)
+    if not remaining_leases and not quorum_met:
         job.status = "pending"
 
-    # Upsert Snapshot & persist Audit + Violations
-    snapshot = (await session.exec(select(Snapshot).where(Snapshot.url == job.url))).first()
-    if not snapshot:
-        snapshot = Snapshot(
-            url=job.url,
-            content_sha256=job.content_sha256 or report_obj.content_sha256,
-            simhash_64=report_obj.simhash_64 or "0x0",
-            clean_text_length=len(job.normalized_text or ""),
-            word_count=len((job.normalized_text or "").split()),
-        )
-        session.add(snapshot)
-        await session.flush()
-
-    audit_record = Audit(
-        snapshot_id=snapshot.id,
-        content_sha256=snapshot.content_sha256,
-        suspicion_score=report_obj.suspicion_score,
-        suspicion_density=report_obj.suspicion_density,
-        confidence_score=report_obj.confidence_score,
-        classification=report_obj.classification,
-        is_satire=report_obj.is_satire,
-        content_type=report_obj.content_type,
-        node_pubkey=report_obj.node_pubkey,
-        node_signature=report_obj.node_signature,
-        evaluation_method="worker_volunteer_mempool",
-        evaluation_model=model_slug,
-    )
-    session.add(audit_record)
-    await session.flush()
-
-    for v in report_obj.violations:
-        session.add(
-            Violation(
-                audit_id=audit_record.id,
-                rule_id=v.rule_id,
-                rule_uri=v.rule_uri,
-                domain=v.domain,
-                cluster_id=v.cluster_id,
-                severity=v.severity,
-                confidence=v.confidence,
-                quote_or_element=v.quote_or_element,
-                reasoning=v.reasoning,
-            )
-        )
+    is_anonymous_text = (not job.is_operator_enqueued) and job.url.lower().startswith("text://")
 
     # Update worker telemetry, quality score, and all 10 achievement badges
     try:
@@ -193,7 +246,7 @@ async def persist_verified_submission(
     session.add(worker)
 
     # Finalize Bayesian consensus scoped strictly to this job's participating workers
-    if len(completed_models) >= job.target_quorum:
+    if quorum_met:
         await session.flush()
 
         subject_id: Optional[str] = getattr(job, "subject_id", None) or getattr(job, "subject_tag", None)
@@ -202,20 +255,25 @@ async def persist_verified_submission(
             if feed_item and feed_item.subject_id:
                 subject_id = feed_item.subject_id
 
-        job_audits = (
-            await session.exec(
-                select(Audit)
-                .where(
-                    Audit.snapshot_id == snapshot.id,
-                    col(Audit.node_pubkey).in_(completed_workers),
-                )
-                .order_by(col(Audit.id))
-            )
-        ).all()
-        audit_by_pubkey: Dict[str, Audit] = {}
-        for audit_row in job_audits:
-            if audit_row.node_pubkey:
-                audit_by_pubkey[audit_row.node_pubkey] = audit_row
+        staged_by_pubkey = {str(entry["worker_pubkey"]): entry for entry in staged_submissions}
+        missing_pubkeys = [pk for pk in completed_workers if pk not in staged_by_pubkey]
+        legacy_audit_by_pubkey: Dict[str, Audit] = {}
+        if missing_pubkeys:
+            existing_snap = (await session.exec(select(Snapshot).where(Snapshot.url == job.url))).first()
+            if existing_snap and existing_snap.id is not None:
+                legacy_rows = (
+                    await session.exec(
+                        select(Audit)
+                        .where(
+                            Audit.snapshot_id == existing_snap.id,
+                            col(Audit.node_pubkey).in_(missing_pubkeys),
+                        )
+                        .order_by(col(Audit.id))
+                    )
+                ).all()
+                for row in legacy_rows:
+                    if row.node_pubkey:
+                        legacy_audit_by_pubkey[row.node_pubkey] = row
 
         participating_workers = (
             await session.exec(select(WorkerRecord).where(col(WorkerRecord.worker_pubkey).in_(completed_workers)))
@@ -262,32 +320,55 @@ async def persist_verified_submission(
                     peer_baseline_deviations[dm.node_pubkey] = dm_baseline
 
         audits_list: List[Dict[str, Any]] = []
-        viols_by_pubkey: Dict[str, List[Violation]] = {}
+        scores_by_pubkey: Dict[str, float] = {}
+        viol_counts_by_pubkey: Dict[str, int] = {}
         for pubkey in completed_workers:
-            a = audit_by_pubkey.get(pubkey)
-            if not a:
-                continue
-            viols = list((await session.exec(select(Violation).where(Violation.audit_id == a.id))).all())
-            viols_by_pubkey[pubkey] = viols
             w_rec = worker_by_pubkey.get(pubkey)
-            family = (
-                resolve_model_family(a.evaluation_model)
-                if a.evaluation_model
-                else (w_rec.model_family if w_rec else "general")
-            )
-            audits_list.append(
-                {
-                    "url": job.url,
-                    "content_sha256": a.content_sha256,
-                    "node_pubkey": a.node_pubkey,
-                    "model_family": family,
-                    "suspicion_score": a.suspicion_score,
-                    "confidence_score": a.confidence_score,
-                    "classification": a.classification,
-                    "is_satire": a.is_satire,
-                    "violations": [v.model_dump() for v in viols],
-                }
-            )
+            if pubkey in staged_by_pubkey:
+                entry = staged_by_pubkey[pubkey]
+                rep_data = entry.get("report") or {}
+                viols_data = list(rep_data.get("violations") or [])
+                slug = str(entry.get("model_slug") or rep_data.get("evaluation_model") or "")
+                family = str(entry.get("model_family") or (resolve_model_family(slug) if slug else "general"))
+                score_val = float(rep_data.get("suspicion_score", 0.0))
+                scores_by_pubkey[pubkey] = score_val
+                viol_counts_by_pubkey[pubkey] = len(viols_data)
+                audits_list.append(
+                    {
+                        "url": job.url,
+                        "content_sha256": str(rep_data.get("content_sha256") or job.content_sha256),
+                        "node_pubkey": pubkey,
+                        "model_family": family,
+                        "suspicion_score": score_val,
+                        "confidence_score": float(rep_data.get("confidence_score", 0.9)),
+                        "classification": str(rep_data.get("classification") or "CLEAN"),
+                        "is_satire": bool(rep_data.get("is_satire", False)),
+                        "violations": viols_data,
+                    }
+                )
+            elif pubkey in legacy_audit_by_pubkey:
+                a = legacy_audit_by_pubkey[pubkey]
+                viols = list((await session.exec(select(Violation).where(Violation.audit_id == a.id))).all())
+                family = (
+                    resolve_model_family(a.evaluation_model)
+                    if a.evaluation_model
+                    else (w_rec.model_family if w_rec else "general")
+                )
+                scores_by_pubkey[pubkey] = float(a.suspicion_score)
+                viol_counts_by_pubkey[pubkey] = len(viols)
+                audits_list.append(
+                    {
+                        "url": job.url,
+                        "content_sha256": a.content_sha256,
+                        "node_pubkey": a.node_pubkey,
+                        "model_family": family,
+                        "suspicion_score": a.suspicion_score,
+                        "confidence_score": a.confidence_score,
+                        "classification": a.classification,
+                        "is_satire": a.is_satire,
+                        "violations": [v.model_dump() for v in viols],
+                    }
+                )
 
         verdict_dict = compute_consensus_verdict(
             audits_list,
@@ -298,7 +379,7 @@ async def persist_verified_submission(
             peer_baseline_deviations=peer_baseline_deviations,
         )
 
-        # Single-Lineage Galileo Auto-Escalation: expand quorum +1 (up to cap 4) before finality
+        # Single-Lineage Galileo Auto-Escalation: expand quorum +1 (up to cap 4) before materializing Audits
         grounded_families = {
             a["model_family"] for a in audits_list if any(v.get("is_grounded", True) for v in a.get("violations", []))
         }
@@ -307,15 +388,16 @@ async def persist_verified_submission(
             float(a.get("suspicion_score", 0.0)) <= 15.0 for a in audits_list if a["model_family"] in other_families
         )
 
+        effective_quorum = compute_effective_quorum(job)
         if (
             settings.MEMPOOL_GALILEO_ESCALATION_ENABLED
             and verdict_dict.get("galileo_override") is True
             and len(grounded_families) == 1
             and all_other_clean
-            and job.target_quorum < 4
+            and effective_quorum < 4
         ):
             verdict_dict["provisional_galileo"] = True
-            job.target_quorum = min(4, job.target_quorum + 1)
+            job.target_quorum = min(4, effective_quorum + 1)
             job.is_consensus_ready = False
             job.status = "claimed" if remaining_leases else "pending"
             job.completed_at = None
@@ -324,10 +406,20 @@ async def persist_verified_submission(
             await session.commit()
             return awards, False
 
+        if not is_anonymous_text:
+            await _materialize_finalized_audits(
+                session=session,
+                job=job,
+                completed_workers=completed_workers,
+                staged_by_pubkey=staged_by_pubkey,
+                legacy_audit_by_pubkey=legacy_audit_by_pubkey,
+            )
+
         job.status = "completed"
         job.is_consensus_ready = True
         job.completed_at = now
-        job.consensus_verdict_json = json.dumps(verdict_dict)
+        job.staged_submissions_json = "[]"
+        job.consensus_verdict_json = None if is_anonymous_text else json.dumps(verdict_dict)
         worker.consensus_anchors_count += 1
         session.add(worker)
 
@@ -336,11 +428,10 @@ async def persist_verified_submission(
         parsed_host = urlparse(job.url).netloc or None
         for pubkey in completed_workers:
             w_rec = worker_by_pubkey.get(pubkey)
-            a = audit_by_pubkey.get(pubkey)
-            if not w_rec or not a:
+            if not w_rec or pubkey not in scores_by_pubkey:
                 continue
 
-            deviation = abs(float(a.suspicion_score) - median_score)
+            deviation = abs(scores_by_pubkey[pubkey] - median_score)
             prior_evals = (
                 w_rec.consensus_evaluations_count
                 if w_rec.consensus_evaluations_count > 0
@@ -378,15 +469,15 @@ async def persist_verified_submission(
             )
             session.add(w_rec)
 
-            if subject_id:
-                viols = viols_by_pubkey.get(pubkey, [])
+            if subject_id and not job.url.lower().startswith("text://"):
+                viol_count = viol_counts_by_pubkey.get(pubkey, 0)
                 await record_domain_evaluation(
                     session=session,
                     node_pubkey=w_rec.worker_pubkey,
                     subject_id=subject_id,
                     median_deviation=deviation,
-                    grounded_quotes=len(viols),
-                    total_quotes=len(viols),
+                    grounded_quotes=viol_count,
+                    total_quotes=viol_count,
                     origin_fqdn=parsed_host,
                 )
 

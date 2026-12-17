@@ -131,7 +131,7 @@ async def migrate_db_v1_to_v2(engine: AsyncEngine) -> None:
             except Exception:
                 pass
 
-            # Ensure mempool auditjob table has completed_workers_json and subject_id
+            # Ensure mempool auditjob table has completed_workers_json, subject_id, and admission provenance columns
             try:
                 res_job = await conn.exec_driver_sql("PRAGMA table_info(auditjob);")
                 cols_job = [row[1] for row in res_job.fetchall()]
@@ -142,6 +142,16 @@ async def migrate_db_v1_to_v2(engine: AsyncEngine) -> None:
                         )
                     if "subject_id" not in cols_job:
                         await conn.exec_driver_sql("ALTER TABLE auditjob ADD COLUMN subject_id VARCHAR;")
+                    if "is_operator_enqueued" not in cols_job:
+                        await conn.exec_driver_sql(
+                            "ALTER TABLE auditjob ADD COLUMN is_operator_enqueued BOOLEAN DEFAULT 0;"
+                        )
+                    if "enqueued_by_pubkey" not in cols_job:
+                        await conn.exec_driver_sql("ALTER TABLE auditjob ADD COLUMN enqueued_by_pubkey VARCHAR;")
+                    if "staged_submissions_json" not in cols_job:
+                        await conn.exec_driver_sql(
+                            "ALTER TABLE auditjob ADD COLUMN staged_submissions_json VARCHAR DEFAULT '[]';"
+                        )
             except Exception:
                 pass
 
@@ -177,6 +187,7 @@ async def migrate_db_v1_to_v2(engine: AsyncEngine) -> None:
                     domain_migrations = [
                         ("recent_deviations_json", "VARCHAR DEFAULT '[]'"),
                         ("consecutive_zero_dampening", "INTEGER DEFAULT 0"),
+                        ("seen_domains_json", "VARCHAR DEFAULT '[]'"),
                     ]
                     for col_name, col_def in domain_migrations:
                         if col_name not in cols_dom:

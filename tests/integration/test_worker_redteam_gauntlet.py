@@ -108,10 +108,10 @@ def make_valid_report(
         url=url,
         content_sha256=compute_content_sha256(prose),
         simhash_64=compute_simhash(prose),
-        suspicion_score=45.0,
+        suspicion_score=24.8,
         suspicion_density=1.5,
         confidence_score=0.90,
-        classification="SUSPICIOUS",
+        classification="LOW_SUSPICION",
         is_satire=False,
         content_type="NEWS_ARTICLE",
         violations=[violation],
@@ -662,9 +662,15 @@ async def test_vector_15_zero_reputation_galileo_hijack_blocked(
             )
             assert sub.status_code == 200
 
-        # 3rd brand-new volunteer worker (Q_w=0.50) submits benign quote at score=95.0, confidence=1.0
+        # 3rd brand-new volunteer worker (Q_w=0.50) submits evidence-consistent grounded quotes at score=95.0, confidence=1.0
         c3 = await client.post("/api/queue/claim", json=_claim_body(third_identity, "deepseek/deepseek-r1"))
         assert c3.json()["job"] is not None
+        hijack_quotes = (
+            "The committee met on Tuesday.",
+            "Minutes were approved",
+            "unanimously",
+            "without controversy.",
+        )
         hijack_report = sign_audit_report(
             AuditReport(
                 url="https://example.com/vector15",
@@ -676,15 +682,16 @@ async def test_vector_15_zero_reputation_galileo_hijack_blocked(
                 classification="DECEPTIVE",
                 violations=[
                     SpecialistViolationFinding(
-                        rule_id="SPJ-1.1",
-                        rule_uri="journalistic-ethics:seek-truth-and-report/SPJ-1.1@v1.0.0",
-                        domain="JOURNALISTIC_ETHICS",
-                        cluster_id="SEEK_TRUTH_AND_REPORT",
+                        rule_id=f"DP-1.{idx}",
+                        rule_uri=f"deceptive-patterns:framing/DP-1.{idx}@v1.0.0",
+                        domain="DECEPTIVE_PATTERN",
+                        cluster_id="FRAMING",
                         severity=5,
                         confidence=1.0,
-                        quote_or_element="The committee met on Tuesday.",
+                        quote_or_element=q,
                         reasoning="Malicious interpretive framing on benign sentence.",
                     )
+                    for idx, q in enumerate(hijack_quotes, start=1)
                 ],
             ),
             third_identity,

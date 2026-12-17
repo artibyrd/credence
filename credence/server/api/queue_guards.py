@@ -32,6 +32,7 @@ from credence.mesh.consensus import BayesianConsensusAggregator
 from credence.models import AuditJob, Snapshot, utc_now
 from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
 from credence.pipeline.scoring import classify_verdict
+from credence.server.middleware.rate_limit import compute_rate_limit_key, extract_client_ip
 from credence.server.middleware.security import get_auth_identity
 from credence.storage.base import get_blob_storage
 from credence.worker.leases import build_claim_proof_payload
@@ -47,9 +48,34 @@ XSS_PAYLOAD_RE = re.compile(
 )
 
 CLAIM_PROOF_WINDOW_SECONDS = 300
+MAX_TARGET_QUORUM = 7
 MAX_TOKENS_DONATED_PER_SUBMIT = 200_000
 PUBLIC_ENQUEUE_LIMIT_PER_MIN = 30
+PUBLIC_MIN_MODEL_FAMILIES = 2
+PUBLIC_MIN_QUORUM = 3
 _ENQUEUE_RATE_BUCKETS: Dict[str, Deque[float]] = {}
+
+
+def compute_effective_quorum(job: AuditJob) -> int:
+    """Compute minimum distinct-worker pass count required before a job can finalize."""
+    raw = max(1, int(job.target_quorum))
+    if job.is_operator_enqueued:
+        return raw
+    return max(PUBLIC_MIN_QUORUM, raw)
+
+
+def has_met_consensus_quorum(
+    job: AuditJob,
+    completed_workers: List[str],
+    completed_models: List[str],
+) -> bool:
+    """Return True iff the job satisfies both its worker count and model-family diversity floor."""
+    distinct_workers = len(set(completed_workers))
+    distinct_families = len(set(completed_models))
+    effective_quorum = compute_effective_quorum(job)
+    if job.is_operator_enqueued:
+        return distinct_workers >= effective_quorum and distinct_families >= effective_quorum
+    return distinct_workers >= effective_quorum and distinct_families >= PUBLIC_MIN_MODEL_FAMILIES
 
 
 def is_authenticated_operator(request: Request) -> bool:
@@ -124,18 +150,28 @@ def verify_claim_proof(
         return "Invalid Ed25519 claim proof-of-possession signature"
 
 
+def reset_public_enqueue_rate_limit() -> None:
+    """Clear all per-IP public enqueue sliding-window buckets (for hermetic test isolation)."""
+    _ENQUEUE_RATE_BUCKETS.clear()
+
+
 def check_public_enqueue_rate_limit(request: Request) -> bool:
-    """Enforce per-IP sliding-window rate limit for unauthenticated public enqueue requests."""
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    client_ip = forwarded or (request.client.host if request.client else "unknown")
+    """Enforce per-client sliding-window rate limit with rightmost-hop IP extraction, IPv6 /64 bucketing, and LRU eviction."""
+    client_key = compute_rate_limit_key(extract_client_ip(request))
     now = time.monotonic()
 
-    if len(_ENQUEUE_RATE_BUCKETS) > 1024:
+    if len(_ENQUEUE_RATE_BUCKETS) >= 1024 and client_key not in _ENQUEUE_RATE_BUCKETS:
         stale_ips = [ip for ip, dq in _ENQUEUE_RATE_BUCKETS.items() if not dq or now - dq[-1] > 60.0]
         for ip in stale_ips:
             _ENQUEUE_RATE_BUCKETS.pop(ip, None)
+        while len(_ENQUEUE_RATE_BUCKETS) >= 1024:
+            _ENQUEUE_RATE_BUCKETS.pop(next(iter(_ENQUEUE_RATE_BUCKETS)), None)
 
-    bucket = _ENQUEUE_RATE_BUCKETS.setdefault(client_ip, deque())
+    bucket = _ENQUEUE_RATE_BUCKETS.pop(client_key, None)
+    if bucket is None:
+        bucket = deque()
+    _ENQUEUE_RATE_BUCKETS[client_key] = bucket
+
     while bucket and now - bucket[0] > 60.0:
         bucket.popleft()
     if len(bucket) >= PUBLIC_ENQUEUE_LIMIT_PER_MIN:
@@ -144,8 +180,12 @@ def check_public_enqueue_rate_limit(request: Request) -> bool:
     return True
 
 
-def validate_enqueue_payload(body: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Validate enqueue payload URL safety (SSRF), byte cap, priority, quorum, and affinity."""
+def validate_enqueue_payload(
+    body: Dict[str, Any],
+    *,
+    is_operator: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate enqueue payload URL safety (SSRF), byte cap, priority, quorum floor, and affinity."""
     raw_url = body.get("url")
     if not raw_url or not isinstance(raw_url, str):
         return None, "Missing required 'url' field"
@@ -159,17 +199,35 @@ def validate_enqueue_payload(body: Dict[str, Any]) -> Tuple[Optional[Dict[str, A
     if len(normalized_text.encode("utf-8")) > MAX_INGESTION_PAYLOAD_BYTES:
         return None, f"normalized_text exceeds maximum allowed payload size ({MAX_INGESTION_PAYLOAD_BYTES} bytes)"
 
+    raw_priority = body.get("priority", 2)
+    raw_quorum = body.get("target_quorum")
+    if isinstance(raw_priority, bool) or isinstance(raw_quorum, bool):
+        return None, "Invalid priority or target_quorum integer"
     try:
-        priority = max(1, min(3, int(body.get("priority", 2))))
-        target_quorum = max(1, min(7, int(body.get("target_quorum", 1))))
+        priority = max(1, min(3, int(raw_priority)))
+        parsed_quorum = PUBLIC_MIN_QUORUM if raw_quorum is None else int(raw_quorum)
     except (TypeError, ValueError):
         return None, "Invalid priority or target_quorum integer"
+
+    min_quorum = 1 if is_operator else PUBLIC_MIN_QUORUM
+    target_quorum = max(min_quorum, min(MAX_TARGET_QUORUM, parsed_quorum))
 
     affinity = body.get("client_affinity")
     if affinity is not None:
         if not isinstance(affinity, str) or not AFFINITY_REGEX.match(affinity.strip()):
             return None, "Invalid client_affinity format"
         affinity = affinity.strip()
+
+    raw_enq_pubkey = (
+        body.get("enqueued_by_pubkey") if body.get("enqueued_by_pubkey") is not None else body.get("worker_pubkey")
+    )
+    enqueued_by_pubkey: Optional[str] = None
+    if raw_enq_pubkey is not None and str(raw_enq_pubkey).strip() != "":
+        if not validate_worker_pubkey(raw_enq_pubkey):
+            return None, "Invalid enqueued_by_pubkey format"
+        enqueued_by_pubkey = str(raw_enq_pubkey).strip().lower()
+    elif affinity and validate_worker_pubkey(affinity):
+        enqueued_by_pubkey = affinity.lower()
 
     raw_subject = body.get("subject_id") if body.get("subject_id") is not None else body.get("subject_tag")
     subject_id: Optional[str] = None
@@ -186,8 +244,9 @@ def validate_enqueue_payload(body: Dict[str, Any]) -> Tuple[Optional[Dict[str, A
         "priority": priority,
         "target_quorum": target_quorum,
         "client_affinity": affinity,
+        "enqueued_by_pubkey": enqueued_by_pubkey,
         "subject_id": subject_id,
-        "force": bool(body.get("force", False)),
+        "force": bool(body.get("force", False)) if is_operator else False,
     }, None
 
 
@@ -205,7 +264,7 @@ async def resolve_authoritative_enqueue_content(
     - Public unauthenticated http(s):// callers: ignore untrusted caller_text and reuse a fresh
       server Snapshot or perform an SSRF-safe, 10 MB-capped Trafilatura fastpath HTTP fetch.
     """
-    if url.startswith("text://"):
+    if url.lower().startswith("text://"):
         if not caller_text.strip():
             return "", "", "Inline text:// jobs require non-empty normalized_text"
         return caller_text, compute_content_sha256(caller_text), None

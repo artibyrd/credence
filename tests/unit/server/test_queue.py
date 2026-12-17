@@ -93,10 +93,10 @@ async def test_enqueue_claim_and_submit_lifecycle(worker_identities: dict[str, N
             url="https://example.com/breaking-leak",
             content_sha256=sha,
             simhash_64=compute_simhash(prose),
-            suspicion_score=48.5,
+            suspicion_score=24.8,
             suspicion_density=2.0,
             confidence_score=0.92,
-            classification="SUSPICIOUS",
+            classification="LOW_SUSPICION",
             is_satire=False,
             content_type="NEWS_ARTICLE",
             violations=[violation],
@@ -307,3 +307,456 @@ async def test_grounding_rejection_and_worker_api_guards(worker_identities: dict
         assert res_svg.status_code == 200
         assert "image/svg+xml" in res_svg.headers["content-type"]
         assert "<svg" in res_svg.text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_additive_db_migrations_add_mempool_and_domain_columns(tmp_path: Path):
+    """init_db() additively migrates legacy SQLite tables lacking Plan B columns without data loss."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    db_file = tmp_path / "legacy_v228.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", poolclass=NullPool)
+    try:
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql(
+                """
+                CREATE TABLE auditjob (
+                    id INTEGER PRIMARY KEY,
+                    job_id VARCHAR NOT NULL,
+                    url VARCHAR NOT NULL,
+                    content_sha256 VARCHAR NOT NULL,
+                    normalized_text VARCHAR DEFAULT '',
+                    priority INTEGER DEFAULT 2,
+                    client_affinity VARCHAR,
+                    subject_id VARCHAR,
+                    target_quorum INTEGER DEFAULT 1,
+                    status VARCHAR DEFAULT 'pending',
+                    active_leases_json VARCHAR DEFAULT '[]',
+                    completed_models_json VARCHAR DEFAULT '[]',
+                    completed_workers_json VARCHAR DEFAULT '[]',
+                    is_consensus_ready BOOLEAN DEFAULT 0,
+                    consensus_verdict_json VARCHAR,
+                    created_at DATETIME,
+                    completed_at DATETIME
+                );
+                """
+            )
+            await conn.exec_driver_sql(
+                """
+                CREATE TABLE domainmetric (
+                    id INTEGER PRIMARY KEY,
+                    node_pubkey VARCHAR NOT NULL,
+                    subject_id VARCHAR NOT NULL,
+                    evaluations_count INTEGER DEFAULT 0,
+                    median_deviations_sum REAL DEFAULT 0.0,
+                    grounded_quotes_count INTEGER DEFAULT 0,
+                    total_quotes_count INTEGER DEFAULT 0,
+                    unique_domains_count INTEGER DEFAULT 1,
+                    slashing_count INTEGER DEFAULT 0,
+                    expertise_score REAL DEFAULT 0.05,
+                    recent_deviations_json VARCHAR DEFAULT '[]',
+                    consecutive_zero_dampening INTEGER DEFAULT 0,
+                    first_evaluated_at DATETIME,
+                    last_evaluated_at DATETIME
+                );
+                """
+            )
+
+        await init_db(engine)
+
+        async with engine.connect() as conn:
+            job_cols = {row[1] for row in (await conn.exec_driver_sql("PRAGMA table_info(auditjob);")).fetchall()}
+            dm_cols = {row[1] for row in (await conn.exec_driver_sql("PRAGMA table_info(domainmetric);")).fetchall()}
+
+        assert "is_operator_enqueued" in job_cols
+        assert "enqueued_by_pubkey" in job_cols
+        assert "staged_submissions_json" in job_cols
+        assert "seen_domains_json" in dm_cols
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_public_quorum_floor_and_pre_consensus_cache_isolation(
+    worker_identities: dict[str, NodeIdentity],
+):
+    """Public enqueues clamp quorum >= 3 across >= 2 families, never wedge legacy quorum-1 rows, and never leak pre-consensus Audit rows."""
+    import json
+
+    from sqlmodel import select
+
+    w1, w2, w3 = worker_identities["w1"], worker_identities["w2"], worker_identities["w3"]
+    prose = "Verified municipal budget report with clean factual reporting throughout."
+    sha = compute_content_sha256(prose)
+    url = "https://example.com/public-quorum-floor"
+    fake_capture = DualCaptureResult(
+        url=url,
+        content_sha256=sha,
+        simhash_64=compute_simhash(prose),
+        raw_html=f"<html><body><p>{prose}</p></body></html>",
+        extracted=ExtractedContent(url=url, clean_text=prose, word_count=len(prose.split())),
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        with patch(
+            "credence.server.api.queue_guards.capture_webpage_fastpath",
+            new_callable=AsyncMock,
+            return_value=fake_capture,
+        ):
+            # Non-operator requesting target_quorum=1 and spoofing is_operator_enqueued=True MUST be clamped to 3
+            res_enq = await client.post(
+                "/api/queue/enqueue",
+                json={"url": url, "target_quorum": 1, "is_operator_enqueued": True},
+            )
+            assert res_enq.status_code == 200
+            data_enq = res_enq.json()
+            assert data_enq["target_quorum"] == 3
+            job_id = data_enq["job_id"]
+
+        async with get_async_session() as session:
+            job = (await session.exec(select(AuditJob).where(AuditJob.job_id == job_id))).first()
+            assert job is not None
+            assert job.is_operator_enqueued is False
+            assert job.target_quorum == 3
+
+        # Pass 1 (single worker): MUST NOT finalize consensus and MUST NOT leak into public report/badge caches
+        c1 = await client.post("/api/queue/claim", json=signed_claim_payload(w1, "google/gemini-3.8-flash"))
+        assert c1.json()["job"]["job_id"] == job_id
+        rep1 = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=sha,
+                simhash_64=compute_simhash(prose),
+                suspicion_score=0.0,
+                suspicion_density=0.0,
+                confidence_score=0.95,
+                classification="CLEAN",
+                violations=[],
+            ),
+            w1,
+        )
+        sub1 = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": w1.public_key_hex,
+                "model_slug": "google/gemini-3.8-flash",
+                "report": rep1.model_dump(mode="json"),
+            },
+        )
+        assert sub1.status_code == 200
+        assert sub1.json()["is_consensus_ready"] is False
+
+        async with get_async_session() as session:
+            job_after_1 = (await session.exec(select(AuditJob).where(AuditJob.job_id == job_id))).first()
+            assert job_after_1 is not None
+            assert job_after_1.is_consensus_ready is False
+            assert job_after_1.consensus_verdict_json is None
+
+        # Pre-consensus single-worker Audit row must NOT leak via REST report/badge caches
+        assert (await client.get(f"/api/reports/{url}")).status_code == 404
+        assert (await client.get(f"/api/v1/badge/{url}")).status_code == 404
+
+        # Pass 2 & Pass 3 across distinct model families finalize consensus and publish caches
+        for ident, slug in (
+            (w2, "anthropic/claude-3-7-sonnet"),
+            (w3, "deepseek/deepseek-r1"),
+        ):
+            c = await client.post("/api/queue/claim", json=signed_claim_payload(ident, slug))
+            assert c.json()["job"]["job_id"] == job_id
+            rep = sign_audit_report(
+                AuditReport(
+                    url=url,
+                    content_sha256=sha,
+                    simhash_64=compute_simhash(prose),
+                    suspicion_score=0.0,
+                    suspicion_density=0.0,
+                    confidence_score=0.95,
+                    classification="CLEAN",
+                    violations=[],
+                ),
+                ident,
+            )
+            sub = await client.post(
+                "/api/queue/submit",
+                json={
+                    "job_id": job_id,
+                    "worker_pubkey": ident.public_key_hex,
+                    "model_slug": slug,
+                    "report": rep.model_dump(mode="json"),
+                },
+            )
+            assert sub.status_code == 200
+
+        async with get_async_session() as session:
+            job_final = (await session.exec(select(AuditJob).where(AuditJob.job_id == job_id))).first()
+            assert job_final is not None
+            assert job_final.is_consensus_ready is True
+            assert job_final.consensus_verdict_json is not None
+            assert json.loads(job_final.consensus_verdict_json)["evaluations_count"] == 3
+
+        assert (await client.get(f"/api/reports/{url}")).status_code == 200
+        assert (await client.get(f"/api/v1/badge/{url}")).status_code == 200
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_legacy_non_operator_quorum_1_row_never_wedges_and_requires_diversity(
+    worker_identities: dict[str, NodeIdentity],
+):
+    """A legacy non-operator job with target_quorum=1 remains claimable for 3 workers across >= 2 families."""
+    from sqlmodel import select
+
+    w1, w2, w3 = worker_identities["w1"], worker_identities["w2"], worker_identities["w3"]
+    prose = "Legacy mempool article prose for quorum floor verification."
+    sha = compute_content_sha256(prose)
+    url = "https://example.com/legacy-quorum-1"
+
+    async with get_async_session() as session:
+        session.add(
+            AuditJob(
+                job_id="legacy-job-001",
+                url=url,
+                content_sha256=sha,
+                normalized_text=prose,
+                target_quorum=1,
+                is_operator_enqueued=False,
+                status="pending",
+            )
+        )
+        await session.commit()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        for idx, (ident, slug) in enumerate(
+            (
+                (w1, "google/gemini-3.8-flash"),
+                (w2, "anthropic/claude-3-7-sonnet"),
+                (w3, "deepseek/deepseek-r1"),
+            ),
+            start=1,
+        ):
+            claim = await client.post("/api/queue/claim", json=signed_claim_payload(ident, slug))
+            assert claim.status_code == 200
+            assert claim.json()["job"] is not None, f"Legacy job wedged before pass #{idx}!"
+            rep = sign_audit_report(
+                AuditReport(
+                    url=url,
+                    content_sha256=sha,
+                    simhash_64=compute_simhash(prose),
+                    suspicion_score=0.0,
+                    suspicion_density=0.0,
+                    confidence_score=0.95,
+                    classification="CLEAN",
+                    violations=[],
+                ),
+                ident,
+            )
+            sub = await client.post(
+                "/api/queue/submit",
+                json={
+                    "job_id": "legacy-job-001",
+                    "worker_pubkey": ident.public_key_hex,
+                    "model_slug": slug,
+                    "report": rep.model_dump(mode="json"),
+                },
+            )
+            assert sub.status_code == 200
+            expected_ready = idx == 3
+            assert sub.json()["is_consensus_ready"] is expected_ready
+
+        async with get_async_session() as session:
+            job = (await session.exec(select(AuditJob).where(AuditJob.job_id == "legacy-job-001"))).first()
+            assert job is not None
+            assert job.status == "completed"
+            assert job.is_consensus_ready is True
+            assert job.consensus_verdict_json is not None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_single_model_family_3_workers_cannot_finalize_public_job(
+    worker_identities: dict[str, NodeIdentity],
+):
+    """Three distinct workers from only ONE model family cannot satisfy the >= 2 family diversity floor."""
+    from credence.server.api.queue_guards import has_met_consensus_quorum
+
+    job = AuditJob(
+        job_id="diversity-check-001",
+        url="https://example.com/diversity",
+        content_sha256="sha256:" + "a" * 64,
+        normalized_text="Prose.",
+        target_quorum=3,
+        is_operator_enqueued=False,
+    )
+    workers = [
+        worker_identities["w1"].public_key_hex,
+        worker_identities["w2"].public_key_hex,
+        worker_identities["w3"].public_key_hex,
+    ]
+    assert has_met_consensus_quorum(job, workers, ["google/gemini", "google/gemini", "google/gemini"]) is False
+    assert has_met_consensus_quorum(job, workers[:2], ["google/gemini", "anthropic/claude"]) is False
+    assert has_met_consensus_quorum(job, workers, ["google/gemini", "google/gemini", "anthropic/claude"]) is True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_mcp_public_check_url_enforces_quorum_3_and_blocks_pre_consensus_audit_cache(
+    worker_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Anonymous remote MCP credence_check_url enqueues target_quorum=3 and ignores pre-consensus worker Audits."""
+    import json
+    from types import SimpleNamespace
+
+    from mcp.server.mcpserver import MCPServer
+    from sqlmodel import select
+    from starlette.requests import Request
+
+    import credence.server.mcp.eval_tools as eval_tools_mod
+    from credence.server.mcp.eval_tools import _register_eval_tools
+
+    monkeypatch.setattr(eval_tools_mod, "_MEMPOOL_WAIT_TIMEOUT_SECONDS", 0.05)
+
+    w1 = worker_identities["w1"]
+    url = "https://example.com/mcp-quorum-floor"
+    prose = "Public MCP news article prose for quorum and cache isolation."
+    sha = compute_content_sha256(prose)
+
+    mcp_server = MCPServer(name="test_mcp_quorum")
+    _register_eval_tools(mcp_server, transport_mode="http", include_privileged=False)
+    check_fn = mcp_server._tool_manager._tools["credence_check_url"].fn
+
+    fake_req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "headers": [],
+            "client": ("198.51.100.55", 12345),
+        }
+    )
+    fake_ctx = SimpleNamespace(_request_context=SimpleNamespace(request=fake_req))
+
+    with patch(
+        "credence.server.mcp.eval_tools.resolve_authoritative_enqueue_content",
+        new_callable=AsyncMock,
+        return_value=(prose, sha, None),
+    ):
+        res_enq = json.loads(await check_fn(url=url, ctx=fake_ctx))
+        assert res_enq["status"] == "queued"
+        job_id = res_enq["job_id"]
+
+    async with get_async_session() as session:
+        job = (await session.exec(select(AuditJob).where(AuditJob.job_id == job_id))).first()
+        assert job is not None
+        assert job.target_quorum == 3
+        assert job.is_operator_enqueued is False
+
+    # Worker 1 submits 1 of 3 passes -> MUST NOT leak as "cached" to subsequent credence_check_url calls
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        c1 = await client.post("/api/queue/claim", json=signed_claim_payload(w1, "google/gemini-3.8-flash"))
+        assert c1.json()["job"]["job_id"] == job_id
+        rep1 = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=sha,
+                simhash_64=compute_simhash(prose),
+                suspicion_score=0.0,
+                suspicion_density=0.0,
+                confidence_score=0.95,
+                classification="CLEAN",
+                violations=[],
+            ),
+            w1,
+        )
+        sub1 = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": w1.public_key_hex,
+                "model_slug": "google/gemini-3.8-flash",
+                "report": rep1.model_dump(mode="json"),
+            },
+        )
+        assert sub1.status_code == 200
+        assert sub1.json()["is_consensus_ready"] is False
+
+    # Calling check_url again MUST still see "queued" (NOT "cached" from Worker 1's unvetted Audit!)
+    res_again = json.loads(await check_fn(url=url, ctx=fake_ctx))
+    assert res_again["status"] == "queued"
+    assert res_again["job_id"] == job_id
+
+
+@pytest.mark.unit
+def test_extract_client_ip_rightmost_hop_and_rate_limiter_bounds(monkeypatch: pytest.MonkeyPatch):
+    """Rightmost-hop IP extraction ignores spoofed leftmost XFF entries, handles edge cases fail-closed, and bounds rate-limiter memory."""
+    from starlette.requests import Request
+
+    from credence.server.middleware.rate_limit import ServerRateLimiter, extract_client_ip
+
+    def _make_req(headers: list[tuple[bytes, bytes]], client_host: str | None = "127.0.0.1") -> Request:
+        scope: dict = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/queue/stats",
+            "headers": headers,
+        }
+        if client_host is not None:
+            scope["client"] = (client_host, 12345)
+        return Request(scope)
+
+    # Default local (no K_SERVICE, TRUSTED_PROXY_HOPS=None) -> 0 trusted hops -> never trusts XFF
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", None)
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"1.2.3.4, 5.6.7.8")], "192.0.2.1")) == "192.0.2.1"
+
+    # Cloud Run (K_SERVICE set, TRUSTED_PROXY_HOPS=None) -> 1 trusted GFE hop -> rightmost entry
+    monkeypatch.setenv("K_SERVICE", "credence-prod")
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"1.2.3.4, 198.51.100.9")], "10.0.0.1")) == "198.51.100.9"
+    monkeypatch.delenv("K_SERVICE", raising=False)
+
+    # Explicit TRUSTED_PROXY_HOPS=1 edge cases
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
+    assert (
+        extract_client_ip(_make_req([(b"x-forwarded-for", b"  spoof , 198.51.100.9  ")], "10.0.0.1")) == "198.51.100.9"
+    )
+    assert (
+        extract_client_ip(
+            _make_req([(b"x-forwarded-for", b"1.2.3.4"), (b"x-forwarded-for", b"198.51.100.9")], "10.0.0.1")
+        )
+        == "198.51.100.9"
+    )
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"2001:0db8:0000::1")], "10.0.0.1")) == "2001:db8::1"
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"::ffff:198.51.100.9")], "10.0.0.1")) == "198.51.100.9"
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"198.51.100.9:54321")], "10.0.0.1")) == "198.51.100.9"
+    # Malformed / trailing comma / empty XFF fail closed to peer IP
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"198.51.100.9,")], "10.0.0.1")) == "10.0.0.1"
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"198.51.100.9, not-an-ip")], "10.0.0.1")) == "10.0.0.1"
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"   ")], "10.0.0.1")) == "10.0.0.1"
+    assert extract_client_ip(_make_req([], None)) == "unknown"
+
+    # Explicit TRUSTED_PROXY_HOPS=2: fewer hops or blank slot fail closed to peer IP
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 2)
+    assert (
+        extract_client_ip(_make_req([(b"x-forwarded-for", b"1.1.1.1, 198.51.100.9, 203.0.113.5")], "10.0.0.1"))
+        == "198.51.100.9"
+    )
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"198.51.100.9")], "10.0.0.1")) == "10.0.0.1"
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"1.1.1.1, , 203.0.113.5")], "10.0.0.1")) == "10.0.0.1"
+
+    # Negative TRUSTED_PROXY_HOPS clamps to 0 (fail closed)
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", -3)
+    assert extract_client_ip(_make_req([(b"x-forwarded-for", b"198.51.100.9")], "10.0.0.1")) == "10.0.0.1"
+
+    # Bounded ServerRateLimiter memory & per-client isolation
+    limiter = ServerRateLimiter(max_requests=2, window_seconds=60.0, max_clients=4)
+    for idx in range(10):
+        ok, _ = limiter.check_and_record(client_id=f"198.51.100.{idx}")
+        assert ok is True
+    assert len(limiter._buckets) <= 4
