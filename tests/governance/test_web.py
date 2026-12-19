@@ -608,3 +608,146 @@ def test_public_web_catalogs_zero_synthetic_leaks_and_valid_signature(web_dir: P
     assert sig_hex and pubkey_hex
     pub = ed25519.Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
     pub.verify(bytes.fromhex(sig_hex), canonical_json_bytes(genesis_data))
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_all_three_static_catalogs_per_item_ed25519_and_node_webcrypto_parity(
+    web_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify every single item across all 3 static catalogs passes Python + Node Ed25519 verification and rejects tampering."""
+    import copy
+    import subprocess
+
+    from credence.identity import (
+        GENESIS_NODE_PUBLIC_KEY_HEX,
+        verify_attestation_dict,
+        verify_attestation_pack_bundle,
+    )
+
+    repo_root = web_dir.parent
+    catalog_specs = [
+        ("web/credence.report/reports.json", web_dir / "credence.report" / "reports.json", "reports", False),
+        (
+            "web/credence.nexus/genesis_attestations.json",
+            web_dir / "credence.nexus" / "genesis_attestations.json",
+            "attestations",
+            True,
+        ),
+        (
+            "credence/seeds/genesis_attestations.json",
+            repo_root / "credence" / "seeds" / "genesis_attestations.json",
+            "attestations",
+            True,
+        ),
+    ]
+
+    all_items: list[tuple[str, dict]] = []
+
+    for label, path, list_key, expect_bundle_sig in catalog_specs:
+        assert path.is_file(), f"Missing catalog file {label}"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        items = data.get(list_key)
+        assert isinstance(items, list) and len(items) >= 50, f"{label} must contain populated {list_key}"
+
+        if expect_bundle_sig:
+            assert "bundle_signature" in data, f"{label} must include outer bundle_signature"
+            ok, err = verify_attestation_pack_bundle(data)
+            assert ok is True and err is None, f"{label} outer bundle_signature failed: {err}"
+
+            # Tampering 1 byte of bundle_signature must fail
+            tampered_bundle = copy.deepcopy(data)
+            sig = tampered_bundle["bundle_signature"]
+            tampered_bundle["bundle_signature"] = sig[:-1] + ("0" if sig[-1] != "0" else "1")
+            ok_bad, _ = verify_attestation_pack_bundle(tampered_bundle)
+            assert ok_bad is False, f"{label} accepted tampered bundle_signature"
+
+        for idx, item in enumerate(items):
+            assert "signable_payload" in item, f"{label}[{idx}] missing reproducible signable_payload"
+            assert item.get("node_pubkey") == GENESIS_NODE_PUBLIC_KEY_HEX, (
+                f"{label}[{idx}] node_pubkey mismatch: {item.get('node_pubkey')}"
+            )
+            report, sp, err = verify_attestation_dict(item)
+            assert report is not None and sp is not None and err is None, (
+                f"{label}[{idx}] ({item.get('url')}) failed Python Ed25519 verification: {err}"
+            )
+            all_items.append((label, item))
+
+        # Assert 1-byte mutations on the first item of each catalog fail closed in Python
+        sample = items[0]
+        tampered_inner = copy.deepcopy(sample)
+        orig_score = float(tampered_inner["signable_payload"]["suspicion_score"])
+        new_score = round(orig_score + 0.1, 1) if orig_score < 99.0 else round(orig_score - 0.1, 1)
+        tampered_inner["signable_payload"]["suspicion_score"] = new_score
+        tampered_inner["suspicion_score"] = new_score
+        rep_bad, _, _ = verify_attestation_dict(tampered_inner)
+        assert rep_bad is None, f"{label}[0] accepted 1-byte mutated score"
+
+        split_view = copy.deepcopy(sample)
+        split_view["suspicion_score"] = new_score
+        rep_split, _, _ = verify_attestation_dict(split_view)
+        assert rep_split is None, f"{label}[0] accepted split-view outer score tamper"
+
+        tampered_sig = copy.deepcopy(sample)
+        s_hex = tampered_sig["node_signature"]
+        tampered_sig["node_signature"] = s_hex[:-1] + ("0" if s_hex[-1] != "0" else "1")
+        rep_sig, _, _ = verify_attestation_dict(tampered_sig)
+        assert rep_sig is None, f"{label}[0] accepted tampered signature"
+
+    # Cross-verify EVERY single item across all 3 catalogs via real Node WebCrypto verifyAuditReport
+    crypto_js = web_dir / "assets" / "workstation-crypto.js"
+    sample_tampered = copy.deepcopy(all_items[0][1])
+    sample_tampered["suspicion_score"] = 99.9
+
+    probe_input = tmp_path / "catalog_probe.json"
+    probe_input.write_text(
+        json.dumps(
+            {
+                "items": [item for _, item in all_items],
+                "tampered": sample_tampered,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    runner = tmp_path / "verify_all_catalogs.mjs"
+    runner.write_text(
+        f"""
+import fs from 'node:fs';
+import {{ verifyAuditReport }} from {json.dumps(crypto_js.as_uri())};
+
+const data = JSON.parse(fs.readFileSync({json.dumps(str(probe_input))}, 'utf8'));
+const failures = [];
+let validCount = 0;
+let trustedCount = 0;
+for (let i = 0; i < data.items.length; i += 1) {{
+  const res = await verifyAuditReport(data.items[i]);
+  if (res.valid === true && res.error === null && res.payload !== null) {{
+    validCount += 1;
+    if (res.trustedSigner === true) trustedCount += 1;
+  }} else {{
+    failures.push({{ idx: i, url: data.items[i]?.url, error: res.error }});
+  }}
+}}
+const tamperedRes = await verifyAuditReport(data.tampered);
+process.stdout.write(JSON.stringify({{
+  total: data.items.length,
+  validCount,
+  trustedCount,
+  failures,
+  tamperedRes,
+}}));
+""".strip(),
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(["/usr/bin/node", str(runner)], capture_output=True, text=True, check=False, timeout=30)
+    assert proc.returncode == 0, f"Node catalog verifier failed:\n{proc.stderr}"
+    summary = json.loads(proc.stdout)
+    assert summary["failures"] == [], f"Node WebCrypto failures: {summary['failures'][:5]}"
+    assert summary["validCount"] == len(all_items)
+    assert summary["trustedCount"] == len(all_items)
+    assert summary["tamperedRes"]["valid"] is False
+    assert summary["tamperedRes"]["trustedSigner"] is False
+    assert summary["tamperedRes"]["payload"] is None

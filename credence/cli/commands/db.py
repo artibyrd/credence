@@ -85,10 +85,17 @@ async def run_db_import_pack_command(input_source: str) -> int:
     async with get_async_session() as session:
         try:
             res = await import_attestation_pack(session=session, pack_path_or_url=input_source)
+            if res.get("status") == "rejected":
+                console.print(
+                    f"[bold red]❌ Attestation pack rejected:[/bold red] {res.get('error', 'Invalid signature')}"
+                )
+                console.print(f"   • Rejected Invalid Signatures : {res.get('rejected_invalid_signatures', 0)}")
+                return 1
             console.print("[bold green]📥 Attestation pack inoculated successfully:[/bold green]")
-            console.print(f"   • Adopted Novel Attestations : {res['adopted_count']} ($0.00 spend)")
-            console.print(f"   • Skipped Existing Audits   : {res['skipped_existing']}")
-            console.print(f"   • Total Items in Bundle     : {res['total_in_pack']}")
+            console.print(f"   • Adopted Novel Attestations  : {res['adopted_count']} ($0.00 spend)")
+            console.print(f"   • Skipped Existing Audits     : {res['skipped_existing']}")
+            console.print(f"   • Rejected Invalid Signatures : {res.get('rejected_invalid_signatures', 0)}")
+            console.print(f"   • Total Items in Bundle       : {res['total_in_pack']}")
             return 0
         except Exception as e:
             console.print(f"[bold red]❌ Failed to import attestation pack: {e}[/bold red]")

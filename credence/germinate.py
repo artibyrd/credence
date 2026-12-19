@@ -11,6 +11,7 @@ Provides a zero-friction, single-call lifecycle to ignite fresh Credence nodes:
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import time
@@ -23,8 +24,14 @@ from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.feeds.worker import bootstrap_preset_feeds, compute_feed_affinity, sync_single_feed
-from credence.identity import load_or_create_node_identity
+from credence.identity import (
+    GENESIS_NODE_PUBLIC_KEY_HEX,
+    load_or_create_node_identity,
+    verify_attestation_dict,
+    verify_attestation_pack_bundle,
+)
 from credence.models import (
+    NON_AUTHORITATIVE_AUDIT_METHODS,
     Audit,
     FeedItem,
     FeedSubscription,
@@ -34,6 +41,11 @@ from credence.models import (
 )
 from credence.pipeline.evaluator import audit_url
 from credence.pipeline.governor import get_token_headroom_status
+from credence.storage.backup.packs import (
+    build_signed_attestation_from_db,
+    export_attestation_pack,
+    persist_verified_attestation,
+)
 
 logger = logging.getLogger("credence.germinate")
 
@@ -44,6 +56,9 @@ class GerminationSummary(BaseModel):
     status: str = Field(default="germinated", description="Germination status")
     identity_pubkey: str = Field(..., description="Node Ed25519 public key")
     peer_attestations_adopted: int = Field(default=0, description="Attestations adopted from mesh (0 tokens)")
+    rejected_invalid_signatures: int = Field(
+        default=0, description="Mesh attestations rejected due to invalid or missing Ed25519 signatures"
+    )
     tokens_saved_mesh: int = Field(default=0, description="Estimated LLM tokens saved via mesh adoption")
     feeds_sowed: int = Field(default=0, description="Syndicated feed subscriptions initialized")
     novel_items_audited: int = Field(default=0, description="Novel articles evaluated during germination burst")
@@ -55,121 +70,133 @@ class GerminationSummary(BaseModel):
     )
 
 
+def _resolve_default_genesis_seed_path() -> Path:
+    """Return canonical path to the bundled Genesis attestations seed pack."""
+    pkg_seed = Path(__file__).resolve().parent / "seeds" / "genesis_attestations.json"
+    if pkg_seed.exists():
+        return pkg_seed
+    return Path(__file__).resolve().parent.parent / "web" / "credence.nexus" / "genesis_attestations.json"
+
+
 async def _inoculate_single_attestation(session: AsyncSession, item: Dict[str, Any]) -> bool:
-    """Inoculate a single signed attestation into Snapshot, Audit, and Violation records."""
-    content_sha = item.get("content_sha256", "")
-    if not content_sha:
+    """Verify Ed25519 signature and inoculate a single attestation, preserving its signed audited_at."""
+    report, _sp, err = verify_attestation_dict(item)
+    if report is None:
+        logger.warning("Rejected mesh attestation during germination inoculation: %s", err)
+        return False
+    if report.evaluation_method in NON_AUTHORITATIVE_AUDIT_METHODS:
+        logger.warning("Rejected non-authoritative mesh attestation (%s)", report.evaluation_method)
         return False
 
-    stmt_snap = select(Snapshot).where(Snapshot.content_sha256 == content_sha)
-    existing_snap = (await session.exec(stmt_snap)).first()
+    outcome = await persist_verified_attestation(session, item, report, create_feed_item=True)
+    return outcome in ("adopted", "superseded")
 
-    if not existing_snap:
-        existing_snap = Snapshot(
-            url=item.get("url", ""),
-            title=item.get("title", "Untitled Attestation"),
-            byline=item.get("byline"),
-            content_sha256=content_sha,
-            simhash_64=item.get("simhash_64", "0x00"),
-            clean_text=item.get("title", ""),
-            raw_html="<html><body><p>Genesis Seed Attestation</p></body></html>",
-            http_status=200,
-            content_type=item.get("content_type", "NEWS_ARTICLE"),
-            created_at=datetime.now(timezone.utc),
-        )
-        session.add(existing_snap)
-        await session.commit()
-        await session.refresh(existing_snap)
 
-    stmt_audit = select(Audit).where(public_audit_clause(), Audit.content_sha256 == content_sha)
-    existing_audit = (await session.exec(stmt_audit)).first()
+async def inoculate_from_mesh_seeds_with_stats(
+    session: AsyncSession,
+    pack_path: Optional[Path] = None,
+    trusted_pubkeys: Optional[set[str] | frozenset[str]] = None,
+) -> Dict[str, int]:
+    """Verify bundle + per-item Ed25519 signatures and inoculate Genesis seed attestations.
 
-    if not existing_audit and existing_snap.id is not None:
-        audit_rec = Audit(
-            snapshot_id=existing_snap.id,
-            content_sha256=content_sha,
-            suspicion_score=float(item.get("suspicion_score", 0.0)),
-            suspicion_density=float(item.get("suspicion_density", 0.0)),
-            confidence_score=float(item.get("confidence_score", 0.95)),
-            classification=item.get("classification", "CLEAN"),
-            is_satire=bool(item.get("is_satire", False)),
-            satire_notes=item.get("satire_notes"),
-            evaluation_method="mesh_adopted",
-            node_pubkey=item.get("node_pubkey", "genesis-root-seed"),
-            node_signature=item.get("node_signature", "seed-signature"),
-            audited_at=datetime.now(timezone.utc),
-        )
-        session.add(audit_rec)
-        await session.commit()
-        await session.refresh(audit_rec)
+    When germinating from the default bundled Genesis seeds (`pack_path is None`), pins both
+    `bundle_signature` and every item's `node_pubkey` to `GENESIS_NODE_PUBLIC_KEY_HEX` unless
+    explicit `trusted_pubkeys` are provided.
+    """
+    using_default_genesis = pack_path is None
+    resolved_path = _resolve_default_genesis_seed_path() if using_default_genesis else pack_path
 
-        for v in item.get("violations", []):
-            if audit_rec.id is not None:
-                viol = Violation(
-                    audit_id=audit_rec.id,
-                    rule_id=v.get("rule_id", "UNKNOWN"),
-                    rule_uri=v.get("rule_uri", "unknown:rule@v1"),
-                    domain=v.get("domain", "GENERAL"),
-                    cluster_id=v.get("cluster_id", "general"),
-                    severity=int(v.get("severity", 3)),
-                    confidence=float(v.get("confidence", 1.0)),
-                    quote_or_element=v.get("quote_or_element", ""),
-                    reasoning=v.get("reasoning", ""),
-                    line_or_selector=v.get("line_or_selector"),
-                )
-                session.add(viol)
-        await session.commit()
+    if trusted_pubkeys is not None:
+        effective_trusted: Optional[set[str]] = {k.lower() for k in trusted_pubkeys}
+        require_bundle_sig = using_default_genesis
+    elif using_default_genesis:
+        effective_trusted = {GENESIS_NODE_PUBLIC_KEY_HEX.lower()}
+        require_bundle_sig = True
+    else:
+        effective_trusted = None
+        require_bundle_sig = False
 
-        # Track in FeedItem
-        stmt_item = select(FeedItem).where(FeedItem.item_url == existing_snap.url)
-        feed_item = (await session.exec(stmt_item)).first()
-        if not feed_item:
-            feed_item = FeedItem(
-                feed_id=None,
-                item_url=existing_snap.url,
-                title=existing_snap.title,
-                discovered_at=datetime.now(timezone.utc),
-                processing_status="mesh_adopted",
+    stats = {
+        "adopted_count": 0,
+        "superseded_untrusted": 0,
+        "conflicts": 0,
+        "skipped_existing": 0,
+        "rejected_invalid_signatures": 0,
+    }
+    if resolved_path is None or not resolved_path.exists():
+        logger.warning("Genesis attestations pack not found at %s; skipping mesh inoculation", resolved_path)
+        return stats
+
+    try:
+        data = json.loads(resolved_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.error("Failed to parse genesis attestations pack: %s", e)
+        return stats
+
+    if not isinstance(data, dict) or not isinstance(data.get("attestations"), list):
+        logger.warning("Malformed genesis attestations pack at %s", resolved_path)
+        return stats
+
+    attestations: List[Dict[str, Any]] = data["attestations"]
+    bundle_ok, bundle_err = verify_attestation_pack_bundle(
+        data,
+        trusted_pubkeys=effective_trusted,
+        require_bundle_signature=require_bundle_sig,
+    )
+    if not bundle_ok:
+        logger.warning("Rejected genesis attestations pack %s: %s", resolved_path, bundle_err)
+        stats["rejected_invalid_signatures"] = len(attestations)
+        return stats
+
+    for item in attestations:
+        try:
+            report, _sp, err = verify_attestation_dict(item)
+            if report is None or report.evaluation_method in NON_AUTHORITATIVE_AUDIT_METHODS:
+                stats["rejected_invalid_signatures"] += 1
+                reason = err if report is None else f"non-authoritative method ({report.evaluation_method})"
+                logger.warning("Rejected seed attestation: %s", reason)
+                continue
+            if effective_trusted is not None and (report.node_pubkey or "").lower() not in effective_trusted:
+                stats["rejected_invalid_signatures"] += 1
+                logger.warning("Rejected seed attestation from unpinned signer %s", report.node_pubkey)
+                continue
+
+            outcome = await persist_verified_attestation(
+                session,
+                item,
+                report,
+                create_feed_item=True,
+                trusted_pubkeys=effective_trusted,
             )
-            session.add(feed_item)
-            await session.commit()
-        return True
-    return False
+            if outcome == "adopted":
+                stats["adopted_count"] += 1
+            elif outcome == "superseded":
+                stats["adopted_count"] += 1
+                stats["superseded_untrusted"] += 1
+            elif outcome == "conflict":
+                stats["conflicts"] += 1
+                stats["skipped_existing"] += 1
+            else:
+                stats["skipped_existing"] += 1
+        except Exception as e:
+            await session.rollback()
+            logger.debug("Concurrent germination inoculation collision handled: %s", e)
+
+    return stats
 
 
 async def inoculate_from_mesh_seeds(
     session: AsyncSession,
     pack_path: Optional[Path] = None,
+    trusted_pubkeys: Optional[set[str] | frozenset[str]] = None,
 ) -> int:
-    """Inoculate local database with signed attestations from Genesis seeds at $0.00 token cost."""
-    if pack_path is None:
-        pkg_seed = Path(__file__).resolve().parent / "seeds" / "genesis_attestations.json"
-        project_root = Path(__file__).resolve().parent.parent
-        web_seed = project_root / "web" / "credence.nexus" / "genesis_attestations.json"
-        pack_path = pkg_seed if pkg_seed.exists() else web_seed
-
-    if not pack_path.exists():
-        logger.warning("Genesis attestations pack not found at %s; skipping mesh inoculation", pack_path)
-        return 0
-
-    try:
-        data = json.loads(pack_path.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.error("Failed to parse genesis attestations pack: %s", e)
-        return 0
-
-    attestations: List[Dict[str, Any]] = data.get("attestations", [])
-    adopted_count = 0
-
-    for item in attestations:
-        try:
-            if await _inoculate_single_attestation(session, item):
-                adopted_count += 1
-        except Exception as e:
-            await session.rollback()
-            logger.debug("Concurrent germination inoculation collision handled: %s", e)
-
-    return adopted_count
+    """Inoculate local database with cryptographically verified Genesis seeds at $0.00 token cost."""
+    stats = await inoculate_from_mesh_seeds_with_stats(
+        session,
+        pack_path=pack_path,
+        trusted_pubkeys=trusted_pubkeys,
+    )
+    return stats["adopted_count"]
 
 
 async def _process_pending_burst_item(
@@ -277,12 +304,13 @@ async def export_catalog_to_disk(
     output_dir: Optional[Path] = None,
     exclude_fixtures: bool = True,
 ) -> Path:
-    """Export local database reports to static reports.json and genesis_attestations.json for instant Web UI parity."""
+    """Export local database reports to static reports.json and genesis_attestations.json with reproducible signable_payloads."""
     if output_dir is None:
         output_dir = Path(__file__).resolve().parent.parent / "web" / "credence.report"
 
     output_dir.mkdir(parents=True, exist_ok=True)
     out_file = output_dir / "reports.json"
+    identity = load_or_create_node_identity()
 
     stmt = (
         select(Audit, Snapshot)
@@ -307,53 +335,31 @@ async def export_catalog_to_disk(
 
         stmt_v = select(Violation).where(Violation.audit_id == audit.id)
         violations = list((await session.exec(stmt_v)).all())
+        built = build_signed_attestation_from_db(audit, snap, violations, identity)
+        if built is None:
+            continue
+        report, signable_payload = built
 
         cat = (
             "satire"
-            if audit.is_satire
-            else ("best" if audit.suspicion_score <= 15.0 else ("worst" if audit.suspicion_score >= 60.0 else "recent"))
-        )
-
-        eval_method = audit.evaluation_method or "llm_multi_agent"
-        eval_model = audit.evaluation_model or (
-            "gemini-3.7-flash" if "llm" in eval_method else "offline-heuristics-v1.1"
+            if report.is_satire
+            else (
+                "best" if report.suspicion_score <= 15.0 else ("worst" if report.suspicion_score >= 60.0 else "recent")
+            )
         )
 
         catalog_items.append(
             {
-                "id": snap.url if snap and snap.url else audit.content_sha256,
-                "url": snap.url if snap else "",
+                **signable_payload,
+                "id": snap_url or audit.content_sha256,
                 "title": snap.title if snap and snap.title else (audit.content_sha256[:24] + "..."),
-                "byline": snap.byline if snap else "",
+                "byline": snap.byline if snap and snap.byline else "",
                 "category": cat,
-                "content_sha256": audit.content_sha256,
-                "simhash_64": snap.simhash_64 if snap else "",
-                "suspicion_score": audit.suspicion_score,
-                "suspicion_density": audit.suspicion_density,
-                "confidence_score": audit.confidence_score,
-                "classification": audit.classification,
-                "is_satire": audit.is_satire,
-                "evaluation_method": eval_method,
-                "evaluation_model": eval_model,
-                "audited_at": audit.audited_at.isoformat() if audit.audited_at else None,
                 "article_text": "",
-                "violations": [
-                    {
-                        "rule_id": v.rule_id,
-                        "rule_uri": v.rule_uri,
-                        "domain": v.domain,
-                        "cluster_id": v.cluster_id,
-                        "severity": v.severity,
-                        "confidence": v.confidence,
-                        "quote_or_element": v.quote_or_element,
-                        "reasoning": v.reasoning,
-                        "line_or_selector": v.line_or_selector,
-                    }
-                    for v in violations
-                ],
-                "node_pubkey": audit.node_pubkey,
-                "node_signature": audit.node_signature,
-                "violations_count": len(violations),
+                "violations_count": len(signable_payload["violations"]),
+                "signable_payload": copy.deepcopy(signable_payload),
+                "node_pubkey": report.node_pubkey,
+                "node_signature": report.node_signature,
             }
         )
 
@@ -366,8 +372,6 @@ async def export_catalog_to_disk(
     out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     try:
-        from credence.storage.backup import export_attestation_pack
-
         nexus_seeds = output_dir.parent / "credence.nexus" / "genesis_attestations.json"
         await export_attestation_pack(session=session, output_path=nexus_seeds)
     except Exception as ee:
@@ -400,9 +404,20 @@ async def germinate_node(
             "🔑 Step 1/5: Epistemic Genesis (%s) loaded (pubkey: %s...)", mode_label, identity.public_key_hex[:16]
         )
 
-    adopted_count = await inoculate_from_mesh_seeds(session) if sync_mesh else 0
+    if sync_mesh:
+        inoc_stats = await inoculate_from_mesh_seeds_with_stats(session)
+        adopted_count = inoc_stats["adopted_count"]
+        rejected_count = inoc_stats["rejected_invalid_signatures"]
+    else:
+        adopted_count = 0
+        rejected_count = 0
+
     if verbose and sync_mesh:
-        logger.info("💧 Step 2/5: Inoculated %d peer attestations from Genesis mesh (0 tokens)", adopted_count)
+        logger.info(
+            "💧 Step 2/5: Inoculated %d peer attestations from Genesis mesh (%d rejected, 0 tokens)",
+            adopted_count,
+            rejected_count,
+        )
 
     sowed_count = await bootstrap_preset_feeds(session)
     if verbose:
@@ -432,6 +447,7 @@ async def germinate_node(
         status="incremental_ready" if is_incremental else "germinated",
         identity_pubkey=identity.public_key_hex,
         peer_attestations_adopted=adopted_count,
+        rejected_invalid_signatures=rejected_count,
         tokens_saved_mesh=adopted_count * 2500,
         feeds_sowed=total_feeds,
         novel_items_audited=novel_audited,

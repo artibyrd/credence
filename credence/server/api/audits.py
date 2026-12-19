@@ -75,13 +75,8 @@ def _derive_source_type(
 
     if node_pubkey:
         np_lower = node_pubkey.lower()
-        # Match against the Genesis Node Identity Key (architecturally distinct from Network Root Authority)
-        if (
-            "genesis" in np_lower
-            or np_lower == GENESIS_NODE_PUBLIC_KEY_HEX
-            or np_lower.startswith(GENESIS_NODE_PUBLIC_KEY_HEX[:8])
-            or np_lower == "genesis-root-seed"
-        ):
+        # Require exact 64-hex match against Genesis Node Identity Key (never prefix matching)
+        if "genesis" in np_lower or np_lower == GENESIS_NODE_PUBLIC_KEY_HEX.lower() or np_lower == "genesis-root-seed":
             return "Genesis Seeder"
 
     if snap_url and any(sub in snap_url.lower() for sub in GENESIS_SEED_SUBSTRINGS):

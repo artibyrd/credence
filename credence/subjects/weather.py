@@ -373,10 +373,7 @@ async def get_publisher_analytics(
         if source_label == "P2P Mesh" and (
             (
                 a.node_pubkey
-                and (
-                    "genesis" in a.node_pubkey.lower()
-                    or a.node_pubkey.lower().startswith(GENESIS_NODE_PUBLIC_KEY_HEX[:8])
-                )
+                and ("genesis" in a.node_pubkey.lower() or a.node_pubkey.lower() == GENESIS_NODE_PUBLIC_KEY_HEX.lower())
             )
             or (
                 target_url

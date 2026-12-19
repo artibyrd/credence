@@ -13,6 +13,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
 
@@ -373,3 +374,122 @@ def verify_audit_signature(report: AuditReport) -> bool:
 # Alias for backward compatibility
 verify_audit_report = verify_audit_signature
 verify_attestation_signature = verify_audit_signature
+
+AUDIT_REPORT_SIGNABLE_FIELDS: frozenset[str] = frozenset(
+    name for name in AuditReport.model_fields if name not in ("node_pubkey", "node_signature")
+)
+
+
+def parse_utc_datetime(value: datetime | str | None) -> datetime:
+    """Parse an ISO-8601 string or datetime and normalize strictly to timezone-aware UTC."""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError("Empty ISO-8601 datetime string.")
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    raise ValueError("Missing or invalid ISO-8601 datetime value.")
+
+
+def verify_attestation_dict(
+    data: Any,
+) -> tuple[AuditReport | None, Dict[str, Any] | None, str | None]:
+    """Fail-closed verifier for raw or `signable_payload`-wrapped attestation dictionaries.
+
+    Validates strict 64-hex pubkey / 128-hex signature, required AuditReport schema fields,
+    envelope consistency against outer fields (blocking split-view and partial-payload attacks),
+    explicit `audited_at` presence, and Ed25519 signature over RFC 8785 canonical JSON bytes.
+    """
+    if not isinstance(data, dict):
+        return None, None, "Attestation entry must be a JSON object"
+
+    pubkey = data.get("node_pubkey")
+    signature = data.get("node_signature")
+    if not isinstance(pubkey, str) or not _HEX_64_RE.fullmatch(pubkey):
+        return None, None, "Missing or invalid node_pubkey (expected 64 hex chars)"
+    if not isinstance(signature, str) or not _HEX_128_RE.fullmatch(signature):
+        return None, None, "Missing or invalid node_signature (expected 128 hex chars)"
+
+    if "signable_payload" in data:
+        sp = data["signable_payload"]
+        if not isinstance(sp, dict) or not sp or "node_pubkey" in sp or "node_signature" in sp:
+            return None, None, "Malformed signable_payload"
+
+        # Guard against split-view & partial-payload smuggling
+        for key, signed_val in sp.items():
+            if key in data:
+                try:
+                    if canonical_json_bytes(data[key]) != canonical_json_bytes(signed_val):
+                        return None, None, f"Envelope mismatch on field '{key}'"
+                except (TypeError, ValueError, RecursionError) as exc:
+                    return None, None, f"Non-canonical value on field '{key}': {exc}"
+
+        for key in AUDIT_REPORT_SIGNABLE_FIELDS:
+            if key in data and key not in sp:
+                return None, None, f"Envelope mismatch: outer AuditReport field '{key}' absent from signable_payload"
+
+        raw_audited_at = sp.get("audited_at")
+        if not isinstance(raw_audited_at, str) or not raw_audited_at.strip():
+            return None, None, "Missing or invalid required signable_payload field 'audited_at'"
+
+        try:
+            parsed_audited_at = parse_utc_datetime(raw_audited_at)
+            report = AuditReport.model_validate({**sp, "node_pubkey": pubkey, "node_signature": signature})
+            report.audited_at = parsed_audited_at
+        except Exception as exc:
+            return None, None, f"Invalid signable_payload schema: {exc}"
+
+        for req_field in ("url", "content_sha256", "classification"):
+            if not getattr(report, req_field, "").strip():
+                return None, None, f"Empty required AuditReport field '{req_field}'"
+
+        if not verify_ed25519_payload_signature(sp, signature, pubkey):
+            return None, None, "Ed25519 signature verification failed"
+        return report, sp, None
+
+    raw_audited_at = data.get("audited_at")
+    if not isinstance(raw_audited_at, str) or not raw_audited_at.strip():
+        return None, None, "Missing or invalid required AuditReport field 'audited_at'"
+
+    try:
+        parsed_audited_at = parse_utc_datetime(raw_audited_at)
+        report = AuditReport.model_validate(data)
+        report.audited_at = parsed_audited_at
+    except Exception as exc:
+        return None, None, f"Invalid AuditReport schema: {exc}"
+
+    for req_field in ("url", "content_sha256", "classification"):
+        if not getattr(report, req_field, "").strip():
+            return None, None, f"Empty required AuditReport field '{req_field}'"
+
+    raw_signable = {k: v for k, v in data.items() if k not in ("node_pubkey", "node_signature")}
+    if not (verify_audit_signature(report) and verify_ed25519_payload_signature(raw_signable, signature, pubkey)):
+        return None, None, "Ed25519 signature verification failed"
+    return report, raw_signable, None
+
+
+def verify_attestation_pack_bundle(
+    data: Any,
+    *,
+    trusted_pubkeys: set[str] | frozenset[str] | None = None,
+    require_bundle_signature: bool = False,
+) -> tuple[bool, str | None]:
+    """Verify outer `bundle_signature` of an attestation pack (fail-closed, optional signer pinning)."""
+    if not isinstance(data, dict):
+        return False, "Attestation pack root must be a JSON object"
+    if "bundle_signature" not in data:
+        if require_bundle_signature:
+            return False, "Missing required bundle_signature"
+        return True, None
+    sig = data.get("bundle_signature")
+    pubkey = data.get("exporter_node_pubkey") or data.get("root_pubkey")
+    if trusted_pubkeys is not None:
+        allowed = {k.lower() for k in trusted_pubkeys}
+        if not isinstance(pubkey, str) or pubkey.lower() not in allowed:
+            return False, f"Untrusted bundle signer pubkey: {pubkey}"
+    bundle_payload = {k: v for k, v in data.items() if k != "bundle_signature"}
+    if not verify_ed25519_payload_signature(bundle_payload, sig, pubkey):
+        return False, "Invalid or tampered bundle_signature"
+    return True, None
