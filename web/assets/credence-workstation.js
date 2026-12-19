@@ -42,6 +42,10 @@ import {
 } from './workstation-modals.js';
 
 import {
+  GENESIS_NODE_PUBLIC_KEY_HEX,
+  NETWORK_ROOT_PUBLIC_KEY_HEX,
+  canonicalizeJson,
+  verifyAuditReport,
   verifyEd25519Signature,
 } from './workstation-crypto.js';
 
@@ -343,6 +347,10 @@ Object.assign(window.CredenceWS, {
   toggleTuiMode,
   showToast,
   fetchWithAuth,
+  GENESIS_NODE_PUBLIC_KEY_HEX,
+  NETWORK_ROOT_PUBLIC_KEY_HEX,
+  canonicalizeJson,
+  verifyAuditReport,
   verifyEd25519Signature,
   INFO_TOPICS,
   fetchWorkerLeaderboard,

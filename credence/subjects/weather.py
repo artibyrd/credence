@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from credence.identity import GENESIS_NODE_PUBLIC_KEY_HEX
 from credence.ingestion.extractor import extract_root_domain
 from credence.models import Audit, FeedItem, Snapshot, Violation, public_audit_clause, utc_now
 from credence.pipeline.entropy import (
@@ -370,7 +371,13 @@ async def get_publisher_analytics(
                 source_label = "CLI / Manual"
 
         if source_label == "P2P Mesh" and (
-            (a.node_pubkey and ("genesis" in a.node_pubkey.lower() or a.node_pubkey.startswith("9580dc91")))
+            (
+                a.node_pubkey
+                and (
+                    "genesis" in a.node_pubkey.lower()
+                    or a.node_pubkey.lower().startswith(GENESIS_NODE_PUBLIC_KEY_HEX[:8])
+                )
+            )
             or (
                 target_url
                 and any(

@@ -756,17 +756,16 @@
                 <button class="info-btn" onclick="window.CredenceWS.openInfoModal('webcrypto')" title="Info: Cryptographic Authority">ℹ</button>
               </div>
               <p style="color:var(--text-muted); font-size:0.9rem; margin-bottom:1rem;">
-                The official network root Ed25519 public key used to sign seed manifests and taxonomy releases:
+                The official Network Root Authority Ed25519 public key (<code>root.pub</code>) used to sign seed manifests (<code>peers.json</code>) and taxonomy releases. Individual evaluating nodes maintain separate Node Identity keypairs (<code>node.key</code>) for per-article audit attestations (during genesis bootstrap, the Genesis Node Identity key is co-custodied with the Network Root key until air-gapped HSM rotation splits custody):
               </p>
 
               <div style="background:var(--bg-code); padding:1rem; border-radius:6px; border:1px solid var(--border); margin-bottom:1rem;">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
-                  <span style="font-size:0.8rem; color:var(--text-dim); text-transform:uppercase;">Root Public Key (root.pub)</span>
-                  <button class="btn-secondary" style="padding:0.25rem 0.6rem; font-size:0.75rem;" onclick="navigator.clipboard.writeText('0000000000000000000000000000000000000000000000000000000000000000'); window.CredenceWS.showToast('Copied root public key!', 'success');">📋 Copy Key</button>
+                  <span style="font-size:0.8rem; color:var(--text-dim); text-transform:uppercase;">Network Root Public Key (root.pub)</span>
+                  <button class="btn-secondary" style="padding:0.25rem 0.6rem; font-size:0.75rem;" onclick="navigator.clipboard.writeText('9580dc91601992b33e3fd76718fcf94a69c76bf233b634221a9ae2ee59974cd0'); window.CredenceWS.showToast('Copied root public key!', 'success');">📋 Copy Key</button>
                 </div>
-                <code id="root-pub-display" style="color:var(--accent-green); font-family:var(--font-mono); font-size:0.9rem; word-break:break-all;">
-                  curl -fsSL https://keys.credence.foundation/root.pub
-                </code>
+                <code id="root-pub-display" style="display:block; color:var(--accent-green); font-family:var(--font-mono); font-size:0.9rem; word-break:break-all; margin-bottom:0.35rem;">9580dc91601992b33e3fd76718fcf94a69c76bf233b634221a9ae2ee59974cd0</code>
+                <code style="display:block; color:var(--text-dim); font-family:var(--font-mono); font-size:0.8rem; word-break:break-all;">curl -fsSL https://keys.credence.foundation/root.pub</code>
               </div>
 
               <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:1rem;">
