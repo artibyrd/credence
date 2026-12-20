@@ -11,6 +11,25 @@ last_verified: 2026-12-20
 
 All notable changes to the **Credence** network and documentation are documented here following [Semantic Versioning](https://semver.org/).
 
+## [2.33.0] - 2026-12-20
+
+### Added
+- **New Research Essays & Open-Weights Benchmarking Cookbook (`credence-docs`)**:
+  - Published [`blog/the-grounding-paradox-open-weights-on-real-news.md`](https://blog.credence.run/the-grounding-paradox-open-weights-on-real-news) (*The Grounding Paradox: Why 100% Verbatim Citations Don't Stop a 70B Model from Flunking ProPublica*), unpacking the `v2.32.0` dual-track Colab GPU benchmark results across 6 quantized Ollama models (`8B`–`70.6B`) and the `ollama/deepseek-r1:14b` reasoning breakthrough.
+  - Published [`blog/auditing-our-own-receipts.md`](https://blog.credence.run/auditing-our-own-receipts) (*Auditing Our Own Receipts: How Cold-Start Adversarial Verification Caught What 560 Unit Tests Missed*), documenting the `v2.32.0` retraction, AST write-sink guard, cross-vendor routing fix, and mutation-tested entropy parity regexes.
+  - Published [`docs/cookbooks/colab-gpu-open-weights-benchmarking.md`](https://docs.credence.run/docs/cookbooks/colab-gpu-open-weights-benchmarking) (*Cookbook: Zero-API-Spend Open-Weights Benchmarking on Google Colab GPUs*), a reproducible 12-cell Ollama + `colab-mcp` runbook for Track A and Track B sweeps with mandatory `runtime.unassign()` teardown.
+  - Registered all three publications in `credence-docs/app.js` and hardened all four new/refreshed docs through a multi-pass `fresh-reader` top-down cascade (`senior-engineer` + `junior-engineer` + live code accuracy verification).
+
+### Fixed
+- **Null-Safe LLM Violation Parsing (`credence/pipeline/subagents.py`, `credence/tests/unit/pipeline/test_subagents.py`)**:
+  - Extracted defensive JSON extraction and field-coercion helpers (`_extract_json_dict`, `_coerce_violation_finding`) across `parse_cluster_response`, `parse_specialist_response`, and `parse_satire_response` (keeping `subagents.py` at 472 LOC `< 500`) so JSON `null` citations (`"quote_or_element": null`, observed live on `ollama/gemma3:27b` during Track B `track_b_01`), null `reasoning`/`summary`/`confidence`, or non-dict list entries degrade cleanly into `is_grounded=False` rejections instead of crashing the 14-cluster article pass into offline heuristic fallback.
+  - Added 7 hermetic unit tests in `tests/unit/pipeline/test_subagents.py`.
+
+### Changed
+- **Operational Skills & Sovereign Air-Gap Documentation (`credence-agent`, `credence-docs`)**:
+  - Updated `credence-agent/skills/invariant-audit/SKILL.md` (documenting Shift-Left Gates 17 & 18) and `credence-agent/skills/epistemic-benchmark/SKILL.md` (adding the Dual-Track Open-Weights Colab/Ollama Protocol and `resolve_compatible_model_id` guard).
+  - Updated `credence-docs/docs/roadmap.md` (retiring remaining `gemini-3.8-flash` / `~3.8s` references and adding Horizon 2 Item `#12` for Open-Weights Reasoning Volunteer Worker Calibration) and refreshed `credence-docs/docs/portability/local-llm-airgap.md` around empirically calibrated `ollama/deepseek-r1:14b`, `OLLAMA_BASE_URL` / `OLLAMA_MODEL`, `systemd` + macOS + offline `.tgz`/wheelhouse procedures, and honest `2/6` control-review guidance.
+
 ## [2.32.0] - 2026-12-20
 
 ### Added

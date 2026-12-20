@@ -72,44 +72,11 @@ def validate_grounded_quote(quote: str, raw_text: str, raw_html: str) -> bool:
     if clean_quote in clean_source_text:
         return True
 
-    # 2. Structural DOM match in raw HTML
-    # Guard against trivial single-word HTML tag collisions (e.g. "div", "header", "table", "a")
-    trivial_html_tags = {
-        "a",
-        "p",
-        "div",
-        "span",
-        "table",
-        "tr",
-        "td",
-        "th",
-        "ul",
-        "ol",
-        "li",
-        "header",
-        "footer",
-        "nav",
-        "aside",
-        "section",
-        "article",
-        "main",
-        "html",
-        "body",
-        "head",
-        "title",
-        "meta",
-        "link",
-        "script",
-        "style",
-        "form",
-        "input",
-        "button",
-        "select",
-        "option",
-        "img",
-        "svg",
-        "path",
-    }
+    # 2. Structural DOM match in raw HTML (guard against trivial single-word HTML tag collisions)
+    trivial_html_tags = frozenset(
+        "a p div span table tr td th ul ol li header footer nav aside section article main "
+        "html body head title meta link script style form input button select option img svg path".split()
+    )
     if clean_quote in trivial_html_tags:
         return False
 
@@ -329,6 +296,79 @@ Respond ONLY with valid JSON matching this schema:
 """
 
 
+def _extract_json_dict(raw_json_or_text: str) -> Optional[Dict[str, Any]]:
+    """Strip optional markdown code fences and parse a JSON object safely."""
+    cleaned = raw_json_or_text.strip()
+    if "```json" in cleaned:
+        cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+    elif "```" in cleaned:
+        cleaned = cleaned.split("```")[1].split("```")[0].strip()
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _coerce_int(value: Any, default: int, *, low: int, high: int) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_float(value: Any, default: float, *, low: float, high: float) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return max(low, min(high, float(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_str(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    return value if isinstance(value, str) else str(value)
+
+
+def _coerce_violation_finding(
+    item: Any,
+    *,
+    domain_name: str,
+    default_cluster_id: Optional[str],
+    active_reg: TaxonomyRegistry,
+) -> Optional[SpecialistViolationFinding]:
+    """Coerce a raw LLM JSON violation dict into a valid SpecialistViolationFinding."""
+    if not isinstance(item, dict):
+        return None
+    rule_id = _coerce_str(item.get("rule_id"), "")
+    rule = active_reg.get_rule(rule_id) if rule_id else None
+    cluster_id = default_cluster_id or (rule_id.split("-")[0] if "-" in rule_id else "GENERAL")
+    fallback_cluster_slug = default_cluster_id.lower() if default_cluster_id else "unknown"
+    rule_uri = (
+        rule.namespaced_uri
+        if rule and rule.namespaced_uri
+        else f"{domain_name.lower()}:{fallback_cluster_slug}/{rule_id}@v1.0.0"
+    )
+    default_sev = rule.severity if rule else 3
+    line_raw = item.get("line_or_selector")
+    return SpecialistViolationFinding(
+        rule_id=rule_id,
+        rule_uri=rule_uri,
+        domain=domain_name,
+        cluster_id=cluster_id,
+        severity=_coerce_int(item.get("severity"), default_sev, low=1, high=5),
+        confidence=_coerce_float(item.get("confidence"), 1.0, low=0.0, high=1.0),
+        quote_or_element=_coerce_str(item.get("quote_or_element"), ""),
+        reasoning=_coerce_str(item.get("reasoning"), ""),
+        line_or_selector=None if line_raw is None else _coerce_str(line_raw),
+        is_grounded=True,
+    )
+
+
 def parse_cluster_response(
     raw_json_or_text: str,
     cluster: Any,
@@ -337,57 +377,34 @@ def parse_cluster_response(
 ) -> SpecialistReport:
     """Parse and validate JSON response from cluster specialist micro-agent."""
     active_reg = reg or registry
-
-    cleaned = raw_json_or_text.strip()
-    if "```json" in cleaned:
-        cleaned = cleaned.split("```json")[1].split("```")[0].strip()
-    elif "```" in cleaned:
-        cleaned = cleaned.split("```")[1].split("```")[0].strip()
-
-    try:
-        data: Dict[str, Any] = json.loads(cleaned)
-    except Exception:
+    default_name = f"{cluster.cluster_id}_auditor"
+    data = _extract_json_dict(raw_json_or_text)
+    if data is None:
         return SpecialistReport(
-            specialist_name=f"{cluster.cluster_id}_auditor",
+            specialist_name=default_name,
             domain=domain_name,
             violations=[],
             summary="Failed to parse LLM response.",
         )
 
-    violations_raw = data.get("violations", [])
+    violations_raw = data.get("violations")
     parsed_violations: List[SpecialistViolationFinding] = []
-
-    for item in violations_raw:
-        rule_id = item.get("rule_id", "")
-        rule = active_reg.get_rule(rule_id)
-        rule_uri = (
-            rule.namespaced_uri
-            if rule and rule.namespaced_uri
-            else f"{domain_name.lower()}:{cluster.cluster_id.lower()}/{rule_id}@v1.0.0"
-        )
-        severity = item.get("severity", rule.severity if rule else 3)
-        severity = max(1, min(5, severity))
-
-        parsed_violations.append(
-            SpecialistViolationFinding(
-                rule_id=rule_id,
-                rule_uri=rule_uri,
-                domain=domain_name,
-                cluster_id=cluster.cluster_id,
-                severity=severity,
-                confidence=float(item.get("confidence", 1.0)),
-                quote_or_element=item.get("quote_or_element", ""),
-                reasoning=item.get("reasoning", ""),
-                line_or_selector=item.get("line_or_selector"),
-                is_grounded=True,
+    if isinstance(violations_raw, list):
+        for item in violations_raw:
+            finding = _coerce_violation_finding(
+                item,
+                domain_name=domain_name,
+                default_cluster_id=cluster.cluster_id,
+                active_reg=active_reg,
             )
-        )
+            if finding is not None:
+                parsed_violations.append(finding)
 
     return SpecialistReport(
-        specialist_name=data.get("specialist_name", f"{cluster.cluster_id}_auditor"),
+        specialist_name=_coerce_str(data.get("specialist_name"), default_name) or default_name,
         domain=domain_name,
         violations=parsed_violations,
-        summary=data.get("summary", ""),
+        summary=_coerce_str(data.get("summary"), ""),
     )
 
 
@@ -400,81 +417,54 @@ def parse_specialist_response(
     active_reg = reg or registry
     catalog = active_reg.get_catalog(catalog_id)
     domain = catalog.domain if catalog else "GENERAL"
-
-    # Extract JSON block if wrapped in markdown code fence
-    cleaned = raw_json_or_text.strip()
-    if "```json" in cleaned:
-        cleaned = cleaned.split("```json")[1].split("```")[0].strip()
-    elif "```" in cleaned:
-        cleaned = cleaned.split("```")[1].split("```")[0].strip()
-
-    try:
-        data: Dict[str, Any] = json.loads(cleaned)
-    except Exception:
+    default_name = f"{catalog_id}_auditor"
+    data = _extract_json_dict(raw_json_or_text)
+    if data is None:
         return SpecialistReport(
-            specialist_name=f"{catalog_id}_auditor",
+            specialist_name=default_name,
             domain=domain,
             violations=[],
             summary="Failed to parse LLM response.",
         )
 
-    violations_raw = data.get("violations", [])
+    violations_raw = data.get("violations")
     parsed_violations: List[SpecialistViolationFinding] = []
-
-    for item in violations_raw:
-        rule_id = item.get("rule_id", "")
-        rule = active_reg.get_rule(rule_id)
-
-        # Fallback values if rule is dynamically passed
-        rule_uri = rule.namespaced_uri if rule and rule.namespaced_uri else f"{domain.lower()}:unknown/{rule_id}@v1.0.0"
-        cluster_id = rule_id.split("-")[0] if "-" in rule_id else "GENERAL"
-        severity = item.get("severity", rule.severity if rule else 3)
-        severity = max(1, min(5, severity))
-
-        parsed_violations.append(
-            SpecialistViolationFinding(
-                rule_id=rule_id,
-                rule_uri=rule_uri,
-                domain=domain,
-                cluster_id=cluster_id,
-                severity=severity,
-                confidence=float(item.get("confidence", 1.0)),
-                quote_or_element=item.get("quote_or_element", ""),
-                reasoning=item.get("reasoning", ""),
-                line_or_selector=item.get("line_or_selector"),
-                is_grounded=True,
+    if isinstance(violations_raw, list):
+        for item in violations_raw:
+            finding = _coerce_violation_finding(
+                item,
+                domain_name=domain,
+                default_cluster_id=None,
+                active_reg=active_reg,
             )
-        )
+            if finding is not None:
+                parsed_violations.append(finding)
 
     return SpecialistReport(
-        specialist_name=data.get("specialist_name", f"{catalog_id}_auditor"),
+        specialist_name=_coerce_str(data.get("specialist_name"), default_name) or default_name,
         domain=domain,
         violations=parsed_violations,
-        summary=data.get("summary", ""),
+        summary=_coerce_str(data.get("summary"), ""),
     )
 
 
 def parse_satire_response(raw_json_or_text: str) -> SatireVerdict:
     """Parse and validate JSON response from Satire Auditor."""
-    cleaned = raw_json_or_text.strip()
-    if "```json" in cleaned:
-        cleaned = cleaned.split("```json")[1].split("```")[0].strip()
-    elif "```" in cleaned:
-        cleaned = cleaned.split("```")[1].split("```")[0].strip()
-
-    try:
-        data: Dict[str, Any] = json.loads(cleaned)
-        return SatireVerdict(
-            is_satire=bool(data.get("is_satire", False)),
-            confidence=float(data.get("confidence", 1.0)),
-            classification=str(data.get("classification", "NEWS_ARTICLE")),
-            satire_cues_found=data.get("satire_cues_found", []),
-            notes=data.get("notes"),
-        )
-    except Exception:
+    data = _extract_json_dict(raw_json_or_text)
+    if data is None:
         return SatireVerdict(
             is_satire=False,
             confidence=0.5,
             classification="NEWS_ARTICLE",
             notes="Could not parse satire response.",
         )
+    cues_raw = data.get("satire_cues_found")
+    cues = [_coerce_str(c) for c in cues_raw if c is not None] if isinstance(cues_raw, list) else []
+    notes_raw = data.get("notes")
+    return SatireVerdict(
+        is_satire=bool(data.get("is_satire", False)),
+        confidence=_coerce_float(data.get("confidence"), 1.0, low=0.0, high=1.0),
+        classification=_coerce_str(data.get("classification"), "NEWS_ARTICLE") or "NEWS_ARTICLE",
+        satire_cues_found=cues,
+        notes=None if notes_raw is None else _coerce_str(notes_raw),
+    )
