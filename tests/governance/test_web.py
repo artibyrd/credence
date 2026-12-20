@@ -6,11 +6,28 @@ Validates:
 3. Seed manifests and taxonomy mirrors contain valid JSON schemas.
 """
 
+import http.server
 import json
+import re
 import shutil
+import socketserver
+import subprocess
+import threading
 from pathlib import Path
+from typing import AsyncGenerator, Generator
 
 import pytest
+from playwright.async_api import Page, async_playwright
+
+
+def _read_surface_bundle(web_dir: Path, html_rel: str, page_glob: str) -> str:
+    """Read an HTML surface concatenated with its extracted zero-build ES page modules."""
+    chunks = [(web_dir / html_rel).read_text(encoding="utf-8")]
+    pages_dir = web_dir / "assets" / "pages"
+    if pages_dir.is_dir():
+        for js_file in sorted(pages_dir.glob(page_glob)):
+            chunks.append(js_file.read_text(encoding="utf-8"))
+    return "\n".join(chunks)
 
 
 @pytest.fixture
@@ -43,46 +60,48 @@ def test_web_report_viewer_web_crypto(web_dir: Path) -> None:
     viewer_file = web_dir / "credence.report" / "viewer.html"
     assert viewer_file.exists(), "credence.report/viewer.html must exist"
 
-    content = viewer_file.read_text(encoding="utf-8")
-    assert "<!DOCTYPE html>" in content
-    assert "ED25519 VERIFIED" in content
-    assert "RFC 8785" in content
-    assert "violations-container" in content
-    assert "score-big" in content
+    html_content = viewer_file.read_text(encoding="utf-8")
+    bundle_content = _read_surface_bundle(web_dir, "credence.report/viewer.html", "viewer-*.js")
 
-    # Human-First & Discovery Features
-    assert "exec-summary-card" in content, "Executive summary card must be present"
-    assert "trust-signals" in content, "Trust signals container must be present"
-    assert "tab-reader" in content, "In-context reading mode tab must be present"
-    assert "reader-article-body" in content, "Article body container must be present"
-    assert "tab-findings" in content, "Itemized findings tab must be present"
-    assert "filter-chip" in content, "Interactive filter chips must be present"
-    assert "tab-export" in content, "Export tab must be present"
-    assert "copyMarkdownSummary" in content, "1-click Markdown export must be present"
-    assert "dim-ethics-score" in content, "Trust dimensions breakdown must be present"
+    assert "<!DOCTYPE html>" in html_content
+    assert "ED25519 VERIFIED" in bundle_content
+    assert "RFC 8785" in bundle_content
+    assert "violations-container" in html_content
+    assert "score-big" in html_content
+
+    # Human-First & Discovery Features (HTML DOM containers stay in viewer.html; JS handlers live in viewer-*.js)
+    assert "exec-summary-card" in html_content, "Executive summary card must be present"
+    assert "trust-signals" in html_content, "Trust signals container must be present"
+    assert "tab-reader" in bundle_content, "In-context reading mode tab handler must be present"
+    assert "reader-article-body" in html_content, "Article body container must be present"
+    assert "tab-findings" in html_content, "Itemized findings tab must be present"
+    assert "filter-chip" in html_content, "Interactive filter chips must be present"
+    assert "tab-export" in bundle_content, "Export tab handler must be present"
+    assert "copyMarkdownSummary" in bundle_content, "1-click Markdown export must be present"
+    assert "dim-ethics-score" in html_content, "Trust dimensions breakdown must be present"
 
     # Enhanced v1.5.1 Layout & Ingestion Features
-    assert "mode-switcher" in content, "View mode switcher must be present"
-    assert "btn-mode-human" in content, "Human view button must be present"
-    assert "btn-mode-compact" in content, "Compact view button must be present"
-    assert "btn-mode-raw" in content, "Machine view button must be present"
-    assert "discover-toolbar" in content, "Quick discovery toolbar must be present"
-    assert "pill-random" in content, "Random surprise pill must be present"
-    assert "discovery-drawer" in content, "Interactive discovery drawer must be present"
-    assert "export-stack" in content, "Stacked export layout must replace squished grid"
-    assert "view-compact" in content, "Compact dense view container must be present"
-    assert "view-raw" in content, "Machine raw view container must be present"
-    assert "schema-claim-review" in content, "Schema.org ClaimReview LD+JSON must be present"
+    assert "mode-switcher" in html_content, "View mode switcher must be present"
+    assert "btn-mode-human" in html_content, "Human view button must be present"
+    assert "btn-mode-compact" in html_content, "Compact view button must be present"
+    assert "btn-mode-raw" in html_content, "Machine view button must be present"
+    assert "discover-toolbar" in html_content, "Quick discovery toolbar must be present"
+    assert "pill-random" in html_content, "Random surprise pill must be present"
+    assert "discovery-drawer" in html_content, "Interactive discovery drawer must be present"
+    assert "export-stack" in html_content, "Stacked export layout must replace squished grid"
+    assert "view-compact" in html_content, "Compact dense view container must be present"
+    assert "view-raw" in html_content, "Machine raw view container must be present"
+    assert "schema-claim-review" in html_content, "Schema.org ClaimReview LD+JSON must be present"
 
     # Zero-Build Invariant 20: 0 npm packages
-    assert "node_modules" not in content
-    assert "package.json" not in content
-    assert "npm install" not in content
+    assert "node_modules" not in bundle_content
+    assert "package.json" not in bundle_content
+    assert "npm install" not in bundle_content
 
-    # Dynamic API Auto-Discovery & Live Sifter Bridge
-    assert "getApiBaseUrl" in content, "Dynamic API base URL detection must be present"
-    assert "fetchDynamicCorpus" in content, "Dynamic corpus fetcher must be present"
-    assert "checkUrlHashData" in content, "Direct URL hash payload loader must be present"
+    # Dynamic API Auto-Discovery & Live Sifter Bridge (may live in extracted viewer-*.js)
+    assert "getApiBaseUrl" in bundle_content, "Dynamic API base URL detection must be present"
+    assert "fetchDynamicCorpus" in bundle_content, "Dynamic corpus fetcher must be present"
+    assert "checkUrlHashData" in bundle_content, "Direct URL hash payload loader must be present"
 
 
 @pytest.mark.governance
@@ -167,9 +186,8 @@ def test_web_reports_json_schema_completeness(web_dir: Path) -> None:
 
 @pytest.mark.governance
 def test_web_viewer_heuristic_suspicion_safeguards(web_dir: Path) -> None:
-    """Verify viewer.html enforces dimension score capping, template grammar checks, and zero false green tags on high suspicion."""
-    viewer_file = web_dir / "credence.report" / "viewer.html"
-    content = viewer_file.read_text(encoding="utf-8")
+    """Verify viewer enforces dimension score capping, template grammar checks, and zero false green tags on high suspicion."""
+    content = _read_surface_bundle(web_dir, "credence.report/viewer.html", "viewer-*.js")
 
     # Guard against broken executive summary template gap "identified . Readers"
     assert "elevated heuristic suspicion" in content, "Viewer must include descriptive fallback for summary audits"
@@ -208,30 +226,31 @@ def test_web_viewer_css_tab_and_hash_integrity(web_dir: Path) -> None:
 def test_web_viewer_empty_state_and_4_tab_layout(web_dir: Path) -> None:
     """Verify viewer.html renders clean empty state on parameterless load and provides 4 streamlined workspaces."""
     viewer_file = web_dir / "credence.report" / "viewer.html"
-    content = viewer_file.read_text(encoding="utf-8")
+    html_content = viewer_file.read_text(encoding="utf-8")
+    bundle_content = _read_surface_bundle(web_dir, "credence.report/viewer.html", "viewer-*.js")
 
-    # Clean empty state on parameterless load & canonical genesis audit registry
-    assert "renderEmptyState" in content
-    assert "GENESIS_AUDIT_REGISTRY" in content
+    # Clean empty state on parameterless load & zero synthetic genesis audit registry
+    assert "renderEmptyState" in bundle_content
+    assert "GENESIS_AUDIT_REGISTRY" not in bundle_content
 
     # 4-Tab consolidated navigation
-    assert "tab-overview" in content
-    assert "tab-findings" in content
-    assert "tab-publisher" in content
-    assert "tab-crypto" in content
+    assert "tab-overview" in html_content
+    assert "tab-findings" in html_content
+    assert "tab-publisher" in html_content
+    assert "tab-crypto" in html_content
 
     # Sub-view toggle between Cards and In-Context Reader
-    assert "toggleFindingsView" in content
-    assert "findings-cards-view" in content
-    assert "findings-reader-view" in content
-    assert "findings-toggle-cards" in content
-    assert "findings-toggle-reader" in content
+    assert "toggleFindingsView" in bundle_content
+    assert "findings-cards-view" in html_content
+    assert "findings-reader-view" in html_content
+    assert "findings-toggle-cards" in html_content
+    assert "findings-toggle-reader" in html_content
 
     # Share & Export consolidated in Cryptographic Proof & Export tab
-    assert "export-stack" in content
-    assert "copyMarkdownSummary" in content
-    assert "copyJsonAttestation" in content
-    assert "copyBadgeSnippet" in content
+    assert "export-stack" in html_content
+    assert "copyMarkdownSummary" in bundle_content
+    assert "copyJsonAttestation" in bundle_content
+    assert "copyBadgeSnippet" in bundle_content
 
 
 @pytest.mark.governance
@@ -253,10 +272,11 @@ def test_web_workstation_architecture_and_admin_deck(web_dir: Path) -> None:
     found_file = web_dir / "credence.foundation" / "index.html"
     assert found_file.exists()
     found_content = found_file.read_text(encoding="utf-8")
+    found_bundle = _read_surface_bundle(web_dir, "credence.foundation/index.html", "foundation-*.js")
     assert "tab-taxonomies" in found_content
     assert "tab-custody" in found_content
     assert "tab-sandbox" in found_content
-    assert "verifyEd25519Signature" in found_content
+    assert "verifyEd25519Signature" in found_bundle
     assert "v1/spj_ethics.json" in found_content
     assert "info-btn" in found_content
 
@@ -306,12 +326,13 @@ def test_nexus_merit_badge_studio_governance(web_dir: Path) -> None:
     nexus_file = web_dir / "credence.nexus" / "index.html"
     assert nexus_file.exists()
     content = nexus_file.read_text(encoding="utf-8")
+    bundle = _read_surface_bundle(web_dir, "credence.nexus/index.html", "nexus-*.js")
 
     # 8-badge Merit matrix showcase
     assert "merit-showcase-grid" in content
     assert "merit-node-select" in content
-    assert "sprout_node" in content
-    assert "verified_auditor" in content
+    assert "sprout_node" in bundle
+    assert "verified_auditor" in bundle
 
     # Universal Badge Studio 3-Modality Tabs & Panes
     assert "tab-btn-studio-node" in content
@@ -347,8 +368,8 @@ def test_web_foundation_anti_truncation_invariant(web_dir: Path) -> None:
 @pytest.mark.governance
 def test_web_vanilla_js_syntax_integrity(web_dir: Path) -> None:
     """Verify all inline <script> tags in web HTML files are free of JS syntax errors."""
-    import re
-    import subprocess
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary must be available on PATH"
 
     for html_file in web_dir.glob("*/*.html"):
         content = html_file.read_text(encoding="utf-8")
@@ -367,7 +388,7 @@ def test_web_vanilla_js_syntax_integrity(web_dir: Path) -> None:
                 continue
 
             is_module = 'type="module"' in attrs or "type='module'" in attrs
-            cmd = ["node", "--check"]
+            cmd = [node_bin, "--check"]
             if is_module:
                 cmd.extend(["--input-type=module"])
 
@@ -383,7 +404,8 @@ def test_web_vanilla_js_syntax_integrity(web_dir: Path) -> None:
 @pytest.mark.governance
 def test_web_credence_widget_epistemic_integrity(web_dir: Path) -> None:
     """Verify credence-widget.js implements genuine WebCrypto DOM hashing and zero dummy data."""
-    import subprocess
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary must be available on PATH"
 
     widget_file = web_dir / "assets" / "credence-widget.js"
     assert widget_file.exists(), "web/assets/credence-widget.js must exist"
@@ -405,7 +427,7 @@ def test_web_credence_widget_epistemic_integrity(web_dir: Path) -> None:
 
     # 4. Zero npm dependencies & pure ES Module syntax
     res = subprocess.run(
-        ["node", "--check", "--input-type=module"],
+        [node_bin, "--check", "--input-type=module"],
         input=content,
         capture_output=True,
         text=True,
@@ -415,18 +437,31 @@ def test_web_credence_widget_epistemic_integrity(web_dir: Path) -> None:
 
 @pytest.mark.governance
 def test_zero_mock_production_boundary(web_dir: Path) -> None:
-    """Assert zero synthetic mock data, dummy keys, or fallback placeholder arrays exist in production web workstations."""
+    """Assert zero synthetic mock data, dummy keys, or fake RFC tallies exist in production web workstations."""
     banned_tokens = [
+        "GENESIS_AUDIT_REGISTRY",
         "MOCK_NODES",
-        "mock_nodes",
+        "MOCK_PUBLISHER_DATA",
         "MOCK_REPORTS",
-        "mock_reports",
+        "PUBLISHER_DATABASE",
+        "SAMPLE_DATABASE",
         "dummy_key",
-        "fake_key",
         "ed25519:e3b0c44...41a7",
-        "+2.4 pts (Improving)",
-        "synthetic_digest",
+        "fake_key",
+        "mock_nodes",
+        "mock_reports",
         "placeholder_sparkline",
+        "sha256:327d6b2cf627e8ff",
+        "sha256:623c6242ff3e8b6f",
+        "sha256:c55447731e9ed47d",
+        "synthetic_digest",
+        "+2.4 pts (Improving)",
+        "100.0% (13/13)",
+        "92.3% (12/13)",
+        "84.6% (11/13)",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "writeText('0000000000000000",
+        'writeText("0000000000000000',
     ]
     for ext in ["*.js", "*.html"]:
         for file_path in web_dir.rglob(ext):
@@ -462,11 +497,12 @@ def test_workstation_scroll_and_lensing_governance(web_dir: Path) -> None:
     assert "insp-surface-viewer-link" in report_content
     assert "insp-surface-history-link" in report_content
 
-    # Invariant: Search landing prompt must feature case studies and quick publisher/issue shortcuts
+    # Invariant: Search landing prompt must feature dynamic catalog highlights and quick rule/verdict shortcuts
+    report_bundle = _read_surface_bundle(web_dir, "credence.report/index.html", "report-*.js")
     assert "search-landing-prompt" in report_content
-    assert "applyQuickFilter" in report_content
-    assert "reuters.com" in report_content
-    assert "inmaricopa.com" in report_content
+    assert "applyQuickFilter" in report_bundle
+    assert "SPJ-3.1" in report_content
+    assert "renderLandingHighlights" in report_bundle
 
 
 @pytest.mark.governance
@@ -545,9 +581,10 @@ def test_dynamic_category_counts_and_fullheight_table_governance(web_dir: Path) 
     """Verify dynamic category counts computation and full-height sticky table headers."""
     report_index = web_dir / "credence.report" / "index.html"
     report_content = report_index.read_text(encoding="utf-8")
+    report_bundle = _read_surface_bundle(web_dir, "credence.report/index.html", "report-*.js")
 
     # Invariant: Category counts must be computed dynamically, not hardcoded
-    assert "updateCategoryCounts" in report_content
+    assert "updateCategoryCounts" in report_bundle
     assert "chip-cat-clean" in report_content
     assert "chip-cat-violations" in report_content
 
@@ -783,14 +820,584 @@ def test_credence_widget_byte_parity_and_fail_closed_ui_contracts(web_dir: Path)
         "credence/web/assets/credence-widget.js and credence-docs/assets/credence-widget.js must be byte-identical"
     )
 
-    # 3. viewer.html and credence.report/index.html must invoke verifyAuditReport and never 1-arg verifyEd25519Signature(report)
-    for rel in ("credence.report/viewer.html", "credence.report/index.html"):
-        html = (web_dir / rel).read_text(encoding="utf-8")
-        assert "verifyAuditReport(" in html, f"{rel} must invoke window.CredenceWS.verifyAuditReport"
-        assert "verifyEd25519Signature(report)" not in html, (
+    # 3. viewer.html and credence.report/index.html (+ extracted ES modules) must invoke verifyAuditReport
+    surface_bundles = [
+        ("credence.report/viewer.html", _read_surface_bundle(web_dir, "credence.report/viewer.html", "viewer-*.js")),
+        ("credence.report/index.html", _read_surface_bundle(web_dir, "credence.report/index.html", "report-*.js")),
+    ]
+    for rel, bundle in surface_bundles:
+        assert "verifyAuditReport(" in bundle, f"{rel} must invoke window.CredenceWS.verifyAuditReport"
+        assert "verifyEd25519Signature(report)" not in bundle, (
             f"{rel} still contains broken 1-arg verifyEd25519Signature(report) call (P0-6)"
         )
-        assert "CAS Verification Passed" not in html, (
+        assert "CAS Verification Passed" not in bundle, (
             f"{rel} must never print 'CAS Verification Passed' without explicit hash comparison"
         )
-        assert "result.valid === true" in html, f"{rel} must branch strictly on result.valid === true"
+        assert "result.valid === true" in bundle, f"{rel} must branch strictly on result.valid === true"
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_zero_unescaped_innerhtml_report_field_interpolations(web_dir: Path) -> None:
+    """Assert zero unescaped innerHTML template interpolations of dynamic report/API fields across web/."""
+    report_field_re = re.compile(
+        r"\b[A-Za-z_$][\w$]*\??\.(title|byline|quote_or_element|quote|reasoning|url|domain|rule_id|rule_name|classification|category|summary|motivation|alias)\b"
+    )
+    safe_wrapper_re = re.compile(r"\b(escapeHtml|escapeAttr|safeHref|safeHttpUrl|encodeURIComponent|esc)\s*\(")
+    innerhtml_tpl_re = re.compile(r"\.innerHTML\s*\+?=\s*`([^`]*)`", re.DOTALL)
+    interp_re = re.compile(r"\$\{([^}]+)\}")
+
+    target_files = list(web_dir.glob("*/*.html")) + list((web_dir / "assets" / "pages").glob("*.js"))
+    violations: list[str] = []
+
+    for file_path in sorted(target_files):
+        text = file_path.read_text(encoding="utf-8")
+        for match in innerhtml_tpl_re.finditer(text):
+            tpl = match.group(1)
+            base_line = text[: match.start()].count("\n") + 1
+            for expr_match in interp_re.finditer(tpl):
+                expr = expr_match.group(1).strip()
+                if not report_field_re.search(expr):
+                    continue
+                if safe_wrapper_re.search(expr):
+                    continue
+                rel = file_path.relative_to(web_dir.parent)
+                violations.append(f"{rel}:L{base_line} unescaped `${{{expr[:80]}}}`")
+
+    assert not violations, (
+        "Unescaped innerHTML interpolation of untrusted report/API fields detected (wrap with dom-safety.js):\n"
+        + "\n".join(f"  - {v}" for v in violations)
+    )
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_web_pages_es_modules_syntax_and_cross_module_imports(web_dir: Path) -> None:
+    """Verify every ES module under web/assets/pages/*.js passes `node --check` and has zero unresolved imports."""
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary must be available on PATH"
+
+    pages_dir = web_dir / "assets" / "pages"
+    assert pages_dir.is_dir(), "web/assets/pages/ directory must exist"
+    js_files = sorted(pages_dir.glob("*.js"))
+    assert js_files, "Expected extracted ES modules in web/assets/pages/"
+
+    # 1. `node --check` on every page module
+    for js_file in js_files:
+        res = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"node --check failed for {js_file.relative_to(web_dir.parent)}:\n{res.stderr}"
+
+    # 2. Static cross-module export/import resolution scan
+    export_decl_re = re.compile(r"(?m)^\s*export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)")
+    export_brace_re = re.compile(r"export\s*\{([^}]+)\}(?:\s*from\s*['\"]([^'\"]+)['\"])?")
+    export_star_re = re.compile(r"export\s*\*\s*from\s*['\"]([^'\"]+)['\"]")
+    import_named_re = re.compile(r"import\s*\{([^}]+)\}\s*from\s*['\"]([^'\"]+)['\"]")
+
+    exports_cache: dict[Path, set[str]] = {}
+
+    def _collect_exports(mod_path: Path, seen: set[Path] | None = None) -> set[str]:
+        resolved = mod_path.resolve()
+        if resolved in exports_cache:
+            return exports_cache[resolved]
+        active = set() if seen is None else set(seen)
+        if resolved in active or not resolved.is_file():
+            return set()
+        active.add(resolved)
+        src = resolved.read_text(encoding="utf-8")
+        found: set[str] = set(export_decl_re.findall(src))
+        for m in export_brace_re.finditer(src):
+            for raw_item in m.group(1).split(","):
+                item = raw_item.strip()
+                if not item:
+                    continue
+                parts = re.split(r"\s+as\s+", item)
+                found.add(parts[-1].strip())
+        for star_target in export_star_re.findall(src):
+            if star_target.startswith("."):
+                sub = (resolved.parent / star_target.split("?")[0]).resolve()
+                found.update(_collect_exports(sub, active))
+        exports_cache[resolved] = found
+        return found
+
+    unresolved: list[str] = []
+    for js_file in js_files:
+        src = js_file.read_text(encoding="utf-8")
+        rel = js_file.relative_to(web_dir.parent)
+        for m in import_named_re.finditer(src):
+            target_spec = m.group(2).split("?")[0]
+            if not target_spec.startswith("."):
+                continue
+            target_path = (js_file.parent / target_spec).resolve()
+            line_no = src[: m.start()].count("\n") + 1
+            if not target_path.is_file():
+                unresolved.append(f"{rel}:L{line_no} missing module '{target_spec}'")
+                continue
+            exported = _collect_exports(target_path)
+            for raw_item in m.group(1).split(","):
+                item = raw_item.strip()
+                if not item:
+                    continue
+                imported_name = re.split(r"\s+as\s+", item)[0].strip()
+                if imported_name not in exported:
+                    unresolved.append(f"{rel}:L{line_no} imports '{imported_name}' not exported by '{target_spec}'")
+
+    assert not unresolved, "Unresolved cross-module ES imports in web/assets/pages/:\n" + "\n".join(
+        f"  - {u}" for u in unresolved
+    )
+
+
+class _QuietStaticWebHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, web_root: Path, **kwargs):
+        super().__init__(*args, directory=str(web_root), **kwargs)
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        super().end_headers()
+
+    def log_message(self, format, *args):
+        pass
+
+
+class _ReusableLocalServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+@pytest.fixture(scope="module")
+def local_web_server() -> Generator[str, None, None]:
+    """Serve `credence/web/` on an ephemeral localhost port for offline Playwright checks."""
+    web_root = Path(__file__).resolve().parents[2] / "web"
+
+    def _handler(*args, **kwargs):
+        return _QuietStaticWebHandler(*args, web_root=web_root, **kwargs)
+
+    server = _ReusableLocalServer(("127.0.0.1", 0), _handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{port}"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+async def offline_browser_page(local_web_server: str) -> AsyncGenerator[Page, None]:
+    """Launch hermetic headless Chromium blocking all non-localhost network traffic."""
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-setuid-sandbox"],
+        )
+        page = await browser.new_page(viewport={"width": 1280, "height": 800})
+
+        async def _block_external(route):
+            if route.request.url.startswith(local_web_server):
+                await route.continue_()
+            else:
+                await route.abort()
+
+        await page.route("**/*", _block_external)
+        try:
+            yield page
+        finally:
+            await page.close()
+            await browser.close()
+
+
+@pytest.mark.governance
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_playwright_foundation_root_key_and_zero_fake_rfcs(
+    offline_browser_page: Page,
+    local_web_server: str,
+    web_dir: Path,
+) -> None:
+    """Verify credence.foundation loads real root.pub for Copy Key, renders honest seeded RFCs, and blocks XSS."""
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    offline_browser_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+    offline_browser_page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    expected_root_pub = (web_dir / "credence.foundation" / "keys" / "root.pub").read_text(encoding="utf-8").strip()
+    assert len(expected_root_pub) == 64
+
+    # 1. Offline /api/rfcs (503) -> honest seeded RFC fallback, zero 13/13 RATIFIED tallies, real Copy Key
+    await offline_browser_page.route(
+        f"{local_web_server}/api/rfcs*",
+        lambda route: route.fulfill(status=503, content_type="application/json", body='{"error":"offline"}'),
+    )
+    await offline_browser_page.goto(f"{local_web_server}/credence.foundation/index.html", wait_until="networkidle")
+
+    await offline_browser_page.wait_for_function(
+        "() => document.getElementById('btn-copy-root-key')?.dataset.rootPubkey?.length === 64",
+        timeout=10_000,
+    )
+    copied_key = await offline_browser_page.evaluate("() => window.copyRootPublicKey()")
+    assert copied_key == expected_root_pub
+    assert copied_key != "0" * 64
+
+    rfc_text = await offline_browser_page.inner_text("#rfc-registry-tbody")
+    assert "SEEDED · 0 votes" in rfc_text
+    assert "13/13" not in rfc_text
+    assert "12/13" not in rfc_text
+    assert "11/13" not in rfc_text
+    assert "sha256:5e2cb40e095d380f" in rfc_text
+
+    # 2. Live /api/rfcs with XSS payload -> rendered inert with zero console.error / pageerror
+    console_errors.clear()
+    xss_rfcs = [
+        {
+            "rfc_id": "RFC-999",
+            "title": 'Probe <img src=x onerror="window.__xss=1">',
+            "tier": "UNIVERSAL_GENERAL",
+            "target_domain": "XSS_TEST",
+            "stage": "PROPOSED",
+            "motivation": '<img src=x onerror="window.__xss=1">',
+            "catalog_sha256": "sha256:" + "a" * 64,
+            "votes": [],
+        }
+    ]
+    await offline_browser_page.unroute(f"{local_web_server}/api/rfcs*")
+    await offline_browser_page.route(
+        f"{local_web_server}/api/rfcs*",
+        lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(xss_rfcs)),
+    )
+    await offline_browser_page.route(
+        f"{local_web_server}/api/auth/**",
+        lambda route: route.fulfill(status=200, content_type="application/json", body='{"authenticated":false}'),
+    )
+    await offline_browser_page.goto(f"{local_web_server}/credence.foundation/index.html", wait_until="networkidle")
+    await offline_browser_page.wait_for_function(
+        "() => document.getElementById('rfc-registry-tbody')?.textContent.includes('RFC-999')",
+        timeout=10_000,
+    )
+    assert await offline_browser_page.evaluate("() => window.__xss === undefined")
+    assert page_errors == [], f"Unexpected pageerrors in credence.foundation: {page_errors}"
+    assert console_errors == [], f"Unexpected console.error in credence.foundation: {console_errors}"
+
+
+@pytest.mark.governance
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_playwright_nexus_fail_closed_offline_and_null_telemetry(
+    offline_browser_page: Page,
+    local_web_server: str,
+) -> None:
+    """Verify credence.nexus renders fail-closed .ws-empty-card on 503 and handles null telemetry without NaN."""
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    offline_browser_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+    offline_browser_page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    # 1. All mesh/node endpoints return 503 -> fail-closed .ws-empty-card (never synthetic HEALTHY 100%)
+    await offline_browser_page.route(
+        f"{local_web_server}/api/**",
+        lambda route: route.fulfill(status=503, content_type="application/json", body='{"error":"unavailable"}'),
+    )
+    await offline_browser_page.goto(f"{local_web_server}/credence.nexus/index.html", wait_until="networkidle")
+    await offline_browser_page.wait_for_selector("#topology-empty-container .ws-empty-card", timeout=10_000)
+
+    empty_text = await offline_browser_page.inner_text("#topology-empty-container .ws-empty-card")
+    assert "Node telemetry unreachable" in empty_text
+    assert (await offline_browser_page.inner_text("#m-mode")).strip() == "OFFLINE"
+    assert (await offline_browser_page.inner_text("#v-status")).strip() == "UNREACHABLE"
+    lb_text = await offline_browser_page.inner_text("#leaderboard-body")
+    assert "credence-local-anchor" not in lb_text
+    assert "HEALTHY" not in lb_text
+    assert "100.00%" not in lb_text
+
+    # 2. Live measured-or-null payload with nulls and XSS string in alias -> no NaN, no null%, XSS inert
+    console_errors.clear()
+    null_mesh_payload = {
+        "service": "credence",
+        "mode": "STANDALONE",
+        "cluster_topology": {
+            "byzantine_resilience": {"max_byzantine_faults": 0},
+            "epistemic_consensus": {
+                "grounding_quotient": None,
+                "score_delta_stdev": None,
+                "galileo_convergence_pct": None,
+            },
+        },
+        "nodes": [
+            {
+                "node_id": "node_1",
+                "alias": 'anchor-<img src=x onerror="window.__xss=1">',
+                "role": "LOCAL_PRIMARY_ROOT",
+                "status": "HEALTHY",
+                "is_local": True,
+                "quality_score": None,
+                "uptime_pct": None,
+                "memory_mb": None,
+                "grounding_quotient": None,
+            }
+        ],
+        "edges": [],
+        "recent_gossip_stream": [],
+        "seed_federation": {"signature_verified": False},
+    }
+    await offline_browser_page.unroute(f"{local_web_server}/api/**")
+
+    async def _serve_live_nexus_api(route):
+        if "/api/mesh/health" in route.request.url:
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(null_mesh_payload),
+            )
+            return
+        await route.fulfill(status=200, content_type="application/json", body="{}")
+
+    await offline_browser_page.route(f"{local_web_server}/api/**", _serve_live_nexus_api)
+    await offline_browser_page.goto(f"{local_web_server}/credence.nexus/index.html", wait_until="networkidle")
+    await offline_browser_page.wait_for_function(
+        "() => document.getElementById('m-mode')?.textContent.trim() === 'STANDALONE'",
+        timeout=10_000,
+    )
+    lb_live_text = await offline_browser_page.inner_text("#leaderboard-body")
+    assert "Unmeasured" in lb_live_text
+    assert "NaN" not in lb_live_text
+    assert "null%" not in lb_live_text
+    tel_json = await offline_browser_page.inner_text("#telemetry-json")
+    assert '"signature_status": "Unverified"' in tel_json
+    assert await offline_browser_page.evaluate("() => window.__xss === undefined")
+    assert page_errors == [], f"Unexpected pageerrors in credence.nexus: {page_errors}"
+    assert console_errors == [], f"Unexpected console.error in credence.nexus: {console_errors}"
+
+
+@pytest.mark.governance
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_playwright_report_and_viewer_real_catalog_and_xss_defense(
+    offline_browser_page: Page,
+    local_web_server: str,
+    web_dir: Path,
+) -> None:
+    """Verify credence.report and viewer render real reports.json, show empty state on un-audited URL, and neutralize XSS."""
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    offline_browser_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+    offline_browser_page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    real_reports = json.loads((web_dir / "credence.report" / "reports.json").read_text(encoding="utf-8"))["reports"]
+    assert real_reports, "reports.json must contain real audited reports"
+    real_sample = real_reports[0]
+
+    xss_title = 'Attack <img src=x onerror="window.__xss=1">'
+    xss_report = {
+        "id": "https://xss-probe.example/article",
+        "url": "javascript:alert(1)",
+        "title": xss_title,
+        "byline": '<img src=x onerror="window.__xss=1">',
+        "category": "NEWS",
+        "content_sha256": "sha256:" + "b" * 64,
+        "simhash_64": "0x1234567890abcdef",
+        "suspicion_score": 65.0,
+        "suspicion_density": 4.2,
+        "classification": "SUSPICIOUS",
+        "audited_at": "2026-09-01T12:00:00Z",
+        "violations": [
+            {
+                "rule_id": 'SPJ-1.1 <img src=x onerror="window.__xss=1">',
+                "domain": "JOURNALISTIC_ETHICS",
+                "rule_uri": "javascript:alert(1)",
+                "severity": 4,
+                "quote_or_element": 'Quoted <img src=x onerror="window.__xss=1">',
+                "reasoning": 'Reason <img src=x onerror="window.__xss=1">',
+            }
+        ],
+    }
+
+    async def _serve_report_api(route):
+        if "/api/reports" in route.request.url:
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"reports": [xss_report], "total_reports": 1}),
+            )
+            return
+        await route.fulfill(status=200, content_type="application/json", body="{}")
+
+    await offline_browser_page.route(f"{local_web_server}/api/**", _serve_report_api)
+
+    # 1. credence.report/index.html loads real reports.json & renders XSS payload inert
+    await offline_browser_page.goto(f"{local_web_server}/credence.report/index.html", wait_until="networkidle")
+    await offline_browser_page.wait_for_function("() => window._catalogLoaded === true", timeout=10_000)
+
+    # Search for a real audited URL from reports.json -> must render its real title
+    await offline_browser_page.fill("#query", str(real_sample["url"]))
+    await offline_browser_page.click('form button[type="submit"]')
+    await offline_browser_page.wait_for_function(
+        "(expected) => document.body.innerText.includes(expected)",
+        arg=str(real_sample["title"])[:32],
+        timeout=10_000,
+    )
+
+    assert await offline_browser_page.evaluate("() => window.__xss === undefined")
+    js_hrefs_report = await offline_browser_page.evaluate(
+        "() => Array.from(document.querySelectorAll('a[href]')).filter(a => a.getAttribute('href').trim().toLowerCase().startsWith('javascript:')).length"
+    )
+    assert js_hrefs_report == 0, "javascript: href must never be rendered in credence.report/index.html"
+
+    # Un-audited URL search must render an authentic visible empty/un-audited state (.ws-empty-card)
+    await offline_browser_page.fill("#query", "https://definitely-unaudited-domain-12345.example/missing")
+    await offline_browser_page.click('form button[type="submit"]')
+    await offline_browser_page.wait_for_function(
+        "() => Array.from(document.querySelectorAll('#tab-search .ws-empty-card')).some(el => el.offsetParent !== null)",
+        timeout=10_000,
+    )
+    assert await offline_browser_page.evaluate("() => window.__xss === undefined")
+
+    # 2. credence.report/viewer.html renders cleanly with zero XSS execution and zero javascript: hrefs
+    await offline_browser_page.goto(
+        f"{local_web_server}/credence.report/viewer.html?url=https://xss-probe.example/article",
+        wait_until="networkidle",
+    )
+    await offline_browser_page.wait_for_timeout(400)
+    assert await offline_browser_page.evaluate("() => window.__xss === undefined")
+    js_hrefs_viewer = await offline_browser_page.evaluate(
+        "() => Array.from(document.querySelectorAll('a[href]')).filter(a => a.getAttribute('href').trim().toLowerCase().startsWith('javascript:')).length"
+    )
+    assert js_hrefs_viewer == 0, "javascript: href must never be rendered in credence.report/viewer.html"
+
+    assert page_errors == [], f"Unexpected pageerrors in credence.report/viewer: {page_errors}"
+    assert console_errors == [], f"Unexpected console.error in credence.report/viewer: {console_errors}"
+
+
+@pytest.mark.governance
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_playwright_b1_deep_links_and_h1_history_fail_closed(
+    offline_browser_page: Page,
+    local_web_server: str,
+    web_dir: Path,
+) -> None:
+    """Verify B1 viewer/history deep links resolve cleanly (never '#') and H1 history.html fails closed with XSS defense."""
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    offline_browser_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+    offline_browser_page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    real_reports = json.loads((web_dir / "credence.report" / "reports.json").read_text(encoding="utf-8"))["reports"]
+    assert real_reports, "reports.json must contain real audited reports"
+    real_sample = real_reports[0]
+
+    await offline_browser_page.route(
+        f"{local_web_server}/api/**",
+        lambda route: route.fulfill(status=200, content_type="application/json", body="{}"),
+    )
+
+    # 1. B1: credence.report/index.html deep links (Browse cards + Surface Inspector) must NEVER fall back to '#'
+    await offline_browser_page.goto(f"{local_web_server}/credence.report/index.html", wait_until="networkidle")
+    await offline_browser_page.wait_for_function("() => window._catalogLoaded === true", timeout=10_000)
+
+    await offline_browser_page.fill("#query", str(real_sample["url"]))
+    await offline_browser_page.click('form button[type="submit"]')
+    await offline_browser_page.wait_for_function(
+        "() => document.getElementById('insp-surface-viewer-link')?.getAttribute('href')?.startsWith('viewer.html?')",
+        timeout=10_000,
+    )
+
+    viewer_link_href = await offline_browser_page.get_attribute("#insp-surface-viewer-link", "href")
+    history_link_href = await offline_browser_page.get_attribute("#insp-surface-history-link", "href")
+    assert viewer_link_href and viewer_link_href.startswith("viewer.html?"), (
+        f"Expected viewer.html?... href on #insp-surface-viewer-link, got {viewer_link_href!r}"
+    )
+    assert history_link_href and history_link_href.startswith("history.html?"), (
+        f"Expected history.html?... href on #insp-surface-history-link, got {history_link_href!r}"
+    )
+
+    broken_deep_links = await offline_browser_page.evaluate(
+        """() => Array.from(document.querySelectorAll('a[href]'))
+            .filter(a => /viewer|history/i.test(a.textContent || ''))
+            .map(a => ({ text: (a.textContent || '').trim(), href: a.getAttribute('href') }))
+            .filter(item => item.href === '#' || item.href === '')"""
+    )
+    assert broken_deep_links == [], f"B1 regression: Viewer/History links resolved to '#': {broken_deep_links[:5]}"
+
+    # 2. B1: credence.report/viewer.html #header-history-link must resolve to history.html?... (NOT '#')
+    await offline_browser_page.goto(
+        f"{local_web_server}/credence.report/viewer.html?q={real_sample['content_sha256']}",
+        wait_until="networkidle",
+    )
+    await offline_browser_page.wait_for_function(
+        "() => document.getElementById('header-history-link')?.getAttribute('href')?.startsWith('history.html?')",
+        timeout=10_000,
+    )
+    header_hist_href = await offline_browser_page.get_attribute("#header-history-link", "href")
+    assert header_hist_href and header_hist_href.startswith("history.html?"), (
+        f"B1 regression: viewer #header-history-link resolved to {header_hist_href!r}"
+    )
+
+    # 3. H1: credence.report/history.html un-audited URL -> .ws-empty-card, zero fake snapshots/dates/SHAs
+    await offline_browser_page.unroute(f"{local_web_server}/api/**")
+    await offline_browser_page.route(
+        f"{local_web_server}/api/**",
+        lambda route: route.fulfill(status=404, content_type="application/json", body='{"error":"not_found"}'),
+    )
+    await offline_browser_page.goto(
+        f"{local_web_server}/credence.report/history.html?url=https://definitely-unaudited-history-12345.example/missing",
+        wait_until="networkidle",
+    )
+    await offline_browser_page.wait_for_selector("#impactDecompositionList .ws-empty-card", timeout=10_000)
+
+    unaudited_text = await offline_browser_page.inner_text("body")
+    assert "AUDITED SNAPSHOT" not in unaudited_text
+    assert "2026-08-20" not in unaudited_text
+    assert "e3b0c442" not in unaudited_text
+    assert "attested with Ed25519 signature" not in unaudited_text
+    back_to_viewer = await offline_browser_page.get_attribute("#btnBackToViewer", "href")
+    assert back_to_viewer and back_to_viewer.startswith("viewer.html?"), (
+        f"Expected viewer.html?... href on #btnBackToViewer, got {back_to_viewer!r}"
+    )
+
+    # 4. H1: credence.report/history.html live /api/v1/history/* with XSS in captured_at -> rendered inert
+    console_errors.clear()
+    xss_history_payload = {
+        "url": "https://history-xss-probe.example/doc",
+        "title": 'History Probe <img src=x onerror="window.__xss=1">',
+        "total_revisions": 2,
+        "parent_sha256": "sha256:" + "c" * 64,
+        "current_sha256": "sha256:" + "d" * 64,
+        "revisions": [
+            {
+                "captured_at": '2026-09-01"><img src=x onerror="window.__xss=1">',
+                "suspicion_score": 18.0,
+                "content_sha256": "sha256:" + "c" * 64,
+            },
+            {
+                "captured_at": '2026-09-02"><img src=x onerror="window.__xss=1">',
+                "suspicion_score": 44.5,
+                "content_sha256": "sha256:" + "d" * 64,
+            },
+        ],
+    }
+    await offline_browser_page.unroute(f"{local_web_server}/api/**")
+
+    async def _serve_history_api(route):
+        if "/api/v1/history/" in route.request.url:
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(xss_history_payload),
+            )
+            return
+        await route.fulfill(status=200, content_type="application/json", body="{}")
+
+    await offline_browser_page.route(f"{local_web_server}/api/**", _serve_history_api)
+    await offline_browser_page.goto(
+        f"{local_web_server}/credence.report/history.html?url=https://history-xss-probe.example/doc",
+        wait_until="networkidle",
+    )
+    await offline_browser_page.wait_for_function(
+        "() => document.getElementById('timelineNodesContainer')?.textContent.includes('Rev 2')",
+        timeout=10_000,
+    )
+    assert await offline_browser_page.evaluate("() => window.__xss === undefined")
+    js_hrefs_history = await offline_browser_page.evaluate(
+        "() => Array.from(document.querySelectorAll('a[href]')).filter(a => a.getAttribute('href').trim().toLowerCase().startsWith('javascript:')).length"
+    )
+    assert js_hrefs_history == 0
+    cur_sha_text = await offline_browser_page.inner_text("#forensicCurrentSha")
+    assert "e3b0c442" not in cur_sha_text
+    assert page_errors == [], f"Unexpected pageerrors in history.html: {page_errors}"
+    assert console_errors == [], f"Unexpected console.error in history.html: {console_errors}"

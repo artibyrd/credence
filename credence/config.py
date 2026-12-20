@@ -346,6 +346,7 @@ class Settings(BaseSettings):
     CREDENCE_ADMIN_API_KEY: Optional[str] = None
     CREDENCE_ADMIN_EMAILS: str = ""
     CREDENCE_TRUST_LOOPBACK: bool = False
+    CREDENCE_EDGE_ORIGIN_SECRET: Optional[str] = None
     CREDENCE_CF_ACCESS_TEAM_DOMAIN: Optional[str] = None
     CREDENCE_CF_ACCESS_AUD: Optional[str] = None
     CREDENCE_OAUTH_GOOGLE_CLIENT_ID: Optional[str] = None

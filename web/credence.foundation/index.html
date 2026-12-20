@@ -26,7 +26,7 @@
 <body>
   <!-- Unified Ecosystem Navigation Bar -->
   <nav class="credence-nav">
-    <a href="https://credence.run" class="brand"><img src="/assets/logo.svg" alt="Credence Shield" class="brand-logo"> Credence <span class="badge">v2.30.1</span></a>
+    <a href="https://credence.run" class="brand"><img src="/assets/logo.svg" alt="Credence Shield" class="brand-logo"> Credence <span class="badge">v2.31.0</span></a>
     <ul class="nav-links">
       <li><a href="https://credence.run">Home</a></li>
       <li><a href="https://docs.credence.run">Docs</a></li>
@@ -762,7 +762,7 @@
               <div style="background:var(--bg-code); padding:1rem; border-radius:6px; border:1px solid var(--border); margin-bottom:1rem;">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
                   <span style="font-size:0.8rem; color:var(--text-dim); text-transform:uppercase;">Network Root Public Key (root.pub)</span>
-                  <button class="btn-secondary" style="padding:0.25rem 0.6rem; font-size:0.75rem;" onclick="navigator.clipboard.writeText('9580dc91601992b33e3fd76718fcf94a69c76bf233b634221a9ae2ee59974cd0'); window.CredenceWS.showToast('Copied root public key!', 'success');">📋 Copy Key</button>
+                  <button type="button" id="btn-copy-root-key" class="btn-secondary" style="padding:0.25rem 0.6rem; font-size:0.75rem;" onclick="window.copyRootPublicKey()">📋 Copy Key</button>
                 </div>
                 <code id="root-pub-display" style="display:block; color:var(--accent-green); font-family:var(--font-mono); font-size:0.9rem; word-break:break-all; margin-bottom:0.35rem;">9580dc91601992b33e3fd76718fcf94a69c76bf233b634221a9ae2ee59974cd0</code>
                 <code style="display:block; color:var(--text-dim); font-family:var(--font-mono); font-size:0.8rem; word-break:break-all;">curl -fsSL https://keys.credence.foundation/root.pub</code>
@@ -807,17 +807,17 @@
 
               <div class="form-group">
                 <label class="form-label" for="verify-payload">RFC 8785 Canonical JSON Payload</label>
-                <textarea id="verify-payload" class="form-input" rows="4" style="font-family:var(--font-mono); font-size:0.85rem;" placeholder='{"classification":"CLEAN","content_sha256":"0000000000000000000000000000000000000000000000000000000000000000","suspicion_score":0.0}'></textarea>
+                <textarea id="verify-payload" class="form-input" rows="4" style="font-family:var(--font-mono); font-size:0.85rem;" placeholder='{"classification":"CLEAN","content_sha256":"sha256:<64-hex-digest>","suspicion_score":0.0}'></textarea>
               </div>
 
               <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap:1rem; margin-bottom:1.25rem;">
                 <div class="form-group">
                   <label class="form-label" for="verify-pubkey">Signer Ed25519 Public Key (Hex)</label>
-                  <input type="text" id="verify-pubkey" class="form-input" placeholder="e.g. 0000000000000000000000000000000000000000000000000000000000000000">
+                  <input type="text" id="verify-pubkey" class="form-input" placeholder="64-character lowercase hex Ed25519 public key">
                 </div>
                 <div class="form-group">
                   <label class="form-label" for="verify-sig">Ed25519 Signature (Hex)</label>
-                  <input type="text" id="verify-sig" class="form-input" placeholder="e.g. 1111111111111111111111111111111111111111111111111111111111111111">
+                  <input type="text" id="verify-sig" class="form-input" placeholder="128-character lowercase hex Ed25519 signature">
                 </div>
               </div>
 
@@ -878,9 +878,12 @@
                 </div>
               </div>
 
-              <!-- Ratified Standards RFC Table -->
-              <div style="display:flex; justify-content:space-between; align-items:center; margin:1.5rem 0 0.75rem 0;">
-                <h3 style="font-size:1rem; color:#fff; margin:0;">📜 Active &amp; Ratified RFC Standards Registry</h3>
+              <!-- Standards RFC Table (Live /api/rfcs with Honest Seeded Fallback) -->
+              <div style="display:flex; justify-content:space-between; align-items:center; margin:1.5rem 0 0.75rem 0; flex-wrap:wrap; gap:0.5rem;">
+                <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap;">
+                  <h3 style="font-size:1rem; color:#fff; margin:0;">📜 Active &amp; Seeded RFC Standards Registry</h3>
+                  <span id="rfc-registry-status" class="badge" style="font-size:0.7rem; background:rgba(56, 189, 248, 0.12); color:var(--accent-cyan); border:1px solid rgba(56, 189, 248, 0.3);">Seeded Registry</span>
+                </div>
                 <a href="https://docs.credence.run/cookbooks/defining-and-adopting-custom-standards" target="_blank" class="btn-secondary" style="font-size:0.75rem; padding:0.25rem 0.65rem; text-decoration:none;">📖 Standards Authoring Handbook ↗</a>
               </div>
               <div class="ws-table-container">
@@ -891,43 +894,43 @@
                       <th style="width:140px;">Tier</th>
                       <th style="width:160px;">Domain</th>
                       <th style="width:120px;">Stage</th>
-                      <th style="width:140px;">Quorum / Votes</th>
-                      <th style="width:130px;">CAS Hash</th>
+                      <th style="width:150px;">Quorum / Votes</th>
+                      <th style="min-width:220px;">CAS Hash</th>
                     </tr>
                   </thead>
-                  <tbody>
+                  <tbody id="rfc-registry-tbody">
                     <tr>
                       <td class="wrap-cell">
-                        <strong style="color:#fff;">RFC-001: Core SPJ Journalistic Ethics Standard</strong>
-                        <div style="font-size:0.75rem; color:var(--text-dim);">Foundational 13-rule journalistic integrity framework</div>
+                        <strong style="color:#fff;">RFC-001: Society of Professional Journalists Code of Ethics</strong>
+                        <div style="font-size:0.75rem; color:var(--text-dim);">Foundational universal baseline for journalistic truth, harm minimization, and independence.</div>
                       </td>
                       <td><span style="color:#38bdf8; font-size:0.78rem; font-weight:600;">Universal General</span></td>
                       <td><code>JOURNALISTIC_ETHICS</code></td>
-                      <td><span class="badge" style="background:rgba(74, 222, 128, 0.15); color:var(--accent-green); border:1px solid var(--accent-green); font-size:0.72rem;">RATIFIED</span></td>
-                      <td style="font-family:var(--font-mono); font-weight:700; color:var(--accent-green);">100.0% (13/13)</td>
-                      <td><code style="font-size:0.75rem; color:var(--accent-cyan);">sha256:c55447731e9ed47d</code></td>
+                      <td><span class="badge" style="background:rgba(56, 189, 248, 0.12); color:var(--accent-cyan); border:1px solid rgba(56, 189, 248, 0.35); font-size:0.72rem;">SEEDED</span></td>
+                      <td style="font-family:var(--font-mono); font-weight:600; color:var(--text-muted);">SEEDED · 0 votes</td>
+                      <td><code style="font-size:0.72rem; color:var(--accent-cyan); word-break:break-all;">sha256:5e2cb40e095d380ffa781510cf30b15a123cc3a85d1e5875ab6bb8ffbfe3774d</code></td>
                     </tr>
                     <tr>
                       <td class="wrap-cell">
-                        <strong style="color:#fff;">RFC-002: IEP Logical Fallacy Catalog</strong>
-                        <div style="font-size:0.75rem; color:var(--text-dim);">15 formal fallacy definitions and evidentiary rules</div>
+                        <strong style="color:#fff;">RFC-002: Internet Encyclopedia of Philosophy Fallacy Catalog</strong>
+                        <div style="font-size:0.75rem; color:var(--text-dim);">Universal standard for detecting formal and informal rhetorical distortions.</div>
                       </td>
                       <td><span style="color:#38bdf8; font-size:0.78rem; font-weight:600;">Universal General</span></td>
                       <td><code>LOGICAL_FALLACY</code></td>
-                      <td><span class="badge" style="background:rgba(74, 222, 128, 0.15); color:var(--accent-green); border:1px solid var(--accent-green); font-size:0.72rem;">RATIFIED</span></td>
-                      <td style="font-family:var(--font-mono); font-weight:700; color:var(--accent-green);">92.3% (12/13)</td>
-                      <td><code style="font-size:0.75rem; color:var(--accent-cyan);">sha256:623c6242ff3e8b6f</code></td>
+                      <td><span class="badge" style="background:rgba(56, 189, 248, 0.12); color:var(--accent-cyan); border:1px solid rgba(56, 189, 248, 0.35); font-size:0.72rem;">SEEDED</span></td>
+                      <td style="font-family:var(--font-mono); font-weight:600; color:var(--text-muted);">SEEDED · 0 votes</td>
+                      <td><code style="font-size:0.72rem; color:var(--accent-cyan); word-break:break-all;">sha256:2f5cd002a3927c3650c70eb48f1fef59a39fe8b9cf983ad586f1b5511e3bc3f6</code></td>
                     </tr>
                     <tr>
                       <td class="wrap-cell">
-                        <strong style="color:#fff;">RFC-003: Deceptive Patterns &amp; Camouflage Registry</strong>
-                        <div style="font-size:0.75rem; color:var(--text-dim);">Consumer protection rules for visual and advertorial camouflage</div>
+                        <strong style="color:#fff;">RFC-003: Deceptive Pattern and Camouflage Registry</strong>
+                        <div style="font-size:0.75rem; color:var(--text-dim);">Universal standard for identifying advertorial camouflage and deceptive visual layouts.</div>
                       </td>
                       <td><span style="color:#38bdf8; font-size:0.78rem; font-weight:600;">Universal General</span></td>
                       <td><code>DECEPTIVE_PATTERN</code></td>
-                      <td><span class="badge" style="background:rgba(74, 222, 128, 0.15); color:var(--accent-green); border:1px solid var(--accent-green); font-size:0.72rem;">RATIFIED</span></td>
-                      <td style="font-family:var(--font-mono); font-weight:700; color:var(--accent-green);">84.6% (11/13)</td>
-                      <td><code style="font-size:0.75rem; color:var(--accent-cyan);">sha256:327d6b2cf627e8ff</code></td>
+                      <td><span class="badge" style="background:rgba(56, 189, 248, 0.12); color:var(--accent-cyan); border:1px solid rgba(56, 189, 248, 0.35); font-size:0.72rem;">SEEDED</span></td>
+                      <td style="font-family:var(--font-mono); font-weight:600; color:var(--text-muted);">SEEDED · 0 votes</td>
+                      <td><code style="font-size:0.72rem; color:var(--accent-cyan); word-break:break-all;">sha256:e9070fa4b333ef56511532a0bf2482f3f1cebb861fd820b0ecd8c3215d3d9685</code></td>
                     </tr>
                   </tbody>
                 </table>
@@ -1010,134 +1013,6 @@
     </div>
   </div>
 
-  <script>
-    const SAMPLE_STANDARDS = {
-      financial: `catalog_id: "financial_integrity"
-domain: "FINANCIAL_DISCLOSURES"
-name: "Financial Disclosure Integrity Standard"
-version: "1.0.0"
-description: "Rules auditing corporate earnings calls and financial disclosures."
-clusters:
-  - cluster_id: "NON_GAAP"
-    name: "Non-GAAP Disclosures"
-    description: "Evaluates adjusted non-GAAP metrics."
-    rules:
-      - rule_id: "FIN-1.1"
-        name: "Missing GAAP Reconciliation"
-        severity: 4
-        description: "Promoting non-GAAP metrics without providing required GAAP reconciliation table."
-        detection_signals:
-          - "Presentation of adjusted EBITDA with no reconciliation to net income."
-          - "Exclusion of standard operating cash expenses from performance metrics."
-        evidence_guidelines: "Must quote the non-GAAP metric and cite the absence of GAAP reconciliation."`,
-      clinical: `catalog_id: "clinical_trials"
-domain: "CLINICAL_MEDICINE"
-name: "Clinical Trial Disclosure Standard"
-version: "1.0.0"
-description: "Rules auditing medical and pharmaceutical claims."
-clusters:
-  - cluster_id: "EVIDENCE"
-    name: "Evidence Level"
-    description: "Evaluates empirical basis of medical assertions."
-    rules:
-      - rule_id: "MED-1.1"
-        name: "Unsubstantiated Clinical Efficacy"
-        severity: 4
-        description: "Asserting clinical cure without citing peer-reviewed Phase III trial data."
-        detection_signals:
-          - "Claims of revolutionary clinical cure lacking peer-reviewed journal citation."
-          - "Use of anecdotal testimonials in place of double-blind trial results."
-        evidence_guidelines: "Must quote the specific unproven clinical claim verbatim."`
-    };
-
-    window.loadSampleStandardYaml = function(type) {
-      const input = document.getElementById('sandbox-yaml-input');
-      if (input && SAMPLE_STANDARDS[type]) {
-        input.value = SAMPLE_STANDARDS[type];
-        window.CredenceWS.showToast(`Loaded ${type} standard YAML`, 'success');
-      }
-    };
-
-    window.validateCandidateYaml = async function() {
-      const yaml = document.getElementById('sandbox-yaml-input').value.trim();
-      const resEl = document.getElementById('sandbox-validation-result');
-      if (!yaml) {
-        window.CredenceWS.showToast('Please provide YAML catalog content', 'error');
-        return;
-      }
-
-      resEl.innerHTML = '<span style="color:var(--accent-cyan);">⏳ Validating AST schema</span>';
-
-      try {
-        const resp = await fetch('/api/rfcs/validate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ yaml: yaml })
-        });
-        if (resp.ok) {
-          const data = await resp.json();
-          if (data.valid) {
-            resEl.innerHTML = `<span style="color:var(--accent-green);">✅ AST SCHEMA VALID (${data.rules_count} rules &bull; ${data.catalog_hash?.slice(0, 16)})</span>`;
-            window.CredenceWS.showToast('Catalog passed schema validation', 'success');
-            return;
-          } else {
-            resEl.innerHTML = `<span style="color:var(--accent-rose);">❌ VALIDATION FAILED: ${data.errors?.join(', ')}</span>`;
-            window.CredenceWS.showToast('Catalog validation failed', 'error');
-            return;
-          }
-        }
-      } catch (e) {
-        // Client-side quick check
-      }
-
-      // Basic client-side linting fallback
-      const hasDomain = yaml.includes('domain:');
-      const hasClusters = yaml.includes('clusters:');
-      const hasRules = yaml.includes('rules:');
-      if (hasDomain && hasClusters && hasRules) {
-        resEl.innerHTML = '<span style="color:var(--accent-green);">✅ AST SCHEMA VALID (Client Linter)</span>';
-        window.CredenceWS.showToast('Catalog passed basic AST checks', 'success');
-      } else {
-        resEl.innerHTML = '<span style="color:var(--accent-rose);">❌ INVALID: Missing required domain, clusters, or rules</span>';
-        window.CredenceWS.showToast('Catalog validation failed', 'error');
-      }
-    };
-
-    window.benchmarkCandidateYaml = async function() {
-      const yaml = document.getElementById('sandbox-yaml-input').value.trim();
-      const resEl = document.getElementById('sandbox-validation-result');
-      if (!yaml) {
-        window.CredenceWS.showToast('Please provide YAML catalog content', 'error');
-        return;
-      }
-
-      resEl.innerHTML = '<span style="color:var(--accent-cyan);">⏳ Running Synthetic Gauntlet &amp; Golden Baseline Defense</span>';
-
-      try {
-        const resp = await fetch('/api/rfcs/benchmark', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ yaml: yaml, fixtures: [] })
-        });
-        if (resp.ok) {
-          const rep = await resp.json();
-          const color = rep.passed_gate ? 'var(--accent-green)' : 'var(--accent-rose)';
-          const icon = rep.passed_gate ? '✅' : '❌';
-          resEl.innerHTML = `<span style="color:${color};">${icon} GAUNTLET: F₁=${rep.f1_score?.toFixed(2)} | Golden FPR=${(rep.golden_baseline_fpr * 100).toFixed(1)}% | G=${rep.grounding_quotient?.toFixed(2)}</span>`;
-          window.CredenceWS.showToast(rep.passed_gate ? 'Standard passed synthetic gauntlet' : 'Standard failed gauntlet thresholds', rep.passed_gate ? 'success' : 'error');
-          return;
-        }
-      } catch (e) {
-        resEl.innerHTML = `<span style="color:var(--accent-rose);">❌ Benchmark daemon unreachable (${e.message})</span>`;
-        window.CredenceWS.showToast('Benchmark daemon connection failed', 'error');
-        return;
-      }
-
-      resEl.innerHTML = '<span style="color:var(--accent-rose);">❌ Benchmark execution failed</span>';
-      window.CredenceWS.showToast('Benchmark evaluation failed', 'error');
-    };
-  </script>
-
         <!-- Universal 4-Pillar Footer (Strict 4 Pillars, 4 Links Each) -->
   <footer class="credence-footer">
     <div class="footer-container">
@@ -1185,64 +1060,6 @@ clusters:
     </div>
   </footer>
 
-  <script type="module">
-    import { initWorkstation, verifyEd25519Signature, showToast } from '../assets/credence-workstation.js';
-
-    function handleFoundationRouting() {
-      const hash = (window.location.hash || '').replace(/^#/, '').trim();
-      const tabMap = {
-        taxonomies: 'taxonomies',
-        custody: 'custody',
-        sandbox: 'sandbox',
-        governance: 'governance',
-        invariants: 'governance',
-        charter: 'governance',
-      };
-      if (hash && tabMap[hash] && window.CredenceWS && window.CredenceWS.switchTab) {
-        window.CredenceWS.switchTab(tabMap[hash]);
-      }
-    }
-
-    window.addEventListener('DOMContentLoaded', () => {
-      initWorkstation({ defaultTab: 'taxonomies' });
-      handleFoundationRouting();
-      window.addEventListener('hashchange', handleFoundationRouting);
-    });
-
-    window.copyRuleId = function(ruleId) {
-      navigator.clipboard.writeText(ruleId);
-      showToast(`Copied Rule ID: ${ruleId}`, 'success');
-    };
-
-    window.loadSampleCryptoEnvelope = function() {
-      document.getElementById('verify-payload').value = '{"classification":"CLEAN","content_sha256":"sha256:a3f589c1d2e3f4a5b6c7d8e9f0123456789abcdef0123456789abcdef0123456","protocol":"CREDENCE-RFC8785-ED25519-v1","signer":"credence-anchor-alpha","suspicion_score":0.0,"timestamp":"2026-08-20T12:00:00Z"}';
-      document.getElementById('verify-pubkey').value = 'dbb8c894e081133f1f558bc08b9319d949c1802c9bd7e447594dafbd415f3f0b';
-      document.getElementById('verify-sig').value = '9fa36be89b58138593512879df1b27c2241b311d043d9c978f72973f42618e9ad71df8eaabd8d15bd86a629419a0d373599200c75bbd23a1462944554abd1009';
-      showToast('Loaded verified RFC 8785 Ed25519 attestation', 'success');
-    };
-
-    window.verifyClientSignature = async function() {
-      const payload = document.getElementById('verify-payload').value.trim();
-      const pubkey = document.getElementById('verify-pubkey').value.trim();
-      const sig = document.getElementById('verify-sig').value.trim();
-      const resultEl = document.getElementById('verify-result');
-
-      if (!payload || !pubkey || !sig) {
-        showToast('Please fill in payload, public key, and signature fields', 'error');
-        return;
-      }
-
-      resultEl.innerHTML = '<span style="color:var(--accent-cyan);">⏳ Verifying WebCrypto signature</span>';
-      const result = await verifyEd25519Signature(payload, sig, pubkey);
-
-      if (result.valid) {
-        resultEl.innerHTML = '<span style="color:var(--accent-green); font-weight:bold;">✅ VALID SIGNATURE (Ed25519 Verified)</span>';
-        showToast('Signature successfully verified via WebCrypto', 'success');
-      } else {
-        resultEl.innerHTML = `<span style="color:var(--accent-rose); font-weight:bold;">❌ INVALID SIGNATURE: ${result.error || 'Verification Failed'}</span>`;
-        showToast('Signature verification failed', 'error');
-      }
-    };
-  </script>
+  <script type="module" src="/assets/pages/foundation-init.js?v=2.31.0"></script>
 </body>
 </html>

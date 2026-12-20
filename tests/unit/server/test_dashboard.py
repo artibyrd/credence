@@ -105,7 +105,11 @@ async def test_calculate_mesh_stats_aggregations() -> None:
         await session.refresh(audit2)
         await session.refresh(audit3)
 
-        # Seed violation record
+        # Before seeding any citations/violations, avg_grounding_quotient must be None (measured-or-null)
+        pre_viol_stats = await compute_mesh_stats(session)
+        assert pre_viol_stats["my_node"]["avg_grounding_quotient"] is None
+
+        # Seed grounded violation record
         viol = Violation(
             audit_id=audit2.id,
             rule_id="SPJ-1.1",
@@ -120,7 +124,7 @@ async def test_calculate_mesh_stats_aggregations() -> None:
         session.add(viol)
         await session.commit()
 
-        # Execute aggregation
+        # Execute aggregation (now 1/1 grounded violation -> 1.00)
         stats = await compute_mesh_stats(session)
 
         assert stats["service"] == "credence"
@@ -224,33 +228,38 @@ def test_dashboard_web_asset_integrity() -> None:
 
 @pytest.mark.asyncio
 async def test_calculate_network_mesh_health_topology() -> None:
-    """Test compute_network_mesh_health computes dynamic N-node topology and Byzantine metrics."""
+    """Test compute_network_mesh_health computes dynamic N-node topology, Byzantine metrics, and measured-or-null telemetry."""
+    from credence import __version__
     from credence.db import get_async_session
     from credence.mesh.stats import compute_network_mesh_health
     from credence.models import PeerMetric
 
-    # 1. Standalone mode (0 peers in database)
+    # 1. Standalone mode (0 peers, no DB session -> unmeasured consensus metrics must be None)
     health = await compute_network_mesh_health(None)
 
     assert health["service"] == "credence"
+    assert health["version"] == __version__
     assert "cluster_topology" in health
     assert health["mode"] == "STANDALONE"
     assert health["active_peers_count"] == 0
     assert len(health["nodes"]) == 1
     assert health["nodes"][0]["is_local"] is True
+    assert health["nodes"][0]["uptime_pct"] is None
 
     topo = health["cluster_topology"]
     assert topo["byzantine_resilience"]["formula"] == "N >= 3f + 1"
     assert topo["byzantine_resilience"]["max_byzantine_faults"] == 0
-    assert topo["epistemic_consensus"]["grounding_quotient"] == 1.00
+    assert topo["epistemic_consensus"]["grounding_quotient"] is None
+    assert topo["epistemic_consensus"]["score_delta_stdev"] is None
+    assert topo["epistemic_consensus"]["galileo_convergence_pct"] is None
 
-    # 2. Dynamic Peering mode (insert peers into session)
+    # 2. Dynamic Peering mode (insert peers into session: mix of unmeasured and heartbeat-measured peers)
     async with get_async_session() as session:
         import uuid
 
         inserted_peers = []
         # Insert 3 peer records with unique keys (total N = 4, f = 1)
-        for _ in range(3):
+        for idx in range(3):
             uid = uuid.uuid4().hex
 
             peer = PeerMetric(
@@ -260,6 +269,10 @@ async def test_calculate_network_mesh_health_topology() -> None:
                 quality_score=0.98,
                 average_latency_ms=25.0,
                 traffic_class="STANDARD",
+                total_heartbeats_sent=10 if idx == 0 else 0,
+                successful_heartbeats=9 if idx == 0 else 0,
+                grounded_citations_count=4 if idx == 0 else 0,
+                total_citations_count=5 if idx == 0 else 0,
             )
             session.add(peer)
             inserted_peers.append(peer)
@@ -271,6 +284,10 @@ async def test_calculate_network_mesh_health_topology() -> None:
             assert peered_health["active_peers_count"] >= 3
             assert len(peered_health["nodes"]) >= 4
             assert peered_health["cluster_topology"]["byzantine_resilience"]["max_byzantine_faults"] >= 1
+            remote_nodes = [n for n in peered_health["nodes"] if not n["is_local"]]
+            assert any(n["uptime_pct"] == 90.0 and n["grounding_quotient"] == 0.8 for n in remote_nodes)
+            assert any(n["uptime_pct"] is None and n["memory_mb"] is None for n in remote_nodes)
+            assert peered_health["cluster_topology"]["epistemic_consensus"]["grounding_quotient"] is not None
         finally:
             for p in inserted_peers:
                 await session.delete(p)

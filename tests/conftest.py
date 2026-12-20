@@ -41,15 +41,18 @@ _AMBIENT_LLM_SETTINGS_ATTRS = (
 )
 
 
+_AMBIENT_SECURITY_VARS = ("CREDENCE_EDGE_ORIGIN_SECRET",)
+
+
 @pytest.fixture(autouse=True)
 def auto_hermetic_unit_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Scrub ambient LLM env vars and pre-loaded settings singleton fields during unit tests ($0.00, offline)."""
     if request.node.get_closest_marker("unit") is not None:
         from credence.config import settings
 
-        for var in _AMBIENT_LLM_KEY_VARS:
+        for var in (*_AMBIENT_LLM_KEY_VARS, *_AMBIENT_SECURITY_VARS):
             monkeypatch.delenv(var, raising=False)
-        for attr in _AMBIENT_LLM_SETTINGS_ATTRS:
+        for attr in (*_AMBIENT_LLM_SETTINGS_ATTRS, *_AMBIENT_SECURITY_VARS):
             monkeypatch.setattr(settings, attr, None)
 
 

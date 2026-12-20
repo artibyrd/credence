@@ -969,3 +969,161 @@ async def test_n9_unaudited_attestation_badge_never_renders_verified() -> None:
     assert "Credence Unaudited" in mcp_res["svg"]
     assert "Credence Verified" not in mcp_res["svg"]
     assert 'status="UNAUDITED"' in mcp_res["component_html"]
+
+
+@pytest.mark.asyncio
+async def test_n3_dual_ingress_edge_auth_for_http_and_mempool_enqueue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N3 Option A: End-to-end dual-ingress rate limiting across HTTP and public mempool enqueue."""
+    secret = "n3-integration-edge-secret-999"
+    reset_rate_limiters()
+    reset_public_enqueue_rate_limit()
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
+    monkeypatch.setattr(settings, "CREDENCE_EDGE_ORIGIN_SECRET", secret)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Valid X-Credence-Edge-Auth + CF-Connecting-IP isolates distinct users behind shared Cloudflare PoP IP
+        for i in range(PUBLIC_ENQUEUE_LIMIT_PER_MIN):
+            res_a = await client.post(
+                "/api/queue/enqueue",
+                headers={
+                    "X-Credence-Edge-Auth": secret,
+                    "CF-Connecting-IP": "203.0.113.10",
+                    "X-Forwarded-For": "203.0.113.10, 172.70.1.5",
+                },
+                json={
+                    "url": f"text://n3-user-a-{i}",
+                    "normalized_text": f"Cloudflare user A payload #{i}.",
+                },
+            )
+            assert res_a.status_code == 200, f"Unexpected status for user A #{i}: {res_a.text}"
+
+        res_a_overflow = await client.post(
+            "/api/queue/enqueue",
+            headers={
+                "X-Credence-Edge-Auth": secret,
+                "CF-Connecting-IP": "203.0.113.10",
+                "X-Forwarded-For": "203.0.113.10, 172.70.1.5",
+            },
+            json={
+                "url": "text://n3-user-a-overflow",
+                "normalized_text": "Cloudflare user A overflow payload.",
+            },
+        )
+        assert res_a_overflow.status_code == 429
+
+        # User B behind the EXACT SAME Cloudflare PoP IP 172.70.1.5 gets an independent enqueue bucket -> 200
+        res_b = await client.post(
+            "/api/queue/enqueue",
+            headers={
+                "X-Credence-Edge-Auth": secret,
+                "CF-Connecting-IP": "203.0.113.20",
+                "X-Forwarded-For": "203.0.113.20, 172.70.1.5",
+            },
+            json={
+                "url": "text://n3-user-b-0",
+                "normalized_text": "Cloudflare user B payload behind same PoP.",
+            },
+        )
+        assert res_b.status_code == 200
+
+        # 2. Missing/wrong X-Credence-Edge-Auth + forged CF-Connecting-IP + forged leftmost XFF -> hits 429
+        reset_public_enqueue_rate_limit()
+        reset_rate_limiters()
+        for i in range(PUBLIC_ENQUEUE_LIMIT_PER_MIN):
+            headers = {
+                "CF-Connecting-IP": f"203.0.113.{100 + i}",
+                "X-Forwarded-For": f"10.0.0.{i + 1}, 198.51.100.99",
+            }
+            if i % 2 == 1:
+                headers["X-Credence-Edge-Auth"] = "wrong-edge-secret"
+            res_forged = await client.post(
+                "/api/queue/enqueue",
+                headers=headers,
+                json={
+                    "url": f"text://n3-forged-{i}",
+                    "normalized_text": f"Forged direct ingress payload #{i}.",
+                },
+            )
+            assert res_forged.status_code == 200
+
+        res_forged_31 = await client.post(
+            "/api/queue/enqueue",
+            headers={
+                "X-Credence-Edge-Auth": "wrong-edge-secret",
+                "CF-Connecting-IP": "203.0.113.250",
+                "X-Forwarded-For": "10.0.0.250, 198.51.100.99",
+            },
+            json={
+                "url": "text://n3-forged-overflow",
+                "normalized_text": "Forged overflow payload.",
+            },
+        )
+        assert res_forged_31.status_code == 429
+
+        # 3. Valid X-Credence-Edge-Auth + malformed CF-Connecting-IP falls back fail-closed to rightmost GFE hop
+        reset_public_enqueue_rate_limit()
+        reset_rate_limiters()
+        for i in range(PUBLIC_ENQUEUE_LIMIT_PER_MIN):
+            res_bad_cf = await client.post(
+                "/api/queue/enqueue",
+                headers={
+                    "X-Credence-Edge-Auth": secret,
+                    "CF-Connecting-IP": f"malformed-ip-{i}",
+                    "X-Forwarded-For": f"10.9.0.{i + 1}, 198.51.100.77",
+                },
+                json={
+                    "url": f"text://n3-bad-cf-{i}",
+                    "normalized_text": f"Malformed CF-Connecting-IP payload #{i}.",
+                },
+            )
+            assert res_bad_cf.status_code == 200
+
+        res_bad_cf_31 = await client.post(
+            "/api/queue/enqueue",
+            headers={
+                "X-Credence-Edge-Auth": secret,
+                "CF-Connecting-IP": "not-an-ip-overflow",
+                "X-Forwarded-For": "10.9.0.250, 198.51.100.77",
+            },
+            json={
+                "url": "text://n3-bad-cf-overflow",
+                "normalized_text": "Malformed CF-Connecting-IP overflow.",
+            },
+        )
+        assert res_bad_cf_31.status_code == 429
+
+        # 4. Unconfigured CREDENCE_EDGE_ORIGIN_SECRET fails closed (ignores CF-Connecting-IP completely)
+        reset_public_enqueue_rate_limit()
+        reset_rate_limiters()
+        monkeypatch.setattr(settings, "CREDENCE_EDGE_ORIGIN_SECRET", None)
+        for i in range(PUBLIC_ENQUEUE_LIMIT_PER_MIN):
+            res_unset = await client.post(
+                "/api/queue/enqueue",
+                headers={
+                    "X-Credence-Edge-Auth": secret,
+                    "CF-Connecting-IP": f"203.0.113.{1 + i}",
+                    "X-Forwarded-For": f"10.8.0.{i + 1}, 198.51.100.88",
+                },
+                json={
+                    "url": f"text://n3-unset-{i}",
+                    "normalized_text": f"Unset secret payload #{i}.",
+                },
+            )
+            assert res_unset.status_code == 200
+
+        res_unset_31 = await client.post(
+            "/api/queue/enqueue",
+            headers={
+                "X-Credence-Edge-Auth": secret,
+                "CF-Connecting-IP": "203.0.113.251",
+                "X-Forwarded-For": "10.8.0.251, 198.51.100.88",
+            },
+            json={
+                "url": "text://n3-unset-overflow",
+                "normalized_text": "Unset secret overflow.",
+            },
+        )
+        assert res_unset_31.status_code == 429

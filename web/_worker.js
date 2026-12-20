@@ -4,6 +4,20 @@
  * and Dev Subdomains (dev.credence.run, dev.admin.credence.run, dev.credence.nexus, dev.credence.foundation, dev.credence.report)
  */
 
+function buildProxyHeaders(requestHeaders, targetHost, env, sendEdgeSecret) {
+  const headers = new Headers(requestHeaders);
+  headers.set('Host', targetHost);
+  headers.delete('X-Credence-Edge-Auth');
+  const edgeSecret =
+    env && typeof env.CREDENCE_EDGE_ORIGIN_SECRET === 'string'
+      ? env.CREDENCE_EDGE_ORIGIN_SECRET.trim()
+      : '';
+  if (sendEdgeSecret && edgeSecret) {
+    headers.set('X-Credence-Edge-Auth', edgeSecret);
+  }
+  return headers;
+}
+
 export default {
   async fetch(request, env, ctx) {
     try {
@@ -70,8 +84,8 @@ export default {
         }
         const targetPagesDomain = isDev ? 'dev.credence-docs.pages.dev' : 'credence-docs.pages.dev';
         const pagesUrl = new URL(subPath + url.search, `https://${targetPagesDomain}`);
-        const reqHeaders = new Headers(request.headers);
-        reqHeaders.set('Host', targetPagesDomain);
+        // Strip untrusted client X-Credence-Edge-Auth; never send Cloud Run origin secret to static Pages
+        const reqHeaders = buildProxyHeaders(request.headers, targetPagesDomain, env, false);
         
         let res = await fetch(pagesUrl, {
           method: request.method,
@@ -155,14 +169,13 @@ export default {
           });
         }
         const backendUrl = new URL(url.pathname + url.search, targetBackend);
-        const newHeaders = new Headers(request.headers);
-        newHeaders.set('Host', targetBackendHost);
+        const newHeaders = buildProxyHeaders(request.headers, targetBackendHost, env, true);
 
         const res = await fetch(backendUrl, {
           method: request.method,
           headers: newHeaders,
           body: ['GET', 'HEAD'].includes(request.method) ? null : request.body,
-          redirect: 'follow',
+          redirect: 'manual',
         });
 
         // Preserve SSE / Streamable HTTP streaming headers without buffering
@@ -192,14 +205,13 @@ export default {
       // 3. REST API Gateway & Health Check Proxy -> Target Compute Backend
       if (url.pathname.startsWith('/api/') || url.pathname === '/health') {
         const backendUrl = new URL(url.pathname + url.search, targetBackend);
-        const newHeaders = new Headers(request.headers);
-        newHeaders.set('Host', targetBackendHost);
+        const newHeaders = buildProxyHeaders(request.headers, targetBackendHost, env, true);
 
         const res = await fetch(backendUrl, {
           method: request.method,
           headers: newHeaders,
           body: ['GET', 'HEAD'].includes(request.method) ? null : request.body,
-          redirect: 'follow',
+          redirect: 'manual',
         });
 
         const resHeaders = new Headers(res.headers);

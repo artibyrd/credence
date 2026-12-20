@@ -363,6 +363,8 @@ async def api_node_stats(request: Any) -> Any:
     from credence.config import settings
     from credence.db import get_async_session, init_db
     from credence.feeds.boredom import compute_curiosity_excitement
+    from credence.mesh.stats import compute_mesh_stats
+    from credence.mesh.topology import compute_epistemic_consensus_metrics
     from credence.models import Audit, Snapshot, public_audit_clause
     from credence.pipeline.governor import get_token_headroom_status
     from credence.storage.backup import get_backup_status
@@ -404,6 +406,14 @@ async def api_node_stats(request: Any) -> Any:
             daily_headroom_pct=headroom.daily_headroom_pct,
             last_audit_time=last_time,
         )
+        mesh_stats = await compute_mesh_stats(s, telemetry_snapshot=telemetry)
+        consensus_metrics = await compute_epistemic_consensus_metrics(s, [])
+
+    compute_savings = mesh_stats.get("mesh_dynamics", {}).get("compute_savings", {})
+    tokens_saved = int(compute_savings.get("tokens_saved_estimate", 0))
+    usd_avoided = float(compute_savings.get("usd_saved_estimate", 0.0))
+    efficiency_pct = float(compute_savings.get("work_sharing_efficiency_pct", 0.0))
+    grounding_quotient = consensus_metrics.get("grounding_quotient")
 
     # Database disk footprint
     db_path = settings.DB_PATH
@@ -447,7 +457,7 @@ async def api_node_stats(request: Any) -> Any:
                 "total_snapshots": total_snapshots,
                 "audits_today": audits_today,
                 "avg_suspicion_score": avg_suspicion,
-                "grounding_quotient": 1.00,
+                "grounding_quotient": grounding_quotient,
                 "avg_eval_duration_ms": eval_duration_ms,
                 "evaluations_per_minute": eval_rate_per_min,
             },
@@ -474,9 +484,9 @@ async def api_node_stats(request: Any) -> Any:
                 "reason": decision.reason,
             },
             "work_sharing_savings": {
-                "tokens_saved": 21000,
-                "usd_avoided": 0.01,
-                "efficiency_pct": 92.3,
+                "tokens_saved": tokens_saved,
+                "usd_avoided": usd_avoided,
+                "efficiency_pct": efficiency_pct,
             },
         }
     )
