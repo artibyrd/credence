@@ -63,7 +63,8 @@ def resolve_role_provider(
         return primary_provider
     resolved = provider_resolver(model_id=role_model_id)
     if resolved is not None and resolved.has_credentials():
-        return resolved
+        if normalize_model_id(resolved.model_name) == normalize_model_id(role_model_id):
+            return resolved
     return primary_provider
 
 

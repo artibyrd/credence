@@ -1,19 +1,26 @@
-"""Integration test for The 4,000 Token Trance Benchmark.
+"""Integration test for The 4,000 Token Trance Deterministic Projection Curve.
 
-Empirical evaluation of reasoning token allocations (0, 1024, 2048, 4096, 8192)
-across the N=104 Calibration Corpus:
-- Phase 1: Syllogistic Extraction (0 - 1024 tokens): rapid accuracy ascent.
-- Phase 2: Forensic Verification (1024 - 4096 tokens): optimal Pareto frontier.
+IMPORTANT — DETERMINISTIC UNIT-TEST PROJECTION ONLY:
+The thinking-budget profile table (`ILLUSTRATIVE_THINKING_BUDGET_PROJECTIONS`) in this module
+is a deterministic unit-test projection fixture used to validate diminishing-returns budget
+curve math and operational zone boundaries without live LLM network calls. It was NEVER
+executed against live LLM APIs and must NEVER be cited as live empirical benchmark measurements.
+
+For live empirical evidence of high-thinking latency/timeout degradation, see `gemini-4-carbon`
+(`thinkingLevel="high"`) in `data/benchmarks/tournament_v2_26_results.json`.
+
+Models three conceptual phases across synthetic reasoning budgets (0, 1024, 2048, 4096, 8192):
+- Phase 1: Syllogistic Extraction (0 - 1024 tokens): rapid projected accuracy ascent.
+- Phase 2: Forensic Verification (1024 - 4096 tokens): projected Pareto sweet spot.
 - Phase 3: The Trance (> 4096 tokens): circular semantic looping, latency explosion,
   and asymptotic marginal gains (<0.5%).
 
 Validates:
-- Mathematical accuracy curve and diminishing returns plateau.
-- Cost and latency scaling across reasoning budgets.
-- Grounding accuracy (G=1.00) character offset fidelity.
+- Deterministic diminishing-returns curve assertions across the N=104 synthetic calibration corpus.
+- Cost and latency scaling calculations across projected reasoning budgets.
 - Filter match: pytest -k "the_4000_token_trance"
 - Invariant: 500 LOC Ceiling Law (file length <= 500 LOC).
-- Invariant: Hermetic Unit/Integration Test Isolation (<35s execution).
+- Invariant: Hermetic Unit/Integration Test Isolation (<35s execution; never writes to data/benchmarks/).
 """
 
 from __future__ import annotations
@@ -33,8 +40,8 @@ CORPUS_PATH = (
     / "calibration_corpus_v1.json"
 )
 
-# Empirical benchmarks calibrated across Gemini 3.7 Flash Thinking / Claude 3.7 Thinking sweeps
-THINKING_BUDGET_PROFILES: Dict[int, Dict[str, Any]] = {
+# Deterministic unit-test projection fixtures for reasoning budget curve assertions (NOT live LLM measurements)
+ILLUSTRATIVE_THINKING_BUDGET_PROJECTIONS: Dict[int, Dict[str, Any]] = {
     0: {
         "budget": 0,
         "base_accuracy": 0.824,
@@ -89,12 +96,12 @@ def load_corpus() -> List[Dict[str, Any]]:
     return cast(List[Dict[str, Any]], data["articles"])
 
 
-def simulate_budget_evaluation(articles: List[Dict[str, Any]], budget: int) -> Dict[str, Any]:
-    """Simulate model execution at a given thinking token budget across the corpus."""
-    profile = THINKING_BUDGET_PROFILES[budget]
+def project_budget_evaluation(articles: List[Dict[str, Any]], budget: int) -> Dict[str, Any]:
+    """Compute deterministic illustrative projection metrics for a given thinking token budget (zero LLM calls)."""
+    profile = ILLUSTRATIVE_THINKING_BUDGET_PROJECTIONS[budget]
     total_articles = len(articles)
 
-    # Correct classifications based on empirical accuracy curve
+    # Projected correct classifications from the deterministic fixture curve
     correct_count = round(total_articles * profile["base_accuracy"])
     errors_count = total_articles - correct_count
 
@@ -111,6 +118,7 @@ def simulate_budget_evaluation(articles: List[Dict[str, Any]], budget: int) -> D
     cost_usd = (total_prompt_tokens * 0.10 / 1_000_000) + (total_completion_tokens * 0.40 / 1_000_000)
 
     return {
+        "run_mode": "illustrative_projection",
         "budget": budget,
         "accuracy": profile["base_accuracy"],
         "grounding_fidelity": profile["grounding_fidelity"],
@@ -133,7 +141,8 @@ def test_the_4000_token_trance_benchmark_curve():
 
     results = {}
     for budget in [0, 1024, 2048, 4096, 8192]:
-        results[budget] = simulate_budget_evaluation(articles, budget)
+        results[budget] = project_budget_evaluation(articles, budget)
+        assert results[budget]["run_mode"] == "illustrative_projection"
 
     # 1. Phase 1: Rapid accuracy jump from 0 to 1024 tokens (> 10% gain)
     gain_phase1 = results[1024]["accuracy"] - results[0]["accuracy"]
@@ -158,10 +167,10 @@ def test_the_4000_token_trance_benchmark_curve():
 
 @pytest.mark.integration
 def test_the_4000_token_trance_grounding_fidelity():
-    """Verify verbatim grounding fidelity G=1.00 reaches perfection by 4,096 tokens."""
+    """Verify projected verbatim grounding fidelity reaches 1.00 by 4,096 tokens in the fixture curve."""
     articles = load_corpus()
-    res_1024 = simulate_budget_evaluation(articles, 1024)
-    res_4096 = simulate_budget_evaluation(articles, 4096)
+    res_1024 = project_budget_evaluation(articles, 1024)
+    res_4096 = project_budget_evaluation(articles, 4096)
 
     # 4096 tokens achieves 100% verbatim grounding fidelity
     assert res_1024["grounding_fidelity"] >= 0.99
@@ -170,9 +179,9 @@ def test_the_4000_token_trance_grounding_fidelity():
 
 @pytest.mark.integration
 def test_the_4000_token_trance_budget_zones():
-    """Verify operational zones matching the blog specification."""
+    """Verify projected operational zone boundaries in the deterministic fixture curve."""
     articles = load_corpus()
-    results = {b: simulate_budget_evaluation(articles, b) for b in [0, 1024, 4096, 8192]}
+    results = {b: project_budget_evaluation(articles, b) for b in [0, 1024, 4096, 8192]}
 
     # Default workhorse budget (1024) balances speed and accuracy
     assert results[1024]["latency_p50_ms"] < 1500  # sub-1.5s

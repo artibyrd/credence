@@ -67,9 +67,9 @@ Not getting audits fast enough on fresh URLs? Connect a worker to the **mempool*
 export GEMINI_API_KEY="<your-gemini-api-key>"
 uvx --from git+https://github.com/artibyrd/credence credence worker --node https://credence.run --model google/gemini-4-hydrogen --key-file ~/.credence/worker.key --max-jobs 10
 
-# Or run 100% local LLM inference via Ollama (https://ollama.com, $0.00 API spend; requires `ollama pull llama3.1:8b`)
+# Or run 100% local LLM inference via Ollama (https://ollama.com, $0.00 API spend; deepseek-r1:14b recommended on 24 GB GPUs for real-news calibration, or llama3.1:8b for lightweight testing)
 # Runs continuously until Ctrl+C; add `--max-jobs 10` to bound it
-uvx --from git+https://github.com/artibyrd/credence credence worker --node https://credence.run --model ollama/llama3.1:8b --key-file ~/.credence/worker.key
+uvx --from git+https://github.com/artibyrd/credence credence worker --node https://credence.run --model ollama/deepseek-r1:14b --key-file ~/.credence/worker.key
 ```
 *(Prints your 64-character `Worker Pubkey` and `[✓] Bounty cleared` per completed job; if the queue is currently empty, it polls quietly until new URLs arrive — press `Ctrl+C` anytime; search your pubkey at [`credence.nexus#leaderboard`](https://credence.nexus#leaderboard).)* • 📖 **[Volunteer Worker Quickstart Guide](https://docs.credence.run/quickstart-worker)**
 
@@ -189,7 +189,7 @@ Credence adapts to your budget with preconfigured profiles (and supports any maj
 | **`BALANCED`** | Primary + Escalation LLM *(automatic stronger follow-up pass when uncertain)* | 2,048 – 4,096 tokens | **$0.50 / day** | Standard daily news, RSS sifting, ambiguity escalation |
 | **`ULTRA`** | High-reasoning LLM | 8,192 – 16,384 tokens | **$5.00 / day** | Deep investigative 10-K (annual corporate financial) & legal filings |
 
-> **CLI `--profile` Note:** `credence audit --profile` accepts the 3 primary presets (`free`, `balanced`, `ultra`); to force `offline` (or `economy` to override another exported preset) when API keys are set, set `CREDENCE_PROFILE=offline` (macOS/Linux: `CREDENCE_PROFILE=offline uvx --from git+https://github.com/artibyrd/credence credence audit <url>`; Windows PowerShell: `$env:CREDENCE_PROFILE="offline"; uvx --from git+https://github.com/artibyrd/credence credence audit <url>; Remove-Item Env:CREDENCE_PROFILE` so it does not persist for the rest of your shell session).
+> **CLI `--profile` Note:** `credence audit --profile` (and `credence check --profile` / `credence evaluate --profile` / `credence replay --profile`) accepts all 5 presets (`offline`, `free`, `economy`, `balanced`, `ultra`). You can also set `CREDENCE_PROFILE=offline` in your environment to enforce `$0.00` offline heuristics across commands without passing `--profile` every time.
 
 > 🛡️ **Headroom Circuit Breaker:**
 > - `MAX_DAILY_BUDGET_USD` overrides the active profile's daily cap for CLI, MCP, and Sovereign Nodes (volunteer workers bound volume via `--max-jobs` instead; manage caps in the [Token Governor](https://docs.credence.run/protocols/token-governor)).

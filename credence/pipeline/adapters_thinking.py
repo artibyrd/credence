@@ -8,7 +8,59 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from credence.pipeline.model_registry import VALID_THINKING_LEVELS, compute_thinking_mode
+from credence.pipeline.model_registry import (
+    VALID_THINKING_LEVELS,
+    compute_thinking_mode,
+    get_model_spec,
+    normalize_model_id,
+)
+
+_PROVIDER_SURFACES: Dict[str, frozenset[str]] = {
+    "gemini": frozenset({"gemini-api"}),
+    "antigravity": frozenset({"antigravity-harness"}),
+    "vertex": frozenset({"vertex-model-garden"}),
+    "anthropic": frozenset({"anthropic"}),
+    "openai": frozenset({"openai"}),
+    "ollama": frozenset({"ollama"}),
+    "deepseek": frozenset({"openai"}),
+    "openai_compatible": frozenset({"openai", "ollama", "vertex-model-garden"}),
+}
+
+
+def resolve_compatible_model_id(provider_key: str, model_id: Optional[str]) -> Optional[str]:
+    """Return `model_id` only when servable by `provider_key`, else `None` (preserve vendor default)."""
+    if not model_id or not model_id.strip():
+        return None
+    raw = model_id.strip()
+    norm = normalize_model_id(raw)
+    if norm.lower() == "offline-heuristic":
+        return None
+
+    spec = get_model_spec(norm)
+    allowed = _PROVIDER_SURFACES.get(provider_key, frozenset())
+    if spec is not None:
+        if provider_key == "deepseek":
+            compatible = spec.family.startswith("deepseek/")
+        elif provider_key == "openai":
+            compatible = "openai" in spec.supported_surfaces and not spec.family.startswith("deepseek/")
+        elif provider_key == "openai_compatible":
+            compatible = bool(spec.supported_surfaces & allowed) and not spec.family.startswith(
+                ("google/", "anthropic/")
+            )
+        else:
+            compatible = bool(spec.supported_surfaces & allowed)
+        if not compatible:
+            return None
+        return norm if provider_key in ("gemini", "antigravity") else raw
+
+    # Unregistered / custom model IDs: still block obvious proprietary cross-vendor leaks.
+    lower = norm.lower()
+    if lower.startswith("gemini-") and provider_key not in ("gemini", "antigravity", "vertex"):
+        return None
+    if lower.startswith("claude-") and provider_key not in ("anthropic", "antigravity", "vertex"):
+        return None
+    return norm if provider_key in ("gemini", "antigravity") else raw
+
 
 _THINKING_LEVEL_TO_BUDGET: Dict[str, int] = {
     "minimal": 0,
@@ -88,4 +140,5 @@ __all__ = [
     "compute_thinking_budget_from_level",
     "compute_thinking_config",
     "compute_thinking_level_from_budget",
+    "resolve_compatible_model_id",
 ]

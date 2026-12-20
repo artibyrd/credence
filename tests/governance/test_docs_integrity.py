@@ -3002,3 +3002,194 @@ def test_zero_raw_html_arrow_or_bullet_entities_in_docs(docs_root: Path) -> None
                 )
 
     assert not violations, "Raw HTML entities found in markdown prose:\n" + "\n".join(violations[:25])
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_zero_test_files_write_into_data_benchmarks() -> None:
+    """Gate 17: Assert zero test files under credence/tests/ write into tracked data/benchmarks/."""
+    import ast
+
+    tests_root = Path(__file__).resolve().parents[1]
+    violations: list[str] = []
+
+    def _expr_references_benchmarks(node: ast.AST, tracked_vars: set[str]) -> bool:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            norm = node.value.replace("\\", "/")
+            return "data/benchmarks" in norm
+        if isinstance(node, ast.Name):
+            return node.id in tracked_vars
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            source_parts: list[str] = []
+            cur: ast.AST = node
+            while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+                if isinstance(cur.right, ast.Constant) and isinstance(cur.right.value, str):
+                    source_parts.append(cur.right.value)
+                cur = cur.left
+            if isinstance(cur, ast.Name) and cur.id in tracked_vars:
+                return True
+            if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+                source_parts.append(cur.value)
+            joined = "/".join(reversed(source_parts))
+            return "data/benchmarks" in joined or ("data" in source_parts and "benchmarks" in source_parts)
+        if isinstance(node, ast.Attribute):
+            return _expr_references_benchmarks(node.value, tracked_vars)
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath":
+                if _expr_references_benchmarks(node.func.value, tracked_vars):
+                    return True
+                str_args = [
+                    a.value.replace("\\", "/")
+                    for a in node.args
+                    if isinstance(a, ast.Constant) and isinstance(a.value, str)
+                ]
+                joined = "/".join(str_args)
+                if "data/benchmarks" in joined or ("data" in str_args and "benchmarks" in str_args):
+                    return True
+            return any(_expr_references_benchmarks(a, tracked_vars) for a in node.args) or any(
+                _expr_references_benchmarks(kw.value, tracked_vars) for kw in node.keywords
+            )
+        return False
+
+    def _is_write_mode(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return any(ch in node.value for ch in ("w", "a", "x", "+"))
+        return False
+
+    for py_file in sorted(tests_root.rglob("*.py")):
+        rel = py_file.relative_to(tests_root.parent)
+        source = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(py_file))
+
+        # Collect variables bound to paths referencing data/benchmarks
+        tracked_vars: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                if _expr_references_benchmarks(node.value, tracked_vars):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            tracked_vars.add(target.id)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if _expr_references_benchmarks(node.value, tracked_vars) and isinstance(node.target, ast.Name):
+                    tracked_vars.add(node.target.id)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+
+            # 1. path.write_text(...) / path.write_bytes(...)
+            if isinstance(node.func, ast.Attribute) and node.func.attr in ("write_text", "write_bytes"):
+                if _expr_references_benchmarks(node.func.value, tracked_vars):
+                    violations.append(f"{rel}:{node.lineno}: Test calls .{node.func.attr}() on data/benchmarks/ path")
+
+            # 2. open(path, "w"...) or path.open("w"...)
+            elif isinstance(node.func, ast.Name) and node.func.id == "open" and node.args:
+                mode_arg = node.args[1] if len(node.args) >= 2 else None
+                for kw in node.keywords:
+                    if kw.arg == "mode":
+                        mode_arg = kw.value
+                if (
+                    mode_arg is not None
+                    and _is_write_mode(mode_arg)
+                    and _expr_references_benchmarks(node.args[0], tracked_vars)
+                ):
+                    violations.append(f"{rel}:{node.lineno}: Test opens data/benchmarks/ path in write mode")
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+                mode_arg = node.args[0] if node.args else None
+                for kw in node.keywords:
+                    if kw.arg == "mode":
+                        mode_arg = kw.value
+                if (
+                    mode_arg is not None
+                    and _is_write_mode(mode_arg)
+                    and _expr_references_benchmarks(node.func.value, tracked_vars)
+                ):
+                    violations.append(f"{rel}:{node.lineno}: Test calls .open() in write mode on data/benchmarks/ path")
+
+            # 3. shutil.copy / copy2 / copyfile / move targeting data/benchmarks/
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in ("copy", "copy2", "copyfile", "move"):
+                dst_arg = node.args[1] if len(node.args) >= 2 else None
+                for kw in node.keywords:
+                    if kw.arg == "dst":
+                        dst_arg = kw.value
+                if dst_arg is not None and _expr_references_benchmarks(dst_arg, tracked_vars):
+                    violations.append(
+                        f"{rel}:{node.lineno}: Test calls .{node.func.attr}() targeting data/benchmarks/ destination"
+                    )
+
+            # 4. Any output_path= / output= kwarg targeting data/benchmarks/
+            for kw in node.keywords:
+                if kw.arg in ("output_path", "output") and _expr_references_benchmarks(kw.value, tracked_vars):
+                    violations.append(f"{rel}:{node.lineno}: Test passes {kw.arg}= targeting data/benchmarks/")
+
+    assert not violations, (
+        "Gate 17 Violation: Test files must NEVER write into tracked data/benchmarks/ (use tmp_path instead):\n"
+        + "\n".join(f"  - {v}" for v in violations)
+    )
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_entropy_formula_constants_parity_with_invariants_doc(docs_root: Path) -> None:
+    """Gate 18: Assert canonical entropy.py formula constants match inv-topic-entropy-defense in invariants.md."""
+    import inspect
+
+    from credence.pipeline import entropy
+
+    invariants_path = docs_root / "docs" / "invariants.md"
+    assert invariants_path.exists(), "docs/invariants.md must exist"
+    inv_text = invariants_path.read_text(encoding="utf-8")
+
+    # Isolate the inv-topic-entropy-defense card block
+    start_idx = inv_text.find('id="inv-topic-entropy-defense"')
+    assert start_idx != -1, "inv-topic-entropy-defense card not found in docs/invariants.md"
+    next_card_idx = inv_text.find('<div class="invariant-card"', start_idx + 1)
+    card_text = inv_text[start_idx : next_card_idx if next_card_idx != -1 else len(inv_text)]
+
+    # Read exact live constants and parameter defaults from credence/pipeline/entropy.py
+    threshold = entropy.ASTROTURF_ENTROPY_THRESHOLD
+    mattr_min_tokens = entropy._MATTR_MIN_TOKENS
+    mattr_scale = entropy._MATTR_SCALE_FACTOR
+
+    sig_compute = inspect.signature(entropy.compute_penalized_topic_entropy)
+    mattr_window = sig_compute.parameters["mattr_window"].default
+    min_tokens = sig_compute.parameters["min_tokens"].default
+    fallback_below_min = sig_compute.parameters["default_below_min_tokens"].default
+
+    sig_flag = inspect.signature(entropy.is_astroturf_flagged)
+    min_articles = sig_flag.parameters["min_articles"].default
+
+    threshold_str = re.escape(f"{threshold:.2f}")
+    scale_str = re.escape(str(mattr_scale))
+    fallback_str = re.escape(str(fallback_below_min))
+
+    assert re.search(rf"ASTROTURF_ENTROPY_THRESHOLD\s*=\s*{threshold_str}(?!\d)", card_text), (
+        f"invariants.md inv-topic-entropy-defense missing anchored ASTROTURF_ENTROPY_THRESHOLD = {threshold:.2f}"
+    )
+    assert re.search(rf"H_\{{?\\text\{{penalized\}}\}}?\s*<\s*{threshold_str}(?!\d)", card_text), (
+        f"invariants.md inv-topic-entropy-defense missing anchored H_penalized < {threshold:.2f}"
+    )
+    assert re.search(rf"W\s*=\s*{mattr_window}(?!\d)", card_text), (
+        f"invariants.md inv-topic-entropy-defense missing anchored mattr_window W = {mattr_window}"
+    )
+    assert re.search(rf"\\times\s*{scale_str}(?!\d)", card_text), (
+        f"invariants.md inv-topic-entropy-defense missing anchored MATTR scale \\times {mattr_scale}"
+    )
+    assert re.search(rf"scale factor\s*<code>{scale_str}</code>", card_text), (
+        f"invariants.md inv-topic-entropy-defense missing anchored scale factor <code>{mattr_scale}</code>"
+    )
+    assert re.search(rf"_MATTR_MIN_TOKENS\s*=\s*{mattr_min_tokens}(?!\d)", card_text), (
+        f"invariants.md inv-topic-entropy-defense missing anchored _MATTR_MIN_TOKENS = {mattr_min_tokens}"
+    )
+    assert re.search(rf"N\s*&lt;\s*{min_tokens}(?!\d)", card_text), (
+        f"invariants.md inv-topic-entropy-defense missing anchored N < {min_tokens}"
+    )
+    assert re.search(rf"{mattr_min_tokens}\s*\\le\s*N\s*&lt;\s*{mattr_window}(?!\d)", card_text), (
+        f"invariants.md inv-topic-entropy-defense missing anchored {mattr_min_tokens} <= N < {mattr_window}"
+    )
+    assert re.search(rf"fallback\s*<code>{fallback_str}</code>", card_text), (
+        f"invariants.md inv-topic-entropy-defense missing anchored fallback <code>{fallback_below_min}</code>"
+    )
+    assert re.search(rf"min_articles\s*=\s*{min_articles}(?!\d)", card_text), (
+        f"invariants.md inv-topic-entropy-defense missing anchored min_articles = {min_articles}"
+    )

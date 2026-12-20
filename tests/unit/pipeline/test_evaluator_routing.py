@@ -263,3 +263,61 @@ async def test_evaluate_snapshot_injected_provider_and_offline_profile_isolation
         assert mock_post_off.await_count == 0
         assert off_report.quota_preserved is True
         assert off_report.evaluation_method.startswith("offline_structural_heuristic")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_evaluate_snapshot_preserves_non_gemini_vendor_defaults_under_ultra(
+    test_registry: TaxonomyRegistry,
+) -> None:
+    """Anthropic-only and Ollama-only envs stay on their vendor defaults under ULTRA (no Gemini ID leak)."""
+    snap = _make_snapshot("County water engineers published the annual reservoir capacity ledger on Wednesday.")
+
+    # 1. Anthropic-only environment under ULTRA profile
+    claude_resp = MagicMock()
+    claude_resp.status_code = 200
+    claude_resp.json.return_value = {
+        "content": [{"text": json.dumps({"is_satire": False, "violations": []})}],
+        "usage": {"input_tokens": 120, "output_tokens": 30},
+    }
+    with (
+        patch.dict("os.environ", {"ANTHROPIC_API_KEY": "ant-only-key"}, clear=True),
+        patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=claude_resp) as mock_post,
+    ):
+        report = await evaluate_snapshot(
+            snap,
+            reg=test_registry,
+            sign_result=False,
+            profile_override=COST_PROFILES[CostProfile.ULTRA],
+        )
+        assert mock_post.await_count > 0
+        sent_models = {call.kwargs["json"]["model"] for call in mock_post.call_args_list}
+        assert all(not m.startswith("gemini-") for m in sent_models)
+        assert report.quota_preserved is False
+        assert not (report.evaluation_model or "").startswith("gemini-")
+
+    # 2. Ollama-only environment under BALANCED profile
+    ollama_resp = MagicMock()
+    ollama_resp.status_code = 200
+    ollama_resp.json.return_value = {
+        "response": json.dumps({"is_satire": False, "violations": []}),
+        "prompt_eval_count": 110,
+        "eval_count": 25,
+    }
+    with (
+        patch.dict(
+            "os.environ", {"OLLAMA_HOST": "http://localhost:11434", "OLLAMA_MODEL": "deepseek-r1:14b"}, clear=True
+        ),
+        patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=ollama_resp) as mock_post_oll,
+    ):
+        report_oll = await evaluate_snapshot(
+            snap,
+            reg=test_registry,
+            sign_result=False,
+            profile_override=COST_PROFILES[CostProfile.BALANCED],
+        )
+        assert mock_post_oll.await_count > 0
+        sent_models_oll = {call.kwargs["json"]["model"] for call in mock_post_oll.call_args_list}
+        assert sent_models_oll == {"deepseek-r1:14b"}
+        assert report_oll.quota_preserved is False
+        assert report_oll.evaluation_model == "deepseek-r1:14b"

@@ -459,3 +459,50 @@ def test_get_llm_provider_forwards_model_id_to_all_providers():
         p_ds = get_llm_provider("deepseek", model_id="deepseek-r1")
         assert isinstance(p_ds, OpenAICompatibleProvider)
         assert p_ds.model_name == "deepseek-r1"
+
+
+@pytest.mark.unit
+def test_get_llm_provider_prevents_cross_vendor_profile_model_leak():
+    """Gemini profile defaults must never leak into non-Gemini vendor providers."""
+    for gem_id in ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"):
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "ant-key"}, clear=True):
+            p_claude = get_llm_provider(model_id=gem_id)
+            assert isinstance(p_claude, ClaudeProvider)
+            assert p_claude.model_name == ClaudeProvider().model_name
+            assert not p_claude.model_name.startswith("gemini-")
+
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "oai-key"}, clear=True):
+            p_oai = get_llm_provider(model_id=gem_id)
+            assert isinstance(p_oai, OpenAIProvider)
+            assert p_oai.model_name == OpenAIProvider().model_name
+            assert not p_oai.model_name.startswith("gemini-")
+
+        with patch.dict("os.environ", {"OLLAMA_HOST": "http://localhost:11434"}, clear=True):
+            p_oll = get_llm_provider(model_id=gem_id)
+            assert isinstance(p_oll, OllamaProvider)
+            assert p_oll.model_name == OllamaProvider().model_name
+            assert not p_oll.model_name.startswith("gemini-")
+
+        with patch.dict("os.environ", {"DEEPSEEK_API_KEY": "ds-key"}, clear=True):
+            p_ds = get_llm_provider(model_id=gem_id)
+            assert isinstance(p_ds, OpenAICompatibleProvider)
+            assert p_ds.model_name == "deepseek-chat"
+
+        with patch.dict("os.environ", {"OPENAI_COMPATIBLE_BASE_URL": "http://localhost:8000/v1"}, clear=True):
+            p_compat = get_llm_provider(model_id=gem_id)
+            assert isinstance(p_compat, OpenAICompatibleProvider)
+            assert p_compat.model_name == "custom-model"
+
+        # Explicit CREDENCE_LLM_PROVIDER must also ignore incompatible Gemini profile IDs
+        with patch.dict(
+            "os.environ",
+            {
+                "CREDENCE_LLM_PROVIDER": "anthropic",
+                "ANTHROPIC_API_KEY": "ant-key",
+                "GEMINI_API_KEY": "gem-key",
+            },
+            clear=True,
+        ):
+            p_forced = get_llm_provider(model_id=gem_id)
+            assert isinstance(p_forced, ClaudeProvider)
+            assert p_forced.model_name == ClaudeProvider().model_name

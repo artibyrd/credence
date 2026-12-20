@@ -26,6 +26,7 @@ from credence.pipeline.adapters_thinking import (
     compute_thinking_budget_from_level,
     compute_thinking_config,
     compute_thinking_level_from_budget,
+    resolve_compatible_model_id,
 )
 from credence.pipeline.adapters_vertex import VertexModelGardenProvider
 from credence.pipeline.model_registry import normalize_model_id
@@ -392,14 +393,13 @@ def get_llm_provider(
         return GeminiProvider(api_key=gemini_key, model_name=normalize_model_id(clean_model))
 
     if target == "antigravity":
-        return (
-            AntigravityCLIProvider(model_name=normalize_model_id(clean_model))
-            if clean_model
-            else AntigravityCLIProvider()
-        )
+        compat = resolve_compatible_model_id("antigravity", clean_model)
+        return AntigravityCLIProvider(model_name=compat) if compat else AntigravityCLIProvider()
     if target in ("openai_compatible", "custom") or (not target and os.environ.get("OPENAI_COMPATIBLE_BASE_URL")):
-        return OpenAICompatibleProvider(model_name=clean_model) if clean_model else OpenAICompatibleProvider()
+        compat = resolve_compatible_model_id("openai_compatible", clean_model)
+        return OpenAICompatibleProvider(model_name=compat) if compat else OpenAICompatibleProvider()
     if target == "deepseek" or (not target and (settings.DEEPSEEK_API_KEY or os.environ.get("DEEPSEEK_API_KEY"))):
+        compat = resolve_compatible_model_id("deepseek", clean_model)
         return OpenAICompatibleProvider(
             base_url="https://api.deepseek.com/v1",
             api_key=resolve_provider_key(
@@ -408,14 +408,17 @@ def get_llm_provider(
                 "CREDENCE_MODEL_API_KEY",
                 setting_fallbacks=(settings.DEEPSEEK_API_KEY, settings.CREDENCE_MODEL_API_KEY),
             ),
-            model_name=clean_model or os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
+            model_name=compat or os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
         )
-    if target == "vertex" or os.environ.get("VERTEX_BEARER_TOKEN"):
-        return VertexModelGardenProvider(model_name=clean_model) if clean_model else VertexModelGardenProvider()
+    if target == "vertex" or (not target and os.environ.get("VERTEX_BEARER_TOKEN")):
+        compat = resolve_compatible_model_id("vertex", clean_model)
+        return VertexModelGardenProvider(model_name=compat) if compat else VertexModelGardenProvider()
     if target == "anthropic" or (not target and (settings.ANTHROPIC_API_KEY or os.environ.get("ANTHROPIC_API_KEY"))):
-        return ClaudeProvider(model_name=clean_model) if clean_model else ClaudeProvider()
+        compat = resolve_compatible_model_id("anthropic", clean_model)
+        return ClaudeProvider(model_name=compat) if compat else ClaudeProvider()
     if target == "openai" or (not target and (settings.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY"))):
-        return OpenAIProvider(model_name=clean_model) if clean_model else OpenAIProvider()
+        compat = resolve_compatible_model_id("openai", clean_model)
+        return OpenAIProvider(model_name=compat) if compat else OpenAIProvider()
     if target == "ollama" or (
         not target
         and (
@@ -425,14 +428,14 @@ def get_llm_provider(
             or os.environ.get("OLLAMA_BASE_URL")
         )
     ):
-        return OllamaProvider(model_name=clean_model) if clean_model else OllamaProvider()
+        compat = resolve_compatible_model_id("ollama", clean_model)
+        return OllamaProvider(model_name=compat) if compat else OllamaProvider()
 
     if target == "gemini" or gemini_key:
         if gemini_key:
+            compat = resolve_compatible_model_id("gemini", clean_model)
             return (
-                GeminiProvider(api_key=gemini_key, model_name=normalize_model_id(clean_model))
-                if clean_model
-                else GeminiProvider(api_key=gemini_key)
+                GeminiProvider(api_key=gemini_key, model_name=compat) if compat else GeminiProvider(api_key=gemini_key)
             )
 
     return None

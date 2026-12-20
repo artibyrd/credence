@@ -3,13 +3,181 @@ title: Release Changelog
 description: Version history, release notes, and milestone accomplishments across
   the Credence network.
 since_version: v1.0.0
-verified_version: v2.23.0
-last_verified: 2026-11-23
+verified_version: v2.32.0
+last_verified: 2026-12-20
 ---
 
 # Release Changelog
 
 All notable changes to the **Credence** network and documentation are documented here following [Semantic Versioning](https://semver.org/).
+
+## [2.32.0] - 2026-12-20
+
+### Added
+- **Live Colab GPU Open-Weights Volunteer-Worker Benchmark (`data/benchmarks/tournament_v2_32_open_weights.json`, `credence`)**:
+  - Executed a live dual-track open-weights benchmark via Ollama `0.40.25` across `NVIDIA L4` (`23,034 MiB`) and `NVIDIA A100-SXM4-40GB` (`40,960 MiB`) GPUs (`$0.00` external API spend) covering 6 quantized models (`ollama/llama3.1:8b`, `ollama/gemma3:12b`, `ollama/qwen2.5:14b`, `ollama/deepseek-r1:14b`, `ollama/gemma3:27b`, and `ollama/llama3.3:70b-instruct-q3_K_M`).
+  - Evaluated both **Track A** (`calibration_corpus_v1.json`, `N=104` synthetic LLM-labeled corpus at `batch_size=1` `single_article_ms` + 24-article `batch_size=4` probe) and **Track B** (real archived DOM replay cohort `N=12`: `6` `inmaricopa.com` + `6` investigative controls across `themarkup.org`, `www.npr.org`, and `www.propublica.org`, 180 full multi-agent calls per model), establishing that reasoning-distilled `ollama/deepseek-r1:14b` achieves the highest open-weights `RuleMicroF1` (`0.3784`) and strongest real-DOM separation (`InMaricopaMean=57.72` vs. `ControlsMean=34.23`, `FP>LOW=2/6`, Spearman $\rho=0.5552$), whereas non-reasoning open-weights models (`llama3.1:8b`, `gemma3:12b`, `gemma3:27b`, `llama3.3:70b`) collapse to `6/6` control false positives.
+- **Evidence Integrity Shift-Left Gates (`credence/tests/governance/test_docs_integrity.py`)**:
+  - Added static AST/path governance gate asserting zero test files under `credence/tests/` write into `data/benchmarks/`.
+  - Added `entropy.py` ↔ `credence-docs/docs/invariants.md` formula-constant parity gate verifying `ASTROTURF_ENTROPY_THRESHOLD`, `_MATTR_MIN_TOKENS`, `_MATTR_SCALE_FACTOR`, `mattr_window`, and `default_below_min_tokens` stay synchronized.
+
+### Fixed
+- **Live Profile Model Routing, Fail-Closed Spend Cap & `agy models` Catalog Gate (`P1-15`, `P1-16`, `P1-17`, `P2-1`, `credence`)**:
+  - Extended `get_llm_provider(provider_override, model_id)` in `credence/pipeline/adapters.py` (with cross-vendor isolation via `resolve_compatible_model_id` in `adapters_thinking.py`) and wired `evaluate_snapshot` + `evaluator_routing.py` so `COST_PROFILES` (`primary_model`, `triage_model`, `escalation_model`) execute live for Gemini/Antigravity/Vertex while preserving vendor defaults for Anthropic, OpenAI, Ollama, and DeepSeek.
+  - Hardened `compute_call_cost_usd` in `credence/pipeline/cross_model_scoring.py` to fail closed on unpriced models when dispatching to billable API venues (`allow_unpriced=False`).
+  - Updated `credence/pipeline/model_registry.py` (`gemini-helium` registered; `"antigravity-harness"` removed from rotated-off `gemini-3.8-flash`, `gemini-4-argon`, `gpt-oss-120b`), extended `credence models check --live` to inspect `agy models` alongside the Gemini REST API, aligned `COST_PROFILES` (`FREE`/`ECONOMY`/`BALANCED`) and worker CLI default onto `google/gemini-4-hydrogen`, and expanded `credence check --profile` and `credence evaluate --profile` to accept all 5 profiles (`offline`, `free`, `economy`, `balanced`, `ultra`).
+
+### Changed
+- **Benchmark Provenance Integrity, Case-Study Reconciliation & Docs Parity (`P0-7`, `P1-11`–`P1-14`, `P1-18`, `P1-19`, `credence`, `credence-docs`, `credence-agent`)**:
+  - Relabeled `data/benchmarks/model_garden_tournament_results.json` (`"run_mode": "illustrative_projection"` with explicit `projection_notice`) and refactored `test_cross_model_benchmark.py` and `test_thinking_token_benchmark.py` as deterministic unit-test projections isolated strictly to `tmp_path`.
+  - Annotated `data/benchmarks/tournament_v2_26_results.json` with `corpus_label`, `latency_methodology_note`, and per-model `latency_metric` (`amortized_batch_ms` vs. `single_article_ms`) without mutating any measured metrics.
+  - Rewrote `blog/the-pareto-frontier-of-truth.md`, `docs/protocols/cross-model-pareto-benchmark.md`, and `blog/case-study-the-heuristic-ceiling.md` to retract `v2.19.0` projection claims and lead with authentic `v2.26.0` Antigravity + `v2.32.0` Colab GPU open-weights measurements.
+  - Reconciled `blog/conflict-of-pun-terest.md` and `modules/case-study.js` programmatically against `web/credence.report/reports.json` (`50` signed `inmaricopa.com` reports, `80.1` catalog DCI, `84.0%` named bylines / `16.0%` generic staff, real `content_sha256` digests, zero-ellipsis verbatim quotes, and real Ed25519 `signable_payload` + `node_signature` receipts).
+  - Synced `docs/quickstart-worker.md`, `credence/README.md`, and `credence-agent/skills/epistemic-benchmark/SKILL.md` onto `google/gemini-4-hydrogen` and `v2.32.0` open-weights guidance; aligned `docs/invariants.md` and 4 entropy docs with exact `entropy.py` constants; and qualified all remaining `92.3%` references across `credence-docs/` as theoretical ceilings.
+
+## [2.31.1] - 2026-12-19
+
+### Changed
+- **Wave 2 Plan D `/learn` Ops, Secret Preflight & Web Guardrails (`credence`, `credence-agent`)**:
+  - Expanded `credence-agent/skills/cloudrun-ops/SKILL.md` with a 3-part GCP Secret Manager readiness preflight and interactive `$SHELL` detection.
+  - Updated `credence-agent/overrides/architecture-review.md` (synced to `credence/.agents/overrides/architecture-review.md`) and `credence-agent/skills/invariant-audit/SKILL.md` to codify inline HTML `<script>` coverage in the 1,000-LOC safety rail and `web/assets/pages/dom-safety.js`.
+
+## [2.31.0] - 2026-12-19
+
+### Security
+- **Zero-Mock Web Surfaces, DOM XSS Defense & Inline-Script Anti-God-File Rail (`P0-8`, `P1-9`, `P1-10`, `credence`)**:
+  - Purged all fabricated web datasets across `credence.report/{index,viewer,history}.html`, `credence.nexus/index.html`, and `credence.foundation/index.html`; added `web/assets/pages/dom-safety.js`, neutralized 32+ `innerHTML` XSS sinks, extracted 6,238+ lines of inline scripts into 28 zero-npm ES modules under `web/assets/pages/`, and extended `test_1000_loc_anti_god_file_safety_rail` to cover inline `<script>` tags.
+- **Cloudflare Edge Origin-Secret & Dual-Ingress Client-IP Attribution (`Follow-Up N3`, `credence`)**:
+  - Hardened `web/_worker.js` and `credence/server/middleware/rate_limit.py` with constant-time `X-Credence-Edge-Auth` verification (`CREDENCE_EDGE_ORIGIN_SECRET`) and explicit `TRUSTED_PROXY_HOPS=1` pinning in deploy workflows.
+
+### Fixed
+- **Measured-or-Null Backend Telemetry & AST Literal Gate (`P0-8`, `credence`)**: Replaced hardcoded telemetry literals in `system.py`, `topology.py`, and `stats.py` with measured-or-null DB/crypto helpers backed by `tests/governance/test_production_telemetry_boundary.py`.
+- **Hosted One-Line Installer GitHub Source (`P1-20`, `credence`)**: Updated `web/credence.run/install.sh` to install from `git+https://github.com/artibyrd/credence` with `git` availability checks.
+
+## [2.30.1] - 2026-12-19
+
+### Changed
+- **Wave 1 Plan C `/learn` Governance & Crypto Testing Hygiene (`credence`, `credence-agent`)**:
+  - Added `test_zero_hardcoded_absolute_tool_paths_in_tests` in `tests/governance/test_architecture_governance.py`, synced `invariant-audit` and `architecture-review` overlays with fail-closed `<credence-badge>` and WebCrypto Playwright contracts.
+
+## [2.30.0] - 2026-12-19
+
+### Security
+- **RFC 8785 JCS Parity, Deep `verifyAuditReport`, Root Key Unification & CLI `credence verify` (`P0-10`, `P1-7`, `P1-8`, `credence`, `credence-docs`)**:
+  - Aligned `credence/identity.py::canonical_json_bytes` and `web/assets/workstation-crypto.js::canonicalizeJson` on RFC 8785 ES6 formatting with Python-vs-Node parity tests, unified `root.pub` (`9580dc91...`), and fixed `credence verify` CLI dispatch and exit codes.
+- **Pack & Germination Signature Enforcement & Resealed Static Catalogs (`P1-6`, `P1-7`, `credence`)**:
+  - Enforced per-item and bundle Ed25519 signature verification across `packs.py` and `germinate.py` and resealed all 3 static catalogs (`reports.json` 74 items, `web/credence.nexus/genesis_attestations.json` 76 items, `credence/seeds/genesis_attestations.json` 55 items).
+- **Fail-Closed WebCrypto UI, `<credence-badge>` Hardening & Headless Playwright Behavioral Gates (`P0-6`, `credence`, `credence-docs`)**:
+  - Wired fail-closed `verifyAuditReport` across `viewer.html`, `index.html`, and `<credence-badge>` (`UNVERIFIED` default, cross-URL replay guard `OTHER_URL`) backed by `tests/governance/test_web_crypto_playwright.py`.
+
+## [2.29.1] - 2026-12-16
+
+### Changed
+- **Wave 1 Plan B `/learn` Governance & Ops Hygiene (`credence`, `credence-agent`)**:
+  - Tightened `test_all_audit_queries_enforce_public_audit_clause` to cover `.join(Audit)` / `.outerjoin(Audit)` and updated `mesh-cluster` and `cloudrun-ops` skills.
+
+## [2.29.0] - 2026-12-16
+
+### Security
+- **Mempool Public Quorum Floor, Pre-Consensus Staging, Server-Side Score Verification & Proxy-Safe Rate Limits (`P0-3`, `credence`)**:
+  - Enforced `>= 3` workers across `>= 2` distinct model families, staged pre-consensus submissions on `AuditJob.staged_submissions_json`, added `validate_score_and_classification_consistency`, and mounted `HttpRateLimitMiddleware` with rightmost untrusted proxy hop extraction.
+- **Galileo Verified Authority Maturity Gate & `seen_domains_json` Deduplication (`P0-4`, `credence`)**:
+  - Added Empirical Bayes maturity ramp (`EXPERTISE_MATURITY_EVALS = 20`), earned Galileo authority gates (`evaluations_count >= 25`, `unique_domains_count >= 5`, `days_active >= 14`), and deduplicated FQDN tracking in `DomainMetric.seen_domains_json`.
+- **Remote Anchor Isolation, Pre-Quorum Prompt Isolation & Model-Slug Binding (`P1-2`, `P1-3`, `P1-5`, `ADR-0001`, `credence`)**:
+  - Isolated remote anchors under `public_audit_clause()`, wrapped worker-authored MCP fields in `<untrusted_source_text>`, and enforced lease-to-submit model binding + `credence worker --no-fetch` (`P2-2`).
+
+## [2.28.1] - 2026-12-16
+
+### Fixed
+- **Hermetic Unit Test Settings-Singleton & Provider Isolation (`credence`)**: Extended `auto_hermetic_unit_env` in `tests/conftest.py` to scrub all ambient LLM provider env vars and pre-loaded `settings` attributes during `@pytest.mark.unit` runs.
+
+## [2.28.0] - 2026-12-15
+
+### Security
+- **Transport-Agnostic Auth Seam, Strict `security.py` & Cloudflare Access JWKS (`P0-5`, `P0-9`, `credence`)**:
+  - Deleted hardcoded dev admin key fallbacks, defaulted `Settings.ENV = "production"`, implemented RS256 JWKS verification for `Cf-Access-Jwt-Assertion`, and unified action-level `require_operator`.
+- **Least-Privilege HTTP/SSE vs. `stdio` MCP Tool Surfaces, Paid-LLM Gating & CORS (`P0-1`, `P1-1`, `credence`)**:
+  - Split `create_mcp_server(transport_mode=...)` to expose only the 23-tool `PUBLIC_HTTP_MCP_TOOLS` allowlist over HTTP/SSE, restricted anonymous HTTP `credence_check_url` to cache-or-enqueue, and hardened CORS policy.
+- **Egress SSRF Prevention & Fail-Closed DNS-Rebinding Pinning (`P0-2`, `P1-4`, `credence`)**:
+  - Hardened `credence/ingestion/security.py` and `snapshot.py` with single-lookup DNS pinning (`_PinnedIPAsyncTransport`), non-global IPv4/IPv6 blocking, and safe async client enforcement across mesh discovery and MCP tools.
+
+### Fixed
+- **Dynamic `DB_PATH` → `DATABASE_URL` Sync (`P1-21`, `credence`)**: Added `Settings` model validator and `_DefaultAwareDotEnvSource` so overriding `DB_PATH` dynamically derives `DATABASE_URL`.
+
+## [2.27.3] - 2026-12-13
+
+### Changed
+- **External Onboarding Documentation `fresh-reader` Audit, Lexicon Modernization & ADR-0001 (`credence`, `credence-docs`, `credence-agent`)**:
+  - Completed Pass 2 cold-start audit across all 6 onboarding docs, modernized `terminology-and-ontology-lexicon.md` and `domain-modeling.md`, and added `docs/adr/0001-remote-mcp-verify-and-anchor-signature-boundary.md`.
+
+## [2.27.2] - 2026-12-13
+
+### Changed
+- **Upstream-Aware `/learn` Routing & Split Patch Delivery (`credence-agent`, `credence`, `credence-docs`)**:
+  - Codified Gate 0 portability routing, Overlay Promotion & Pruning, and Split `/learn` Delivery across governance overlays and docs.
+
+## [2.27.1] - 2026-12-12
+
+### Changed
+- **Plan 8 `/learn` Retrospective Skill & Overlay Updates (`credence-agent`, `credence`)**:
+  - Codified emitted $G=1.00$ filtering, Body-vs-DOM calibration boundaries, two-stage `credence replay` regression gates, and canonical production probe paths.
+
+## [2.27.0] - 2026-12-12
+
+### Added
+- **Reusable Domain-Agnostic Longitudinal Replay Engine & CLI (`credence`, `credence-agent`)**:
+  - Added `credence replay` (`credence/pipeline/replay.py`, `replay_io.py`, `replay_report.py`, `just replay`) with synthetic-record filtering, SHA-256 + canonical URL archived snapshot lookup, Spearman rank correlation, and Plan 4 `MATTR` entropy verification.
+
+### Fixed
+- **Strict Emitted $G = 1.00$ Grounding, Calibration Remediation & Public Catalog Hygiene (`credence`, `credence-docs`)**:
+  - Filtered `AuditReport.violations` to emit strictly grounded (`is_grounded=True`) findings, added fallback byline extraction and full-DOM accountability link detection, purged synthetic test leaks from `reports.json` (`85 -> 74`) and `genesis_attestations.json` (`1,862 -> 76`), and added the `v2.19 -> v2.27.0` replay addendum to `conflict-of-pun-terest.md`.
+
+## [2.26.3] - 2026-12-12
+
+### Fixed
+- **Hermetic Unit Test API-Key Isolation (`credence`)**: Added `auto_hermetic_unit_env` in `tests/conftest.py` and regression gate `test_hermetic_unit_env_scrubs_ambient_llm_keys`.
+
+## [2.26.2] - 2026-12-12
+
+### Changed
+- **Synthetic Fixture Nomenclature, 1,000-LOC Rail Naming & Tier 0 Demotion (`credence`, `credence-agent`, `credence-docs`)**:
+  - Renamed `"Golden 12"` to `"synthetic fixture benchmark suite"`, renamed `test_500_loc_ceiling_invariant` to `test_1000_loc_anti_god_file_safety_rail`, demoted `inv-dual-env-least-privilege-cicd` from Tier 0, and replaced hardcoded benchmark User-Agent with dynamic `__version__`.
+
+## [2.26.1] - 2026-12-11
+
+### Added
+- **Local-First Antigravity Benchmark Policy & Protected-`main` Release Tag Gate (`credence`, `credence-agent`)**:
+  - Added `just benchmark-tournament`, modularized `credence/pipeline/cross_model_scoring.py`, and enforced tag-only releases on branch-protected `main`.
+
+## [2.26.0] - 2026-11-28
+
+### Added
+- **Local Antigravity CLI Provider & Live 9-Model Benchmark (`credence`, `credence-docs`, `credence-agent`)**:
+  - Added `AntigravityCLIProvider` (`adapters_antigravity.py`) as the default `$0.00` `--venue auto` harness, refactored `cross_model_benchmark.py` with `SpendCapExceededError`, and recorded the live 9-model Antigravity sweep in `data/benchmarks/tournament_v2_26_results.json`.
+
+## [2.25.1] - 2026-11-28
+
+### Added
+- **Action-Owned Mk1 Eyeball PR Gate & Alphabetical Ordering Gate (`credence`, `credence-docs`, `credence-agent`)**:
+  - Added `.github/workflows/mk1-eyeball-gate.yml`, enabled Ruff `RUF022` + `test_constant_string_sets_alphabetically_sorted`, and fixed untracked-file detection in `just commit`.
+
+## [2.25.0] - 2026-11-28
+
+### Added
+- **Canonical Length-Invariant Topic Entropy Engine (`credence`, `credence-docs`, `credence-agent`)**:
+  - Added `credence/pipeline/entropy.py` (`ASTROTURF_ENTROPY_THRESHOLD = 0.30`, $\text{MATTR}_{W=50}$ scaled $1.1\times$) and consolidated 4 callers (`feeds/health.py`, `subjects/weather.py`, `subjects/analytics.py`, `pipeline/heuristics/benchmark.py`).
+
+## [2.24.1] - 2026-11-26
+
+### Changed
+- **PR-Before-Mk1-Eyeball Governance Alignment & `.venv` Preflight Resilience (`credence`, `credence-agent`, `credence-docs`)**:
+  - Aligned `inv-mk1-eyeball` and `inv-commit-before-deploy` for feature-branch PR staging prior to human sign-off, and hardened `quality.just` / `release.just` / `preflight.just` against relocated virtualenv shebangs.
+
+## [2.24.0] - 2026-11-26
+
+### Added
+- **Galileo Rule Attack Vector Mitigation & Rolling-Window Expertise Hardening (`credence`, `credence-docs`)**:
+  - Added rolling-window concordance, divergence acceleration dampening, automated `slash_domain_expertise()`, and Vector 15 cartel tests; delegated mempool consensus directly to `BayesianConsensusAggregator.compute_consensus`.
 
 ## [2.23.1] - 2026-11-23
 
