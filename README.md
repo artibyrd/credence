@@ -31,7 +31,7 @@ Start at the layer that matches your needs (standalone CLI, Terminal UI [TUI], a
 | Tier | Role | Setup Time | Launch Command / Endpoint | Guide |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Consume** | MCP Client *(your IDE connects to Credence's FastMCP 2.0 server)* | **< 60s** | Remote `https://mcp.credence.run/mcp` (or IDE `stdio` config — paste into IDE, don't run in terminal: `uvx --from git+https://github.com/artibyrd/credence credence serve --mcp`) | [MCP Quickstart](https://docs.credence.run/quickstart-mcp) |
-| **2. Contribute** | Volunteer Worker Daemon *(long-running terminal process)* | **< 2m** | `uvx --from git+https://github.com/artibyrd/credence credence worker --node https://credence.run --model google/gemini-3.8-flash --key-file ~/.credence/worker.key --max-jobs 10` *(needs `GEMINI_API_KEY` or `--model ollama/llama3.1:8b`)* | [Worker Quickstart](https://docs.credence.run/quickstart-worker) |
+| **2. Contribute** | Volunteer Worker Daemon *(long-running terminal process)* | **< 2m** | `uvx --from git+https://github.com/artibyrd/credence credence worker --node https://credence.run --model google/gemini-4-hydrogen --key-file ~/.credence/worker.key --max-jobs 10` *(needs `GEMINI_API_KEY` or `--model ollama/llama3.1:8b`)* | [Worker Quickstart](https://docs.credence.run/quickstart-worker) |
 | **3. Host & Coordinate** | Sovereign Coordinator Node *(self-hosted)* | **< 5m** | `git clone https://github.com/artibyrd/credence.git && cd credence && just ignite && just dev` *(requires `poetry` & `just` — binds `0.0.0.0:8000`, see Node Quickstart for localhost-only/offline flags; or use Docker)* | [Node Quickstart](https://docs.credence.run/quickstart-node) |
 
 ### 1. MCP AI Assistant (<60s) — Connect Claude, Cursor, Antigravity & Cline
@@ -65,7 +65,7 @@ Not getting audits fast enough on fresh URLs? Connect a worker to the **mempool*
 ```bash
 # Export your Gemini API key from Google AI Studio (PowerShell: $env:GEMINI_API_KEY="..." and replace ~ with ${HOME}) and run a bounded worker
 export GEMINI_API_KEY="<your-gemini-api-key>"
-uvx --from git+https://github.com/artibyrd/credence credence worker --node https://credence.run --model google/gemini-3.8-flash --key-file ~/.credence/worker.key --max-jobs 10
+uvx --from git+https://github.com/artibyrd/credence credence worker --node https://credence.run --model google/gemini-4-hydrogen --key-file ~/.credence/worker.key --max-jobs 10
 
 # Or run 100% local LLM inference via Ollama (https://ollama.com, $0.00 API spend; requires `ollama pull llama3.1:8b`)
 # Runs continuously until Ctrl+C; add `--max-jobs 10` to bound it

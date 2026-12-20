@@ -22,8 +22,13 @@ import httpx
 from credence.config import settings
 from credence.pipeline.adapters_antigravity import AntigravityCLIProvider, resolve_antigravity_cli_model
 from credence.pipeline.adapters_base import BaseLLMProvider, LLMResponse, resolve_provider_key
+from credence.pipeline.adapters_thinking import (
+    compute_thinking_budget_from_level,
+    compute_thinking_config,
+    compute_thinking_level_from_budget,
+)
 from credence.pipeline.adapters_vertex import VertexModelGardenProvider
-from credence.pipeline.model_registry import VALID_THINKING_LEVELS, compute_thinking_mode
+from credence.pipeline.model_registry import normalize_model_id
 
 logger = logging.getLogger(__name__)
 
@@ -45,84 +50,10 @@ __all__ = [
 ]
 
 
-_THINKING_LEVEL_TO_BUDGET: Dict[str, int] = {
-    "minimal": 0,
-    "low": 1024,
-    "medium": 4096,
-    "high": 8192,
-}
-
-
-def compute_thinking_level_from_budget(thinking_budget: int) -> str:
-    """Deterministically map a legacy integer thinking budget to a Gemini qualitative thinkingLevel."""
-    if thinking_budget < 0:
-        raise ValueError(f"thinking_budget must be >= 0, got {thinking_budget}")
-    if thinking_budget == 0:
-        return "minimal"
-    if thinking_budget <= 1024:
-        return "low"
-    if thinking_budget <= 4096:
-        return "medium"
-    return "high"
-
-
-def compute_thinking_budget_from_level(thinking_level: str) -> int:
-    """Deterministically map a qualitative thinkingLevel back to an integer thinkingBudget for budget-only models."""
-    candidate = thinking_level.strip().lower()
-    if candidate not in _THINKING_LEVEL_TO_BUDGET:
-        allowed = ", ".join(sorted(VALID_THINKING_LEVELS))
-        raise ValueError(f"Unsupported thinking_level '{thinking_level}'. Must be one of: {allowed}.")
-    return _THINKING_LEVEL_TO_BUDGET[candidate]
-
-
-def compute_thinking_config(
-    model_name: str,
-    thinking_budget: Optional[int] = None,
-    thinking_level: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
-    """Compute a mutually exclusive Gemini `thinkingConfig` payload (`thinkingLevel` OR `thinkingBudget`).
-
-    Consults `model_registry.py`'s `thinking_mode`:
-    - `"level"` (Gemini 3.8 & Gemini 4): emits ONLY `{"thinkingLevel": ...}`, never `thinkingBudget`.
-    - `"budget"` (Gemini 2.5 / 3.5 / 3.7): emits ONLY `{"thinkingBudget": N}`, never `thinkingLevel`
-      (explicit `thinking_level` maps back to budget: minimal->omit, low->1024, medium->4096, high->8192).
-    - `"none"`: returns `None`.
-    """
-    if thinking_budget is not None and thinking_budget < 0:
-        raise ValueError(f"thinking_budget must be >= 0, got {thinking_budget}")
-
-    normalized_level: Optional[str] = None
-    if thinking_level is not None:
-        candidate = thinking_level.strip().lower()
-        if candidate not in VALID_THINKING_LEVELS:
-            allowed = ", ".join(sorted(VALID_THINKING_LEVELS))
-            raise ValueError(f"Unsupported thinking_level '{thinking_level}'. Must be one of: {allowed}.")
-        normalized_level = candidate
-
-    mode = compute_thinking_mode(model_name)
-    if mode == "none":
-        return None
-
-    if mode == "level":
-        if normalized_level is not None:
-            return {"thinkingLevel": normalized_level}
-        if thinking_budget is not None:
-            return {"thinkingLevel": compute_thinking_level_from_budget(thinking_budget)}
-        return {"thinkingLevel": "medium"}
-
-    # mode == "budget" (budget-only models: Gemini 2.5 / 3.5 / 3.7, DeepSeek R1)
-    if normalized_level is not None:
-        mapped_budget = compute_thinking_budget_from_level(normalized_level)
-        return {"thinkingBudget": mapped_budget} if mapped_budget > 0 else None
-    if thinking_budget is not None and thinking_budget > 0:
-        return {"thinkingBudget": int(thinking_budget)}
-    return None
-
-
 class GeminiProvider(BaseLLMProvider):
     """Google Gemini REST API Provider supporting Gemini 3.8/4 thinkingLevel and legacy thinkingBudget."""
 
-    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-3.8-flash"):
+    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-4-hydrogen"):
         self.api_key = resolve_provider_key(
             api_key,
             "CREDENCE_GEMINI_API_KEY",
@@ -435,43 +366,15 @@ class OllamaProvider(BaseLLMProvider):
             )
 
 
-def get_llm_provider(provider_override: Optional[str] = None) -> Optional[BaseLLMProvider]:
-    """Resolve and return the appropriate LLM provider based on environment keys and settings."""
+def get_llm_provider(
+    provider_override: Optional[str] = None,
+    model_id: Optional[str] = None,
+) -> Optional[BaseLLMProvider]:
+    """Resolve and return the appropriate LLM provider configured with optional `model_id`."""
     target = (
         provider_override or os.environ.get("CREDENCE_LLM_PROVIDER") or settings.CREDENCE_LLM_PROVIDER or ""
     ).lower()
-
-    if target == "antigravity":
-        return AntigravityCLIProvider()
-    if target in ("openai_compatible", "custom") or (not target and os.environ.get("OPENAI_COMPATIBLE_BASE_URL")):
-        return OpenAICompatibleProvider()
-    if target == "deepseek" or (not target and (settings.DEEPSEEK_API_KEY or os.environ.get("DEEPSEEK_API_KEY"))):
-        return OpenAICompatibleProvider(
-            base_url="https://api.deepseek.com/v1",
-            api_key=resolve_provider_key(
-                None,
-                "DEEPSEEK_API_KEY",
-                "CREDENCE_MODEL_API_KEY",
-                setting_fallbacks=(settings.DEEPSEEK_API_KEY, settings.CREDENCE_MODEL_API_KEY),
-            ),
-            model_name=os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
-        )
-    if target == "vertex" or os.environ.get("VERTEX_BEARER_TOKEN"):
-        return VertexModelGardenProvider()
-    if target == "anthropic" or (not target and (settings.ANTHROPIC_API_KEY or os.environ.get("ANTHROPIC_API_KEY"))):
-        return ClaudeProvider()
-    if target == "openai" or (not target and (settings.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY"))):
-        return OpenAIProvider()
-    if target == "ollama" or (
-        not target
-        and (
-            settings.OLLAMA_HOST
-            or settings.OLLAMA_BASE_URL
-            or os.environ.get("OLLAMA_HOST")
-            or os.environ.get("OLLAMA_BASE_URL")
-        )
-    ):
-        return OllamaProvider()
+    clean_model = model_id.strip() if model_id and model_id.strip() else None
 
     gemini_key = resolve_provider_key(
         None,
@@ -484,8 +387,52 @@ def get_llm_provider(provider_override: Optional[str] = None) -> Optional[BaseLL
             settings.CREDENCE_MODEL_API_KEY,
         ),
     )
+
+    if not target and clean_model and normalize_model_id(clean_model).lower().startswith("gemini-") and gemini_key:
+        return GeminiProvider(api_key=gemini_key, model_name=normalize_model_id(clean_model))
+
+    if target == "antigravity":
+        return (
+            AntigravityCLIProvider(model_name=normalize_model_id(clean_model))
+            if clean_model
+            else AntigravityCLIProvider()
+        )
+    if target in ("openai_compatible", "custom") or (not target and os.environ.get("OPENAI_COMPATIBLE_BASE_URL")):
+        return OpenAICompatibleProvider(model_name=clean_model) if clean_model else OpenAICompatibleProvider()
+    if target == "deepseek" or (not target and (settings.DEEPSEEK_API_KEY or os.environ.get("DEEPSEEK_API_KEY"))):
+        return OpenAICompatibleProvider(
+            base_url="https://api.deepseek.com/v1",
+            api_key=resolve_provider_key(
+                None,
+                "DEEPSEEK_API_KEY",
+                "CREDENCE_MODEL_API_KEY",
+                setting_fallbacks=(settings.DEEPSEEK_API_KEY, settings.CREDENCE_MODEL_API_KEY),
+            ),
+            model_name=clean_model or os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
+        )
+    if target == "vertex" or os.environ.get("VERTEX_BEARER_TOKEN"):
+        return VertexModelGardenProvider(model_name=clean_model) if clean_model else VertexModelGardenProvider()
+    if target == "anthropic" or (not target and (settings.ANTHROPIC_API_KEY or os.environ.get("ANTHROPIC_API_KEY"))):
+        return ClaudeProvider(model_name=clean_model) if clean_model else ClaudeProvider()
+    if target == "openai" or (not target and (settings.OPENAI_API_KEY or os.environ.get("OPENAI_API_KEY"))):
+        return OpenAIProvider(model_name=clean_model) if clean_model else OpenAIProvider()
+    if target == "ollama" or (
+        not target
+        and (
+            settings.OLLAMA_HOST
+            or settings.OLLAMA_BASE_URL
+            or os.environ.get("OLLAMA_HOST")
+            or os.environ.get("OLLAMA_BASE_URL")
+        )
+    ):
+        return OllamaProvider(model_name=clean_model) if clean_model else OllamaProvider()
+
     if target == "gemini" or gemini_key:
         if gemini_key:
-            return GeminiProvider(api_key=gemini_key)
+            return (
+                GeminiProvider(api_key=gemini_key, model_name=normalize_model_id(clean_model))
+                if clean_model
+                else GeminiProvider(api_key=gemini_key)
+            )
 
     return None

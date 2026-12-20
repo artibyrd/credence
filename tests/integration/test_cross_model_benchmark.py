@@ -330,14 +330,18 @@ def test_cross_model_tournament_execution_and_serialization(tmp_path: Path):
 
 @pytest.mark.integration
 def test_committed_tournament_artifact_schema_cap_and_provenance():
-    """Read-only validation of committed tournament artifacts: schema, spend cap, and provenance."""
-    from credence.pipeline.model_registry import get_model_spec
+    """Read-only validation of committed tournament artifacts: schema, spend cap, and provenance.
+
+    Historical benchmark artifacts (model_garden_tournament_results.json and archived tournament_v*.json)
+    may reference deprecated or retired models without blocking ongoing model lifecycle transitions.
+    """
+    from credence.pipeline.model_registry import VALID_STATUSES, get_model_spec
 
     assert BENCHMARK_OUTPUT_PATH.exists(), f"Missing committed artifact: {BENCHMARK_OUTPUT_PATH}"
     historical = json.loads(BENCHMARK_OUTPUT_PATH.read_text(encoding="utf-8"))
 
     assert historical["tournament_version"].startswith("v")
-    assert historical["run_mode"] in {"historical_snapshot", "live_empirical"}
+    assert historical["run_mode"] in {"historical_snapshot", "illustrative_projection", "live_empirical"}
     assert historical["corpus_articles_count"] == 104
     assert historical["models_evaluated_count"] == len(historical["models"])
     assert historical["hard_spend_ceiling_usd"] <= 6.00
@@ -357,7 +361,9 @@ def test_committed_tournament_artifact_schema_cap_and_provenance():
         for model_id, m_stats in payload["models"].items():
             spec = get_model_spec(model_id)
             assert spec is not None, f"Unregistered model '{model_id}' in {live_artifact.name}"
-            assert spec.status == "active", f"Inactive model '{model_id}' in {live_artifact.name}"
+            assert spec.status in VALID_STATUSES, (
+                f"Invalid lifecycle status '{spec.status}' for '{model_id}' in {live_artifact.name}"
+            )
             assert m_stats.get("completed_articles", 0) > 0, (
                 f"Model '{model_id}' in {live_artifact.name} recorded 0 completed articles."
             )
@@ -409,7 +415,7 @@ def test_active_gemini4_benchmark_configs_and_pricing_parity():
     from credence.pipeline.cross_model_benchmark import ACTIVE_BENCHMARK_CONFIGS, MODEL_PRICING
     from credence.pipeline.model_registry import VALID_THINKING_LEVELS, get_model_spec
 
-    expected_models = ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]
+    expected_models = ["gemini-4-hydrogen", "gemini-helium", "gemini-4-neon", "gemini-4-carbon"]
     configured_models = [cfg[0] for cfg in ACTIVE_BENCHMARK_CONFIGS]
     assert configured_models == expected_models
 
@@ -450,8 +456,8 @@ async def test_cross_model_benchmark_fixture_emits_thinking_level_only():
         assert len(metrics) == 1 + len(ACTIVE_BENCHMARK_CONFIGS)
         assert [m.model_name for m in metrics] == [
             "offline-heuristic",
-            "gemini-3.8-flash",
             "gemini-4-hydrogen",
+            "gemini-helium",
             "gemini-4-neon",
             "gemini-4-carbon",
         ]

@@ -45,9 +45,9 @@ def test_cost_profile_presets_structure() -> None:
     assert econ_cfg.default_thinking_level == "low"
     assert econ_cfg.escalation_thinking_level == "low"
     assert econ_cfg.triage_thinking_level == "minimal"
-    assert econ_cfg.primary_model == "gemini-3.8-flash"
-    assert econ_cfg.escalation_model == "gemini-3.8-flash"
-    assert econ_cfg.triage_model == "gemini-3.8-flash"
+    assert econ_cfg.primary_model == "gemini-4-hydrogen"
+    assert econ_cfg.escalation_model == "gemini-4-hydrogen"
+    assert econ_cfg.triage_model == "gemini-4-hydrogen"
     assert econ_cfg.concurrency_limit == 2
 
     # Free Profile Invariants
@@ -58,9 +58,9 @@ def test_cost_profile_presets_structure() -> None:
     assert free_cfg.default_thinking_level == "minimal"
     assert free_cfg.escalation_thinking_level == "minimal"
     assert free_cfg.triage_thinking_level == "minimal"
-    assert free_cfg.primary_model == "gemini-3.8-flash"
-    assert free_cfg.escalation_model == "gemini-3.8-flash"
-    assert free_cfg.triage_model == "gemini-3.8-flash"
+    assert free_cfg.primary_model == "gemini-4-hydrogen"
+    assert free_cfg.escalation_model == "gemini-4-hydrogen"
+    assert free_cfg.triage_model == "gemini-4-hydrogen"
     assert free_cfg.max_article_words == 1500
     assert free_cfg.concurrency_limit == 1
 
@@ -72,9 +72,9 @@ def test_cost_profile_presets_structure() -> None:
     assert bal_cfg.default_thinking_level == "medium"
     assert bal_cfg.escalation_thinking_level == "medium"
     assert bal_cfg.triage_thinking_level == "minimal"
-    assert bal_cfg.primary_model == "gemini-3.8-flash"
+    assert bal_cfg.primary_model == "gemini-4-hydrogen"
     assert bal_cfg.escalation_model == "gemini-4-neon"
-    assert bal_cfg.triage_model == "gemini-3.8-flash"
+    assert bal_cfg.triage_model == "gemini-4-hydrogen"
     assert bal_cfg.max_article_words == 3000
     assert bal_cfg.concurrency_limit == 3
 

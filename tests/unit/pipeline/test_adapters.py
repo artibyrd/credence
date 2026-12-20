@@ -10,10 +10,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from credence.pipeline.adapters import (
+    AntigravityCLIProvider,
     ClaudeProvider,
     GeminiProvider,
     LLMResponse,
     OllamaProvider,
+    OpenAICompatibleProvider,
     OpenAIProvider,
     VertexModelGardenProvider,
     compute_thinking_config,
@@ -79,9 +81,9 @@ async def test_gemini_provider_generate_success():
 
 
 @pytest.mark.unit
-def test_gemini_provider_defaults_to_gemini_3_8_flash():
+def test_gemini_provider_defaults_to_gemini_4_hydrogen():
     provider = GeminiProvider(api_key="fake-gemini-key")
-    assert provider.model_name == "gemini-3.8-flash"
+    assert provider.model_name == "gemini-4-hydrogen"
 
 
 @pytest.mark.unit
@@ -98,6 +100,7 @@ def test_gemini_provider_defaults_to_gemini_3_8_flash():
         ("gemini-3.8-flash", 16384, None, {"thinkingLevel": "high"}),
         # Explicit thinking_level overrides budget and strictly excludes thinkingBudget
         ("gemini-4-hydrogen", 4096, "low", {"thinkingLevel": "low"}),
+        ("gemini-helium", 2048, "high", {"thinkingLevel": "high"}),
         ("gemini-4-argon", None, "medium", {"thinkingLevel": "medium"}),
         ("gemini-4-neon", None, None, {"thinkingLevel": "medium"}),
         ("gemini-4-carbon", 512, "HIGH", {"thinkingLevel": "high"}),
@@ -403,3 +406,56 @@ def test_get_llm_provider_resolution():
     with patch.dict("os.environ", {"OLLAMA_BASE_URL": "http://test:11434"}, clear=True):
         p = get_llm_provider("ollama")
         assert isinstance(p, OllamaProvider)
+
+
+@pytest.mark.unit
+def test_get_llm_provider_forwards_model_id_to_all_providers():
+    """Verify get_llm_provider(provider_override, model_id) configures every concrete adapter."""
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "gem-key"}, clear=True):
+        p_gem = get_llm_provider("gemini", model_id="gemini-4-neon")
+        assert isinstance(p_gem, GeminiProvider)
+        assert p_gem.model_name == "gemini-4-neon"
+
+        p_gem_prefixed = get_llm_provider(model_id="google/gemini-4-carbon")
+        assert isinstance(p_gem_prefixed, GeminiProvider)
+        assert p_gem_prefixed.model_name == "gemini-4-carbon"
+
+    with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "ant-key", "GEMINI_API_KEY": "gem-key"}, clear=True):
+        # Gemini model_id resolves to GeminiProvider when GEMINI_API_KEY is available
+        p_auto_gem = get_llm_provider(model_id="gemini-4-neon")
+        assert isinstance(p_auto_gem, GeminiProvider)
+        assert p_auto_gem.model_name == "gemini-4-neon"
+
+        p_claude = get_llm_provider("anthropic", model_id="claude-sonnet-5-5")
+        assert isinstance(p_claude, ClaudeProvider)
+        assert p_claude.model_name == "claude-sonnet-5-5"
+
+    with patch.dict("os.environ", {"OPENAI_API_KEY": "oai-key"}, clear=True):
+        p_oai = get_llm_provider("openai", model_id="gpt-4o-mini")
+        assert isinstance(p_oai, OpenAIProvider)
+        assert p_oai.model_name == "gpt-4o-mini"
+
+    with patch.dict("os.environ", {"OLLAMA_BASE_URL": "http://test:11434"}, clear=True):
+        p_oll = get_llm_provider("ollama", model_id="qwen2.5:14b")
+        assert isinstance(p_oll, OllamaProvider)
+        assert p_oll.model_name == "qwen2.5:14b"
+
+    with patch.dict("os.environ", {"VERTEX_BEARER_TOKEN": "tok"}, clear=True):
+        p_vtx = get_llm_provider("vertex", model_id="meta/llama-3.3-70b-instruct-maas")
+        assert isinstance(p_vtx, VertexModelGardenProvider)
+        assert p_vtx.model_name == "meta/llama-3.3-70b-instruct-maas"
+
+    with patch("shutil.which", return_value="/usr/bin/agy"):
+        p_agy = get_llm_provider("antigravity", model_id="gemini-helium")
+        assert isinstance(p_agy, AntigravityCLIProvider)
+        assert p_agy.model_name == "gemini-helium"
+
+    with patch.dict("os.environ", {"OPENAI_COMPATIBLE_BASE_URL": "http://localhost:8000/v1"}, clear=True):
+        p_compat = get_llm_provider("openai_compatible", model_id="gemma-3-27b")
+        assert isinstance(p_compat, OpenAICompatibleProvider)
+        assert p_compat.model_name == "gemma-3-27b"
+
+    with patch.dict("os.environ", {"DEEPSEEK_API_KEY": "ds-key"}, clear=True):
+        p_ds = get_llm_provider("deepseek", model_id="deepseek-r1")
+        assert isinstance(p_ds, OpenAICompatibleProvider)
+        assert p_ds.model_name == "deepseek-r1"

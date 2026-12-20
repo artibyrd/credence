@@ -46,6 +46,7 @@ from credence.pipeline.cross_model_scoring import (
     MODEL_PRICING,
     ModelEvaluationMetric,
     SpendCapExceededError,
+    UnpricedModelError,
     build_corpus_batch_prompt,
     build_corpus_tournament_prompt,
     compute_call_cost_usd,
@@ -70,21 +71,22 @@ console = Console()
 DEFAULT_MAX_SPEND_USD = 6.00
 DEFAULT_CORPUS_PATH = Path(__file__).resolve().parent / "heuristics" / "corpus" / "calibration_corpus_v1.json"
 
-# Active Antigravity-aligned Gemini 3.8 & Gemini 4 fixture benchmark configs: (model_id, thinking_level, label)
+# Active Antigravity-aligned Gemini 4 & Helium fixture benchmark configs: (model_id, thinking_level, label)
 ACTIVE_BENCHMARK_CONFIGS: List[Tuple[str, str, str]] = [
-    ("gemini-3.8-flash", "medium", "gemini-3.8-flash"),
     ("gemini-4-hydrogen", "low", "gemini-4-hydrogen"),
+    ("gemini-helium", "high", "gemini-helium"),
     ("gemini-4-neon", "medium", "gemini-4-neon"),
     ("gemini-4-carbon", "high", "gemini-4-carbon"),
 ]
 
 # Full multi-provider tournament candidate lineup: (model_id, thinking_level, family_label)
 TOURNAMENT_CANDIDATE_CONFIGS: List[Tuple[str, Optional[str], str]] = [
-    ("gemini-3.8-flash", "medium", "Google Gemini 3.8"),
     ("gemini-4-hydrogen", "low", "Google Gemini 4"),
-    ("gemini-4-argon", "medium", "Google Gemini 4"),
+    ("gemini-helium", "high", "Google Gemini 4"),
     ("gemini-4-neon", "medium", "Google Gemini 4"),
     ("gemini-4-carbon", "high", "Google Gemini 4"),
+    ("gemini-3.8-flash", "medium", "Google Gemini 3.8"),
+    ("gemini-4-argon", "medium", "Google Gemini 4"),
     ("claude-sonnet-5-5", "medium", "Anthropic Claude 5.5"),
     ("claude-opus-5-5", "high", "Anthropic Claude 5.5"),
     ("deepseek-r1", None, "DeepSeek Reasoning"),
@@ -122,6 +124,7 @@ __all__ = [
     "TOURNAMENT_CANDIDATE_CONFIGS",
     "ModelEvaluationMetric",
     "SpendCapExceededError",
+    "UnpricedModelError",
     "build_cli_parser",
     "build_corpus_batch_prompt",
     "build_corpus_tournament_prompt",
@@ -139,6 +142,19 @@ __all__ = [
     "run_full_cross_model_benchmark",
     "run_model_benchmark_fixture",
 ]
+
+
+def _is_non_billable_provider(provider: Optional[BaseLLMProvider]) -> bool:
+    """Return True when a provider runs on a $0.00 local/self-hosted surface (agy, Ollama, localhost vLLM)."""
+    if provider is None:
+        return True
+    if isinstance(provider, (AntigravityCLIProvider, OllamaProvider)):
+        return True
+    if isinstance(provider, OpenAICompatibleProvider):
+        base = getattr(provider, "base_url", "").lower()
+        if "localhost" in base or "127.0.0.1" in base:
+            return True
+    return False
 
 
 def resolve_provider_for_model(
@@ -276,7 +292,15 @@ def compute_dry_run_plan(
             provider = resolve_provider_for_model(model_id, venue=venue)
             has_creds = bool(provider is not None and provider.has_credentials())
             is_agy = isinstance(provider, AntigravityCLIProvider)
-            resolved_venue = "Antigravity" if is_agy else ("api" if provider is not None else "unavailable")
+            is_non_billable = _is_non_billable_provider(provider)
+            if is_agy:
+                resolved_venue = "Antigravity"
+            elif isinstance(provider, OllamaProvider):
+                resolved_venue = "ollama"
+            elif is_non_billable and provider is not None:
+                resolved_venue = "local"
+            else:
+                resolved_venue = "api" if provider is not None else "unavailable"
             est_in = est_prompt_tokens_total
             est_out = total_docs * _ESTIMATED_COMPLETION_TOKENS
             est_think = (
@@ -284,7 +308,9 @@ def compute_dry_run_plan(
                 if compute_thinking_mode(model_id) == "none"
                 else total_docs * _ESTIMATED_THINKING_TOKENS.get(thinking_level, 0)
             )
-            est_cost = 0.0 if is_agy else compute_call_cost_usd(model_id, est_in, est_out, est_think)
+            est_cost = (
+                0.0 if is_non_billable else compute_call_cost_usd(model_id, est_in, est_out, est_think, venue="api")
+            )
 
         estimated_all_spend += est_cost
         if has_creds:
@@ -328,6 +354,7 @@ async def _evaluate_model_on_corpus(
 ) -> Dict[str, Any]:
     """Evaluate a single candidate model across all corpus articles under the shared spend tracker."""
     is_agy = isinstance(provider, AntigravityCLIProvider)
+    is_non_billable = _is_non_billable_provider(provider)
     effective_batch = 1 if model_id == "offline-heuristic" else max(1, batch_size)
     batches = [list(articles[i : i + effective_batch]) for i in range(0, len(articles), effective_batch)]
 
@@ -393,7 +420,9 @@ async def _evaluate_model_on_corpus(
         est_think = (
             0 if compute_thinking_mode(model_id) == "none" else _ESTIMATED_THINKING_TOKENS.get(thinking_level, 0)
         )
-        est_call_cost = 0.0 if is_agy else compute_call_cost_usd(model_id, est_in, est_out, est_think)
+        est_call_cost = (
+            0.0 if is_non_billable else compute_call_cost_usd(model_id, est_in, est_out, est_think, venue="api")
+        )
 
         async with spend.lock:
             if abort_model:
@@ -434,8 +463,10 @@ async def _evaluate_model_on_corpus(
 
             actual_cost = (
                 0.0
-                if is_agy
-                else compute_call_cost_usd(model_id, resp.prompt_tokens, resp.completion_tokens, resp.thinking_tokens)
+                if is_non_billable
+                else compute_call_cost_usd(
+                    model_id, resp.prompt_tokens, resp.completion_tokens, resp.thinking_tokens, venue="api"
+                )
             )
             async with spend.lock:
                 spend.cumulative_spend_usd += actual_cost
@@ -493,7 +524,14 @@ async def _evaluate_model_on_corpus(
 
     cost_per_1k = (model_spend_usd / completed_articles) * 1000.0 if completed_articles > 0 else 0.0
     comm_in = corpus_prompt_tokens_est if is_agy else total_in
-    comm_cost = compute_call_cost_usd(model_id, comm_in, total_out, total_think)
+    comm_cost = compute_call_cost_usd(
+        model_id,
+        comm_in,
+        total_out,
+        total_think,
+        allow_unpriced=is_non_billable,
+        venue=None if is_non_billable else "api",
+    )
     comm_cost_per_1k = (comm_cost / completed_articles) * 1000.0 if completed_articles > 0 else 0.0
 
     entry: Dict[str, Any] = {
@@ -654,9 +692,9 @@ async def run_model_benchmark_fixture(
             g_rate = (grounded / len(validated)) * 100 if validated else 100.0
             cost_audit = (
                 0.0
-                if resp.provider_name == "antigravity"
+                if resp.provider_name in ("antigravity", "ollama")
                 else compute_call_cost_usd(
-                    config_label, resp.prompt_tokens, resp.completion_tokens, resp.thinking_tokens
+                    config_label, resp.prompt_tokens, resp.completion_tokens, resp.thinking_tokens, venue="api"
                 )
             )
             results.append(

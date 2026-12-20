@@ -63,13 +63,13 @@ def build_parser() -> argparse.ArgumentParser:
     # check (alias: audit)
     p_check = subparsers.add_parser("check", aliases=["audit"], help="Run comprehensive epistemic audit on target URL")
     p_check.add_argument("url", help="Target webpage URL")
-    p_check.add_argument("--profile", default="free", choices=["free", "balanced", "ultra"])
+    p_check.add_argument("--profile", default="free", choices=["offline", "free", "economy", "balanced", "ultra"])
     p_check.add_argument("--format", default="human", choices=["human", "json", "compact", "ndjson", "tsv"])
 
     # evaluate
     p_eval = subparsers.add_parser("evaluate", help="Audit standalone text from argument or stdin")
     p_eval.add_argument("text", nargs="?", help="Text to audit")
-    p_eval.add_argument("--profile", default="free", choices=["free", "balanced", "ultra"])
+    p_eval.add_argument("--profile", default="free", choices=["offline", "free", "economy", "balanced", "ultra"])
     p_eval.add_argument("--format", default="human", choices=["human", "json"])
 
     # report (alias: lookup)
@@ -353,7 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_models.add_argument(
         "--live",
         action="store_true",
-        help="Query live Gemini API catalog to surface newly released or retired models",
+        help="Query live Gemini API and Antigravity (`agy models`) catalogs to surface newly released or missing models",
     )
     p_models.add_argument(
         "--horizon-days",
@@ -436,7 +436,7 @@ def build_parser() -> argparse.ArgumentParser:
     # worker
     p_worker = subparsers.add_parser("worker", help="Launch distributed volunteer worker daemon")
     p_worker.add_argument("--node", default="https://credence.run", help="Target coordinator node URL")
-    p_worker.add_argument("--model", default="google/gemini-3.8-flash", help="Model slug or URI")
+    p_worker.add_argument("--model", default="google/gemini-4-hydrogen", help="Model slug or URI")
     p_worker.add_argument("--api-base", default=None, help="Custom API base URL for OpenAI-compatible models")
     p_worker.add_argument("--api-key", default=None, help="Custom API key")
     p_worker.add_argument("--key-file", dest="key_file", default=None, help="Custom Ed25519 worker key file path")
