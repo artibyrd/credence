@@ -7,6 +7,7 @@ Validates:
 """
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -742,7 +743,9 @@ process.stdout.write(JSON.stringify({{
         encoding="utf-8",
     )
 
-    proc = subprocess.run(["/usr/bin/node", str(runner)], capture_output=True, text=True, check=False, timeout=30)
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary must be available on PATH"
+    proc = subprocess.run([node_bin, str(runner)], capture_output=True, text=True, check=False, timeout=30)
     assert proc.returncode == 0, f"Node catalog verifier failed:\n{proc.stderr}"
     summary = json.loads(proc.stdout)
     assert summary["failures"] == [], f"Node WebCrypto failures: {summary['failures'][:5]}"

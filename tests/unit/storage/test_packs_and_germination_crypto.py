@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -359,7 +360,7 @@ async def test_export_catalog_and_pack_reproducible_third_party_verification_and
         rep, sp, err = verify_attestation_dict(item)
         assert rep is not None and sp is not None and err is None, f"Failed Python verify: {err}"
 
-    # Verify via real /usr/bin/node workstation-crypto.js::verifyAuditReport
+    # Verify via real Node workstation-crypto.js::verifyAuditReport
     repo_root = Path(__file__).resolve().parents[3]
     crypto_js = repo_root / "web" / "assets" / "workstation-crypto.js"
     runner = tmp_path / "verify_exported.mjs"
@@ -379,7 +380,9 @@ process.stdout.write(JSON.stringify(results));
 """.strip(),
         encoding="utf-8",
     )
-    proc = subprocess.run(["/usr/bin/node", str(runner)], capture_output=True, text=True, check=False, timeout=15)
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary must be available on PATH"
+    proc = subprocess.run([node_bin, str(runner)], capture_output=True, text=True, check=False, timeout=15)
     assert proc.returncode == 0, f"Node verify failed: {proc.stderr}"
     js_results = json.loads(proc.stdout)
     assert len(js_results) == 4

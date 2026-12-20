@@ -1,5 +1,6 @@
 """Unit tests for Ed25519 Cryptographic Node Identity and Signed Attestations."""
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -342,8 +343,10 @@ process.stdout.write(JSON.stringify({{ results, rejectionChecks }}));
         encoding="utf-8",
     )
 
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary must be available on PATH"
     proc = subprocess.run(
-        ["/usr/bin/node", str(runner_mjs)],
+        [node_bin, str(runner_mjs)],
         capture_output=True,
         text=True,
         check=False,
@@ -600,8 +603,10 @@ process.stdout.write(JSON.stringify(out));
         encoding="utf-8",
     )
 
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary must be available on PATH"
     proc = subprocess.run(
-        ["/usr/bin/node", str(runner_mjs)],
+        [node_bin, str(runner_mjs)],
         capture_output=True,
         text=True,
         check=False,
