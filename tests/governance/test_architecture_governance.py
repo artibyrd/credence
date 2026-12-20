@@ -592,3 +592,56 @@ def test_all_audit_queries_enforce_public_audit_clause() -> None:
     assert not violations, "Unfiltered select/join Audit queries missing public_audit_clause():\n" + "\n".join(
         f"  - {v}" for v in sorted(set(violations))
     )
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_zero_hardcoded_absolute_tool_paths_in_tests() -> None:
+    """Verify tests resolve CLI binaries via shutil.which()/PATH rather than OS-specific /usr/bin paths.
+
+    Prevents cross-runner CI regressions (e.g., `/usr/bin/node` existing locally
+    on Linux while GitHub Actions `ubuntu-latest` places `node` elsewhere on PATH).
+    """
+    forbidden_prefixes = ("/" + "usr/bin/", "/" + "usr/local/bin/")
+    tests_root = REPO_ROOT / "tests"
+    violations: list[str] = []
+
+    def _is_forbidden_binary_literal(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value.strip()
+            if val == "/" + "usr/bin/env":
+                return None
+            if any(val.startswith(prefix) for prefix in forbidden_prefixes):
+                return val
+        return None
+
+    for py_file in sorted(tests_root.rglob("*.py")):
+        if "__pycache__" in py_file.parts or py_file.resolve() == Path(__file__).resolve():
+            continue
+        source = py_file.read_text(encoding="utf-8")
+        if "/usr/bin/" not in source and "/usr/local/bin/" not in source:
+            continue
+        tree = ast.parse(source, filename=str(py_file))
+        rel = py_file.relative_to(REPO_ROOT)
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+                hit = _is_forbidden_binary_literal(node.elts[0])
+                if hit:
+                    violations.append(f"{rel}:L{node.lineno} ({hit})")
+            elif isinstance(node, ast.Call):
+                fn_name = ""
+                if isinstance(node.func, ast.Attribute):
+                    fn_name = node.func.attr
+                elif isinstance(node.func, ast.Name):
+                    fn_name = node.func.id
+                if fn_name in ("run", "Popen", "call", "check_call", "check_output", "create_subprocess_exec"):
+                    for arg in node.args:
+                        hit = _is_forbidden_binary_literal(arg)
+                        if hit:
+                            violations.append(f"{rel}:L{node.lineno} ({hit})")
+
+    assert not violations, (
+        "Hardcoded absolute binary paths found in tests (use shutil.which('<tool>') instead):\n"
+        + "\n".join(f"  - {v}" for v in sorted(set(violations)))
+    )
