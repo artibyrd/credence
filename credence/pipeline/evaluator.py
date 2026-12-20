@@ -14,7 +14,6 @@ Orchestrates:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from datetime import datetime, timezone
@@ -29,7 +28,8 @@ from credence.identity import load_or_create_node_identity, sign_audit_report
 from credence.ingestion.extractor import ExtractedContent
 from credence.ingestion.snapshot import DualCaptureResult, capture_webpage_fastpath
 from credence.models import Audit, Snapshot, Violation, public_audit_clause
-from credence.pipeline.adapters import BaseLLMProvider, LLMResponse, get_llm_provider
+from credence.pipeline.adapters import BaseLLMProvider, get_llm_provider
+from credence.pipeline.evaluator_routing import run_routed_llm_evaluation
 from credence.pipeline.governor import (
     check_budget_before_call,
     record_token_usage,
@@ -49,13 +49,7 @@ from credence.pipeline.scoring import (
     compute_sourcing_ratios,
     compute_suspicion_density,
 )
-from credence.pipeline.subagents import (
-    build_cluster_specialist_prompt,
-    build_satire_provenance_prompt,
-    parse_cluster_response,
-    parse_satire_response,
-    validate_all_violations,
-)
+from credence.pipeline.subagents import validate_all_violations
 from credence.taxonomy_loader import TaxonomyRegistry, registry
 
 logger = logging.getLogger(__name__)
@@ -80,8 +74,11 @@ async def evaluate_snapshot(
     clusters = active_reg.get_granular_evaluation_clusters(max_rules_per_cluster=6)
 
     # Resolve active provider BEFORE evaluating quota/credential status (multi-model sovereignty)
-    provider = provider or get_llm_provider()
     force_offline = profile_override is not None and profile_override.profile == CostProfile.OFFLINE
+    provider_injected = provider is not None
+    if provider is None and not force_offline:
+        primary_model_id = profile_override.primary_model if profile_override else None
+        provider = get_llm_provider(model_id=primary_model_id)
     quota_preserved = force_offline or provider is None or not provider.has_credentials()
 
     if session is not None and not quota_preserved:
@@ -111,68 +108,27 @@ async def evaluate_snapshot(
 
     if provider is not None and not quota_preserved:
         try:
-            model_name = provider.model_name
-            triage_level = profile_override.triage_thinking_level if profile_override else "low"
-            cluster_level = profile_override.default_thinking_level if profile_override else "medium"
-            # 1a. Satire evaluation via LLM
-            satire_prompt = build_satire_provenance_prompt(snapshot.extracted, reg=active_reg)
-            satire_resp = await provider.generate(satire_prompt, thinking_level=triage_level)
-            satire_verdict = parse_satire_response(satire_resp.text)
-            if satire_verdict.is_satire or snapshot.extracted.is_satire_cue:
-                is_satire = True
-                content_type = satire_verdict.classification if satire_verdict.is_satire else "SATIRE_PARODY"
-                satire_notes = (
-                    satire_verdict.notes
-                    or f"Satire cues: {', '.join(satire_verdict.satire_cues_found or snapshot.extracted.satire_cue_reasons)}"
-                )
-
-            # 1b. Granular Cluster-Level Specialist Swarm
-            specialist_tasks = []
-            for cluster in clusters:
-                # Find matching catalog domain
-                cat = next(
-                    (
-                        c
-                        for c in active_reg.list_catalogs()
-                        if any(
-                            cl.cluster_id == cluster.cluster_id or cluster.cluster_id.startswith(cl.cluster_id)
-                            for cl in c.clusters
-                        )
-                    ),
-                    None,
-                )
-                domain_name = cat.domain if cat else "GENERAL"
-                p_text = build_cluster_specialist_prompt(cluster, snapshot.extracted, domain_name=domain_name)
-                specialist_tasks.append((cluster, domain_name, provider.generate(p_text, thinking_level=cluster_level)))
-
-            results = await asyncio.gather(*[t[2] for t in specialist_tasks], return_exceptions=True)
-            total_prompt_tok = satire_resp.prompt_tokens
-            total_comp_tok = satire_resp.completion_tokens
-            total_think_tok = satire_resp.thinking_tokens
-
-            existing_keys = {(v.rule_id, v.quote_or_element) for v in discovered_violations}
-            for (cluster, domain_name, _), resp in zip(specialist_tasks, results, strict=True):
-                if isinstance(resp, LLMResponse):
-                    total_prompt_tok += resp.prompt_tokens
-                    total_comp_tok += resp.completion_tokens
-                    total_think_tok += resp.thinking_tokens
-                    parsed_rep = parse_cluster_response(resp.text, cluster, domain_name=domain_name, reg=active_reg)
-                    for v in parsed_rep.violations:
-                        if (v.rule_id, v.quote_or_element) not in existing_keys:
-                            discovered_violations.append(v)
-                            existing_keys.add((v.rule_id, v.quote_or_element))
-
-            total_tokens_used = total_prompt_tok + total_comp_tok + total_think_tok
-
-            if session is not None:
-                await record_token_usage(
-                    session=session,
-                    model_name=provider.model_name,
-                    prompt_tokens=total_prompt_tok,
-                    completion_tokens=total_comp_tok,
-                    thinking_tokens=total_think_tok,
-                    caller="evaluator_pipeline",
-                )
+            routed = await run_routed_llm_evaluation(
+                snapshot=snapshot,
+                clusters=clusters,
+                active_reg=active_reg,
+                primary_provider=provider,
+                provider_injected=provider_injected,
+                profile_override=profile_override,
+                dom_structural_violations=dom_structural_violations,
+                initial_is_satire=is_satire,
+                initial_content_type=content_type,
+                initial_satire_notes=satire_notes,
+                session=session,
+                provider_resolver=get_llm_provider,
+                record_usage_fn=record_token_usage,
+            )
+            is_satire = routed.is_satire
+            content_type = routed.content_type
+            satire_notes = routed.satire_notes
+            discovered_violations = routed.violations
+            model_name = routed.model_name
+            total_tokens_used = routed.total_tokens_used
             used_llm = True
         except Exception as e:
             logger.warning("LLM provider evaluation failed, falling back to offline heuristics: %s", e)
@@ -248,8 +204,8 @@ async def evaluate_snapshot(
 
     # Step 5: Truthful Attestation Tagging & Structural Disclosure
     if used_llm and not quota_preserved:
-        eval_method = f"llm_multi_agent_{provider.model_name if provider else 'active'}"
-        eval_model = provider.model_name if provider else (model_name or "unknown_llm")
+        eval_model = model_name or (provider.model_name if provider else "unknown_llm")
+        eval_method = f"llm_multi_agent_{eval_model}"
     else:
         from credence.config import settings
 

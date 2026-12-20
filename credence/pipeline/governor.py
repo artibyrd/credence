@@ -81,7 +81,7 @@ def compute_call_cost(
         model_name,
         MODEL_PRICING_PER_MILLION.get(
             normalized,
-            MODEL_PRICING_PER_MILLION.get("gemini-3.8-flash", {"prompt": 0.10, "completion": 0.40, "thinking": 0.40}),
+            MODEL_PRICING_PER_MILLION.get("gemini-4-hydrogen", {"prompt": 0.15, "completion": 0.60, "thinking": 0.60}),
         ),
     )
 

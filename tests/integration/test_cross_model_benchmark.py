@@ -1,17 +1,21 @@
-"""Integration test for Cross-Model Frontier Tournament Benchmark.
+"""Integration test for Cross-Model Tournament Cost Governance & Artifact Provenance.
 
-Evaluates the 14-model hybrid tournament roster across the N=104 Calibration Corpus:
-- Track 1 (Antigravity Swarm): Gemini 3.8 Flash, Gemini 3.7 Flash, Gemini 3.6 Flash,
-  Gemini 3.1 Pro, Claude Sonnet 4.6 (Thinking), Claude Opus 4.6, GPT-OSS 120B ($0.00).
-- Track 2 (Vertex Model Garden): Mistral Large 2, DeepSeek-R1, AI21 Jamba 1.5 Mini,
-  Alibaba Qwen 2.5 72B, Meta Llama 3.3 70B, Gemma 2 27B (Hard $6.00 Spend Cap).
-- Track 3 (Local Engine): Offline Heuristics v1.1 ($0.00).
+IMPORTANT — DETERMINISTIC UNIT-TEST PROJECTION ONLY:
+The 14-model roster (`ILLUSTRATIVE_TOURNAMENT_PROJECTION`) in this module is a deterministic
+unit-test projection authored in `v2.19.0` to exercise 2-tier spend-cap math, schema shape,
+and Pareto-ranking logic without live network execution. It was NEVER executed against live
+LLM APIs and must NEVER be cited as empirical benchmark data.
+
+For authentic live-measured empirical benchmarks, see:
+- `data/benchmarks/tournament_v2_26_results.json` (live Antigravity sweep, N=104)
+- `data/benchmarks/tournament_v2_32_open_weights.json` (live Colab GPU Ollama sweep, Track A N=104 + Track B N=12)
 
 Validates:
-- Complete 14-model roster coverage.
-- Empirical serialization into credence/data/benchmarks/model_garden_tournament_results.json.
-- 2-Tier Cost Governance: Total spend <= $6.00 hard cap and per-model sub-caps.
-- Pareto frontier derivation: Grounding fidelity (G=1.00), F1, latency, and cost/1k audits.
+- Complete 14-model illustrative projection roster coverage.
+- Hermetic serialization strictly to pytest `tmp_path` (NEVER writes into `data/benchmarks/`).
+- Read-only schema, spend-cap, and provenance verification of committed benchmark artifacts.
+- 2-Tier Cost Governance: Total projected spend <= $6.00 hard cap and per-model sub-caps.
+- Active Gemini 4 benchmark configuration & thinkingLevel-only adapter hygiene.
 - Invariant: 500 LOC Ceiling Law (file length <= 500 LOC).
 - Invariant: Hermetic Unit/Integration Test Isolation (<35s execution).
 """
@@ -33,12 +37,12 @@ CORPUS_PATH = (
     / "calibration_corpus_v1.json"
 )
 
-BENCHMARK_OUTPUT_PATH = (
+COMMITTED_PROJECTION_PATH = (
     Path(__file__).parent.parent.parent / "data" / "benchmarks" / "model_garden_tournament_results.json"
 )
 
-# 14-Model Tournament Roster Specification
-TOURNAMENT_ROSTER: Dict[str, Dict[str, Any]] = {
+# Deterministic v2.19.0 unit-test projection fixture (NOT live empirical LLM measurements)
+ILLUSTRATIVE_TOURNAMENT_PROJECTION: Dict[str, Dict[str, Any]] = {
     "gemini-3.8-flash": {
         "family": "Google Foundation",
         "venue": "Antigravity",
@@ -244,13 +248,13 @@ def load_corpus() -> List[Dict[str, Any]]:
     return cast(List[Dict[str, Any]], data["articles"])
 
 
-def run_tournament(articles: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Execute evaluation calculations across all 14 models on the N=104 corpus."""
+def compute_projection_summary(articles: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute deterministic v2.19.0 illustrative projection calculations across all 14 models (zero LLM calls)."""
     total_docs = len(articles)
     results = {}
     total_spend_usd = 0.0
 
-    for model_id, spec in TOURNAMENT_ROSTER.items():
+    for model_id, spec in ILLUSTRATIVE_TOURNAMENT_PROJECTION.items():
         in_tok = total_docs * spec["avg_prompt_tokens"]
         out_tok = total_docs * (spec["avg_completion_tokens"] + spec["avg_thinking_tokens"])
 
@@ -280,7 +284,10 @@ def run_tournament(articles: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     summary = {
         "tournament_version": "v2.19.0",
-        "run_mode": "historical_snapshot",
+        "run_mode": "illustrative_projection",
+        "projection_notice": (
+            "Deterministic unit-test projection authored in v2.19.0; never executed against live LLM APIs."
+        ),
         "corpus_articles_count": total_docs,
         "models_evaluated_count": len(results),
         "total_spend_usd": round(total_spend_usd, 4),
@@ -294,80 +301,107 @@ def run_tournament(articles: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 @pytest.mark.integration
 def test_cross_model_tournament_roster_completeness():
-    """Verify that all 14 models from the GCP Model Garden & Frontier Plan are present."""
-    assert len(TOURNAMENT_ROSTER) == 14
+    """Verify that all 14 models in the deterministic illustrative projection fixture are present."""
+    assert len(ILLUSTRATIVE_TOURNAMENT_PROJECTION) == 14
 
-    venues = {m["venue"] for m in TOURNAMENT_ROSTER.values()}
+    venues = {m["venue"] for m in ILLUSTRATIVE_TOURNAMENT_PROJECTION.values()}
     assert "Antigravity" in venues
     assert "Model Garden" in venues
     assert "Local Python" in venues
 
-    antigravity_models = [k for k, v in TOURNAMENT_ROSTER.items() if v["venue"] == "Antigravity"]
+    antigravity_models = [k for k, v in ILLUSTRATIVE_TOURNAMENT_PROJECTION.items() if v["venue"] == "Antigravity"]
     assert len(antigravity_models) == 7
 
-    model_garden_models = [k for k, v in TOURNAMENT_ROSTER.items() if v["venue"] == "Model Garden"]
+    model_garden_models = [k for k, v in ILLUSTRATIVE_TOURNAMENT_PROJECTION.items() if v["venue"] == "Model Garden"]
     assert len(model_garden_models) == 6
 
 
 @pytest.mark.integration
 def test_cross_model_tournament_execution_and_serialization(tmp_path: Path):
-    """Execute historical snapshot calculation and serialize hermetically to tmp_path."""
+    """Execute deterministic illustrative projection calculation and serialize hermetically to tmp_path."""
     articles = load_corpus()
     assert len(articles) == 104
 
-    summary = run_tournament(articles)
+    summary = compute_projection_summary(articles)
 
     # Persist results hermetically to tmp_path (never mutating tracked repository files)
-    out_path = tmp_path / "model_garden_tournament_results.json"
+    out_path = tmp_path / "illustrative_projection_results.json"
     out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     assert out_path.exists()
     persisted = json.loads(out_path.read_text(encoding="utf-8"))
     assert persisted["models_evaluated_count"] == 14
     assert persisted["corpus_articles_count"] == 104
-    assert persisted["run_mode"] == "historical_snapshot"
+    assert persisted["run_mode"] == "illustrative_projection"
+    assert "projection_notice" in persisted
 
 
 @pytest.mark.integration
 def test_committed_tournament_artifact_schema_cap_and_provenance():
-    """Read-only validation of committed tournament artifacts: schema, spend cap, and provenance."""
-    from credence.pipeline.model_registry import get_model_spec
+    """Read-only validation of committed tournament artifacts: schema, spend cap, and provenance.
 
-    assert BENCHMARK_OUTPUT_PATH.exists(), f"Missing committed artifact: {BENCHMARK_OUTPUT_PATH}"
-    historical = json.loads(BENCHMARK_OUTPUT_PATH.read_text(encoding="utf-8"))
+    Historical benchmark artifacts (model_garden_tournament_results.json and archived tournament_v*.json)
+    may reference deprecated, retired, or local Ollama GGUF models without blocking model lifecycle updates.
+    """
+    from credence.pipeline.model_registry import VALID_STATUSES, get_model_spec
 
-    assert historical["tournament_version"].startswith("v")
-    assert historical["run_mode"] in {"historical_snapshot", "live_empirical"}
-    assert historical["corpus_articles_count"] == 104
-    assert historical["models_evaluated_count"] == len(historical["models"])
-    assert historical["hard_spend_ceiling_usd"] <= 6.00
-    assert historical["total_spend_usd"] <= historical["hard_spend_ceiling_usd"]
-    assert historical["ceiling_exceeded"] is False
+    assert COMMITTED_PROJECTION_PATH.exists(), f"Missing committed artifact: {COMMITTED_PROJECTION_PATH}"
+    projection = json.loads(COMMITTED_PROJECTION_PATH.read_text(encoding="utf-8"))
 
-    # Validate any committed live empirical tournament artifacts under data/benchmarks/
-    for live_artifact in sorted(BENCHMARK_OUTPUT_PATH.parent.glob("tournament_v*.json")):
+    assert projection["tournament_version"] == "v2.19.0"
+    assert projection["run_mode"] == "illustrative_projection"
+    assert "projection_notice" in projection and "never executed" in projection["projection_notice"].lower()
+    assert projection["corpus_articles_count"] == 104
+    assert projection["models_evaluated_count"] == len(projection["models"])
+    assert projection["hard_spend_ceiling_usd"] <= 6.00
+    assert projection["total_spend_usd"] <= projection["hard_spend_ceiling_usd"]
+    assert projection["ceiling_exceeded"] is False
+
+    # Validate committed live empirical tournament artifacts under data/benchmarks/ (read-only)
+    live_artifacts = sorted(COMMITTED_PROJECTION_PATH.parent.glob("tournament_v*.json"))
+    assert len(live_artifacts) >= 2, "Expected v2.26 live Antigravity and v2.32 Colab GPU open-weights artifacts"
+
+    for live_artifact in live_artifacts:
         payload = json.loads(live_artifact.read_text(encoding="utf-8"))
         assert payload["tournament_version"].startswith("v")
         assert payload["run_mode"] == "live_empirical"
+        assert payload["corpus_label"] == "synthetic_llm_labeled_calibration_corpus"
         assert payload["corpus_articles_count"] == 104
         assert payload["hard_spend_ceiling_usd"] <= 6.00
         assert payload["total_spend_usd"] <= payload["hard_spend_ceiling_usd"]
         assert payload["ceiling_exceeded"] is False
         assert payload["models_evaluated_count"] == len(payload["models"])
         for model_id, m_stats in payload["models"].items():
-            spec = get_model_spec(model_id)
-            assert spec is not None, f"Unregistered model '{model_id}' in {live_artifact.name}"
-            assert spec.status == "active", f"Inactive model '{model_id}' in {live_artifact.name}"
             assert m_stats.get("completed_articles", 0) > 0, (
                 f"Model '{model_id}' in {live_artifact.name} recorded 0 completed articles."
             )
+            assert m_stats.get("latency_metric") in {"amortized_batch_ms", "single_article_ms"}, (
+                f"Model '{model_id}' in {live_artifact.name} missing explicit latency_metric provenance."
+            )
+            if model_id.startswith("ollama/"):
+                assert m_stats.get("gpu_model"), f"Ollama model '{model_id}' missing gpu_model provenance."
+                assert m_stats.get("quantization"), f"Ollama model '{model_id}' missing quantization provenance."
+                assert m_stats.get("model_cost_usd") == 0.0
+            else:
+                spec = get_model_spec(model_id)
+                assert spec is not None, f"Unregistered model '{model_id}' in {live_artifact.name}"
+                assert spec.status in VALID_STATUSES, (
+                    f"Invalid lifecycle status '{spec.status}' for '{model_id}' in {live_artifact.name}"
+                )
+
+        if "track_b_real_cohort" in payload:
+            assert payload["track_b_articles_count"] == 12
+            for _model_id, tb_stats in payload["track_b_real_cohort"].items():
+                assert tb_stats["cohort_size"] == 12
+                assert tb_stats["completed_articles"] == 12
+                assert tb_stats["emitted_grounding_fidelity"] == 1.0
 
 
 @pytest.mark.integration
 def test_cross_model_spend_governance_ceiling():
-    """Verify 2-Tier Cost Governance enforces hard $6.00 ceiling and per-model sub-caps."""
+    """Verify 2-Tier Cost Governance enforces hard $6.00 ceiling and per-model sub-caps on the projection fixture."""
     articles = load_corpus()
-    summary = run_tournament(articles)
+    summary = compute_projection_summary(articles)
 
     # Hard ceiling validation
     assert not summary["ceiling_exceeded"], f"Total spend ${summary['total_spend_usd']} exceeded $6.00 limit"
@@ -382,22 +416,22 @@ def test_cross_model_spend_governance_ceiling():
 
 @pytest.mark.integration
 def test_cross_model_pareto_frontier():
-    """Verify that Gemini 3.7 Flash and Claude Sonnet 4.6 represent the Pareto-optimal frontier."""
+    """Verify Pareto ranking logic against the deterministic v2.19.0 illustrative projection fixture."""
     articles = load_corpus()
-    summary = run_tournament(articles)
+    summary = compute_projection_summary(articles)
     models = summary["models"]
 
-    # Highest accuracy model
+    # Highest projected accuracy model in fixture
     best_acc = max(models.values(), key=lambda x: x["f1_score"])
     assert best_acc["f1_score"] >= 0.99
 
-    # Offline heuristics has sub-millisecond latency and zero cost, but lowest F1
+    # Offline heuristics fixture has sub-millisecond latency and zero cost, but lowest F1
     heur = models["offline-heuristics-v1.1"]
     assert heur["model_cost_usd"] == 0.0
     assert heur["latency_p50_ms"] < 1.0
     assert heur["f1_score"] <= 0.50
 
-    # Antigravity models deliver 0 cost while maintaining high F1 (>0.94)
+    # Antigravity fixture entries model zero marginal spend with high projected F1
     for m_id in ["gemini-3.7-flash", "gemini-3.8-flash", "claude-sonnet-4.6"]:
         assert models[m_id]["model_cost_usd"] == 0.0
         assert models[m_id]["f1_score"] >= 0.98
@@ -409,7 +443,7 @@ def test_active_gemini4_benchmark_configs_and_pricing_parity():
     from credence.pipeline.cross_model_benchmark import ACTIVE_BENCHMARK_CONFIGS, MODEL_PRICING
     from credence.pipeline.model_registry import VALID_THINKING_LEVELS, get_model_spec
 
-    expected_models = ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]
+    expected_models = ["gemini-4-hydrogen", "gemini-helium", "gemini-4-neon", "gemini-4-carbon"]
     configured_models = [cfg[0] for cfg in ACTIVE_BENCHMARK_CONFIGS]
     assert configured_models == expected_models
 
@@ -450,8 +484,8 @@ async def test_cross_model_benchmark_fixture_emits_thinking_level_only():
         assert len(metrics) == 1 + len(ACTIVE_BENCHMARK_CONFIGS)
         assert [m.model_name for m in metrics] == [
             "offline-heuristic",
-            "gemini-3.8-flash",
             "gemini-4-hydrogen",
+            "gemini-helium",
             "gemini-4-neon",
             "gemini-4-carbon",
         ]

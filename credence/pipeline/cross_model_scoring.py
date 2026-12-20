@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from credence.ingestion.extractor import ExtractedContent
 from credence.pipeline.evaluator import heuristic_evaluate_content
-from credence.pipeline.model_registry import get_model_pricing_per_million
+from credence.pipeline.model_registry import get_model_pricing_per_million, normalize_model_id
 from credence.pipeline.subagents import (
     parse_specialist_response,
     sanitize_untrusted_source_text,
@@ -33,6 +33,15 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
 
 class SpendCapExceededError(RuntimeError):
     """Raised before dispatching a request that would breach the configured hard USD spend ceiling."""
+
+
+class UnpricedModelError(ValueError):
+    """Raised when pricing is requested for an unregistered model on a billable venue."""
+
+
+_NON_BILLABLE_VENUES: frozenset[str] = frozenset(
+    {"agy", "antigravity", "custom", "free", "local", "local python", "offline", "ollama"}
+)
 
 
 @dataclass
@@ -57,9 +66,35 @@ def compute_call_cost_usd(
     prompt_tokens: int,
     completion_tokens: int,
     thinking_tokens: int = 0,
+    *,
+    allow_unpriced: bool = False,
+    venue: Optional[str] = None,
 ) -> float:
-    """Compute exact USD cost for a model call from canonical model_registry pricing."""
-    pricing = MODEL_PRICING.get(model_id, {"input": 0.0, "output": 0.0, "thinking": 0.0})
+    """Compute exact USD cost for a model call from canonical model_registry pricing.
+
+    Fails closed with `UnpricedModelError` (a `ValueError` subclass) for unregistered models
+    on billable venues (`venue == "api"`, or whenever `allow_unpriced=False` and `venue` is not
+    an explicitly non-billable local/free surface) to prevent silent `$0.00` spend-cap bypasses.
+    """
+    pricing = MODEL_PRICING.get(model_id)
+    if pricing is None:
+        normalized = normalize_model_id(model_id)
+        pricing = MODEL_PRICING.get(normalized)
+
+    if pricing is None:
+        venue_norm = (venue or "").strip().lower()
+        if venue_norm == "api":
+            raise UnpricedModelError(
+                f"Unregistered model '{model_id}' has no canonical MODEL_PRICING entry and cannot be "
+                "dispatched to billable venue 'api'. Register it in model_registry.py first."
+            )
+        if venue_norm in _NON_BILLABLE_VENUES or allow_unpriced:
+            return 0.0
+        raise UnpricedModelError(
+            f"Unregistered model '{model_id}' has no canonical MODEL_PRICING entry. "
+            "Register it in model_registry.py or pass allow_unpriced=True for non-billable local runs."
+        )
+
     return (
         (prompt_tokens / 1_000_000.0) * pricing["input"]
         + (completion_tokens / 1_000_000.0) * pricing["output"]
@@ -262,6 +297,7 @@ __all__ = [
     "MODEL_PRICING",
     "ModelEvaluationMetric",
     "SpendCapExceededError",
+    "UnpricedModelError",
     "build_corpus_batch_prompt",
     "build_corpus_tournament_prompt",
     "compute_call_cost_usd",

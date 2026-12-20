@@ -1,6 +1,7 @@
 {
   "tournament_version": "v2.19.0",
-  "run_mode": "historical_snapshot",
+  "run_mode": "illustrative_projection",
+  "projection_notice": "Deterministic unit-test projection authored in v2.19.0 for cost-governance and schema regression testing. Never executed against live LLM APIs; do not cite as empirical measurements. See tournament_v2_26_results.json (live Antigravity) and tournament_v2_32_open_weights.json (live Colab GPU Ollama) for authentic live-measured runs.",
   "corpus_articles_count": 104,
   "models_evaluated_count": 14,
   "total_spend_usd": 1.7378,

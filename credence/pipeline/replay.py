@@ -121,13 +121,23 @@ def compute_replay_cost_estimate(
     if resolved_venue is None:
         _, _, resolved_venue, _ = resolve_replay_provider(profile=profile, venue=venue, model_override=model_override)
 
+    is_billable = resolved_venue == "api" and profile != CostProfile.OFFLINE
+    cost_venue = "api" if is_billable else resolved_venue
     prompt_tok, out_tok, esc_prob, esc_out_tok = _PROFILE_TOKEN_MODEL.get(profile, (18_000, 15_000, 0.0, 0))
-    primary_cost = compute_call_cost_usd(primary_model, prompt_tok, out_tok, 0)
-    esc_cost = esc_prob * compute_call_cost_usd(escalation_model, prompt_tok, esc_out_tok, 0) if esc_prob > 0 else 0.0
+    primary_cost = compute_call_cost_usd(
+        primary_model, prompt_tok, out_tok, 0, allow_unpriced=not is_billable, venue=cost_venue
+    )
+    esc_cost = (
+        esc_prob
+        * compute_call_cost_usd(
+            escalation_model, prompt_tok, esc_out_tok, 0, allow_unpriced=not is_billable, venue=cost_venue
+        )
+        if esc_prob > 0
+        else 0.0
+    )
     per_article_api_eq = round(primary_cost + esc_cost, 6)
     total_api_eq = round(per_article_api_eq * max(0, cohort_size), 6)
 
-    is_billable = resolved_venue == "api" and profile != CostProfile.OFFLINE
     billable_est = total_api_eq if is_billable else 0.0
     effective_cap = float(max_spend_usd) if max_spend_usd is not None else float(cfg.max_daily_budget_usd)
 
@@ -374,7 +384,14 @@ async def run_longitudinal_replay(
             c_tok = metered_provider.completion_tokens if metered_provider else 0
             th_tok = metered_provider.thinking_tokens if metered_provider else 0
             spec_errs = metered_provider.error_count if metered_provider else 0
-            article_api_eq = compute_call_cost_usd(resolved_model, p_tok, c_tok, th_tok)
+            article_api_eq = compute_call_cost_usd(
+                resolved_model,
+                p_tok,
+                c_tok,
+                th_tok,
+                allow_unpriced=not is_billable,
+                venue="api" if is_billable else resolved_venue,
+            )
             article_billable = article_api_eq if is_billable else 0.0
             api_equivalent_spend += article_api_eq
             actual_billable_spend += article_billable

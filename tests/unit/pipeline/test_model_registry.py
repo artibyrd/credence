@@ -25,10 +25,13 @@ from credence.pipeline.model_registry import (
     VALID_SURFACES,
     VALID_THINKING_MODES,
     audit_model_catalog,
+    compute_agy_catalog_drift,
     compute_thinking_mode,
+    fetch_live_agy_models,
     get_model_pricing_per_million,
     get_model_spec,
     normalize_model_id,
+    parse_agy_models_output,
 )
 
 
@@ -48,11 +51,10 @@ def test_model_registry_schema_and_active_gemini4_catalog() -> None:
             assert key in spec.pricing_per_million
             assert spec.pricing_per_million[key] >= 0.0
 
-    # Active Antigravity-aligned Gemini 3.8 & Gemini 4 lineup
+    # Active Antigravity-aligned Gemini 4 & Helium lineup
     active_gemini = [
-        "gemini-3.8-flash",
         "gemini-4-hydrogen",
-        "gemini-4-argon",
+        "gemini-helium",
         "gemini-4-neon",
         "gemini-4-carbon",
     ]
@@ -63,6 +65,12 @@ def test_model_registry_schema_and_active_gemini4_catalog() -> None:
         assert active_spec.thinking_mode == "level"
         assert "antigravity-harness" in active_spec.supported_surfaces
         assert "gemini-api" in active_spec.supported_surfaces
+
+    # Retired Antigravity harness models must NOT advertise antigravity-harness surface
+    for retired_harness_id in ("gemini-3.8-flash", "gemini-4-argon", "gpt-oss-120b"):
+        retired_spec = get_model_spec(retired_harness_id)
+        assert retired_spec is not None, f"Historical model {retired_harness_id} missing from registry"
+        assert "antigravity-harness" not in retired_spec.supported_surfaces
 
 
 @pytest.mark.unit
@@ -91,6 +99,8 @@ def test_normalize_model_id_and_thinking_mode_resolution() -> None:
     assert normalize_model_id("meta/llama-3.3-70b-instruct-maas") == "meta/llama-3.3-70b-instruct-maas"
 
     assert compute_thinking_mode("google/gemini-3.8-flash") == "level"
+    assert compute_thinking_mode("gemini-helium") == "level"
+    assert compute_thinking_mode("gemini-helium-high") == "level"
     assert compute_thinking_mode("gemini-4-carbon") == "level"
     assert compute_thinking_mode("gemini-4.5-pro") == "level"
     assert compute_thinking_mode("gemini-3.7-flash") == "budget"
@@ -212,6 +222,17 @@ def test_cli_models_parser_shapes() -> None:
     assert args_compare.command == "compare"
     assert args_compare.url == "https://example.com/article"
 
+    # P2-1: check & evaluate accept all 5 CostProfile values matching replay
+    for prof in ("offline", "free", "economy", "balanced", "ultra"):
+        chk = parser.parse_args(["check", "https://example.com", "--profile", prof])
+        assert chk.profile == prof
+        ev = parser.parse_args(["evaluate", "Sample prose", "--profile", prof])
+        assert ev.profile == prof
+
+    # Worker CLI defaults to active Antigravity-aligned Gemini model
+    worker_args = parser.parse_args(["worker"])
+    assert worker_args.model == "google/gemini-4-hydrogen"
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -224,38 +245,151 @@ async def test_cli_models_check_offline_and_live_mocked(capsys: pytest.CaptureFi
     assert out_offline["passed"] is True
     assert out_offline["live_api_checked"] is False
 
-    # Live check with mocked Gemini API response surfacing a newly released model
+    # Live check with mocked Gemini API + mocked live agy catalog surfacing a newly released model
     mock_resp = MagicMock()
     mock_resp.status_code = 200
     mock_resp.json.return_value = {
         "models": [
-            {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-4-hydrogen", "supportedGenerationMethods": ["generateContent"]},
-            {"name": "models/gemini-4-argon", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-helium", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-4-neon", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-4-carbon", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-4.5-krypton", "supportedGenerationMethods": ["generateContent"]},
         ]
     }
+    mock_agy_models = [
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+    ]
     with (
         patch("credence.cli.commands.models.resolve_provider_key", return_value="fake-gemini-key"),
         patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_resp) as mock_get,
+        patch("credence.cli.commands.models.shutil.which", return_value="/usr/bin/agy"),
+        patch(
+            "credence.cli.commands.models.fetch_live_agy_models", new_callable=AsyncMock, return_value=mock_agy_models
+        ),
     ):
         code_live = await run_models_check_command(live=True, json_output=True)
         assert code_live == 0
         assert mock_get.await_count == 1
         out_live = json.loads(capsys.readouterr().out)
         assert out_live["live_api_checked"] is True
+        assert out_live["live_agy_checked"] is True
+        assert out_live["live_agy_missing_models"] == []
         assert "gemini-4.5-krypton" in out_live["live_new_models"]
         assert out_live["live_missing_models"] == []
 
-    # Live check without configured API key degrades gracefully without crashing
-    with patch("credence.cli.commands.models.resolve_provider_key", return_value=""):
+    # Live check without configured API key or agy binary degrades gracefully without crashing
+    with (
+        patch("credence.cli.commands.models.resolve_provider_key", return_value=""),
+        patch("credence.cli.commands.models.shutil.which", return_value=None),
+    ):
         code_no_key = await run_models_check_command(live=True, json_output=True)
         assert code_no_key == 0
         out_no_key = json.loads(capsys.readouterr().out)
         assert out_no_key["live_api_checked"] is False
         assert out_no_key["live_error"] is not None
+        assert out_no_key["live_agy_checked"] is False
+        assert out_no_key["live_agy_error"] is not None
 
     # List command executes cleanly
     assert run_models_list_command(json_output=False) == 0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_parse_agy_models_and_live_agy_drift_and_sandbox_graceful_handling(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify agy stdout spinner/effort parsing, missing-model flagging, and read-only sandbox resilience."""
+    raw_stdout = (
+        "\r⠋ Loading models...\r⠙ Loading models...\r                         \r\n"
+        "\r⠹ Fetching...\rgemini-4-neon-high            Gemini Neon (High)\n"
+        "gemini-4-carbon-medium        Gemini Carbon (Medium)\n"
+        "gemini-helium-high            Gemini Helium (High)\n"
+        "gemini-4-hydrogen-low         Gemini Hydrogen (Low)\n"
+        "claude-opus-5-5-high          Claude Opus 5.5 (High)\n"
+        "claude-sonnet-5-5-medium      Claude Sonnet 5.5 (Medium)\n"
+        "gemini-5-xenon-xhigh          Gemini Xenon (XHigh)\n"
+    )
+    parsed = parse_agy_models_output(raw_stdout)
+    assert parsed == [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-5-xenon",
+        "gemini-helium",
+    ]
+
+    new_models, missing_models = compute_agy_catalog_drift(parsed)
+    assert "gemini-5-xenon" in new_models
+    assert missing_models == []
+
+    # Missing active profile model (e.g. gemini-4-neon rotated out of agy) fails live check with error
+    partial_agy = ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-helium"]
+    with (
+        patch("credence.cli.commands.models.resolve_provider_key", return_value=""),
+        patch("credence.cli.commands.models.shutil.which", return_value="/usr/bin/agy"),
+        patch("credence.cli.commands.models.fetch_live_agy_models", new_callable=AsyncMock, return_value=partial_agy),
+    ):
+        rc_missing = await run_models_check_command(live=True, json_output=True)
+        assert rc_missing == 1
+        out_missing = json.loads(capsys.readouterr().out)
+        assert out_missing["passed"] is False
+        assert out_missing["live_agy_checked"] is True
+        assert "gemini-4-neon" in out_missing["live_agy_missing_models"]
+        assert any(i["code"] == "LIVE_AGY_MODEL_MISSING" for i in out_missing["issues"])
+
+    # Read-only sandbox failure (e.g. mkdir ... read-only file system) emits non-fatal warning
+    sandbox_err = RuntimeError(
+        "agy models failed (rc=1): Failed to start: mkdir /home/user/.gemini/antigravity-cli: read-only file system"
+    )
+    with (
+        patch("credence.cli.commands.models.resolve_provider_key", return_value=""),
+        patch("credence.cli.commands.models.shutil.which", return_value="/usr/bin/agy"),
+        patch("credence.cli.commands.models.fetch_live_agy_models", new_callable=AsyncMock, side_effect=sandbox_err),
+    ):
+        rc_sandbox = await run_models_check_command(live=True, json_output=True)
+        assert rc_sandbox == 0
+        out_sandbox = json.loads(capsys.readouterr().out)
+        assert out_sandbox["passed"] is True
+        assert out_sandbox["live_agy_checked"] is False
+        assert "read-only file system" in out_sandbox["live_agy_error"]
+        assert any(i["code"] == "LIVE_AGY_PROBE_FAILED" and i["severity"] == "warning" for i in out_sandbox["issues"])
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_fetch_live_agy_models_subprocess_parsing_and_error_handling() -> None:
+    """Verify fetch_live_agy_models parses real spinner output and reports non-zero sandbox exits cleanly."""
+    ok_proc = MagicMock()
+    ok_proc.returncode = 0
+    ok_proc.communicate = AsyncMock(
+        return_value=(
+            b"\r\xe2\xa0\x8b Loading...\rgemini-4-neon-high  Gemini Neon (High)\ngemini-helium-high  Gemini Helium (High)\n",
+            b"",
+        )
+    )
+    with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock, return_value=ok_proc):
+        models = await fetch_live_agy_models(agy_bin="/usr/bin/agy")
+        assert models == ["gemini-4-neon", "gemini-helium"]
+
+    err_proc = MagicMock()
+    err_proc.returncode = 1
+    err_proc.communicate = AsyncMock(
+        return_value=(b"", b"Failed to start: mkdir /home/user/.gemini/antigravity-cli: read-only file system\n")
+    )
+    with (
+        patch("asyncio.create_subprocess_exec", new_callable=AsyncMock, return_value=err_proc),
+        pytest.raises(RuntimeError, match="read-only file system"),
+    ):
+        await fetch_live_agy_models(agy_bin="/usr/bin/agy")
+
+    with patch("shutil.which", return_value=None), pytest.raises(FileNotFoundError, match="not found on PATH"):
+        await fetch_live_agy_models()

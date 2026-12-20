@@ -19,18 +19,18 @@ def test_cost_profile_enum_values():
 
 @pytest.mark.unit
 def test_economy_profile_is_default():
-    """Verify that Settings defaults to ECONOMY profile aligned with Gemini 3.8 Flash."""
+    """Verify that Settings defaults to ECONOMY profile aligned with active Antigravity Gemini 4 Hydrogen."""
     s = Settings()
     assert s.CREDENCE_PROFILE == CostProfile.ECONOMY
-    assert s.DEFAULT_SPECIALIST_MODEL == "gemini-3.8-flash"
-    assert s.DEFAULT_TRIAGE_MODEL == "gemini-3.8-flash"
-    assert s.DEFAULT_WORKER_MODEL == "google/gemini-3.8-flash"
+    assert s.DEFAULT_SPECIALIST_MODEL == "gemini-4-hydrogen"
+    assert s.DEFAULT_TRIAGE_MODEL == "gemini-4-hydrogen"
+    assert s.DEFAULT_WORKER_MODEL == "google/gemini-4-hydrogen"
 
     cfg = s.get_profile_config()
     assert cfg.profile == CostProfile.ECONOMY
-    assert cfg.primary_model == "gemini-3.8-flash"
-    assert cfg.escalation_model == "gemini-3.8-flash"
-    assert cfg.triage_model == "gemini-3.8-flash"
+    assert cfg.primary_model == "gemini-4-hydrogen"
+    assert cfg.escalation_model == "gemini-4-hydrogen"
+    assert cfg.triage_model == "gemini-4-hydrogen"
     assert cfg.default_thinking_level == "low"
     assert cfg.escalation_thinking_level == "low"
     assert cfg.triage_thinking_level == "minimal"

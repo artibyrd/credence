@@ -31,6 +31,7 @@ _DEFAULT_AGY_LEVEL = {
     "gemini-4-carbon": "high",
     "gemini-4-hydrogen": "low",
     "gemini-4-neon": "medium",
+    "gemini-helium": "high",
     "gpt-oss-120b": "medium",
 }
 
@@ -54,7 +55,7 @@ class AntigravityCLIProvider(BaseLLMProvider):
 
     def __init__(
         self,
-        model_name: str = "gemini-3.8-flash",
+        model_name: str = "gemini-4-hydrogen",
         *,
         agy_bin: Optional[str] = None,
         timeout_sec: float = 180.0,

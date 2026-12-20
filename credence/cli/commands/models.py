@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from typing import Any, Dict, List
 
 from rich.console import Console
@@ -14,7 +15,9 @@ from credence.pipeline.model_registry import (
     MODEL_REGISTRY,
     ModelAuditIssue,
     audit_model_catalog,
+    compute_agy_catalog_drift,
     compute_live_catalog_drift,
+    fetch_live_agy_models,
     fetch_live_gemini_models,
 )
 
@@ -80,6 +83,60 @@ async def run_models_check_command(
             except Exception as exc:
                 report.live_error = str(exc)
 
+        agy_bin = shutil.which("agy")
+        if not agy_bin:
+            report.live_agy_error = "Antigravity CLI ('agy') not found on PATH; skipping live harness catalog probe."
+            report.issues.append(
+                ModelAuditIssue(
+                    severity="warning",
+                    code="LIVE_AGY_UNAVAILABLE",
+                    subject="Antigravity Live Harness",
+                    model_id="*",
+                    message=report.live_agy_error,
+                )
+            )
+        else:
+            try:
+                live_agy_models = await fetch_live_agy_models(agy_bin=agy_bin)
+                agy_new, agy_missing = compute_agy_catalog_drift(live_agy_models)
+                report.live_agy_checked = True
+                report.live_agy_new_models = agy_new
+                report.live_agy_missing_models = agy_missing
+                for missing_id in agy_missing:
+                    report.issues.append(
+                        ModelAuditIssue(
+                            severity="error",
+                            code="LIVE_AGY_MODEL_MISSING",
+                            subject="Antigravity Live Harness",
+                            model_id=missing_id,
+                            message=(
+                                f"Active profile/default model '{missing_id}' was not returned by "
+                                "live `agy models` catalog."
+                            ),
+                        )
+                    )
+                for new_id in agy_new:
+                    report.issues.append(
+                        ModelAuditIssue(
+                            severity="warning",
+                            code="LIVE_AGY_NEW_MODEL",
+                            subject="Antigravity Live Harness",
+                            model_id=new_id,
+                            message=f"Newly available Antigravity harness model discovered: '{new_id}'.",
+                        )
+                    )
+            except Exception as exc:
+                report.live_agy_error = str(exc)
+                report.issues.append(
+                    ModelAuditIssue(
+                        severity="warning",
+                        code="LIVE_AGY_PROBE_FAILED",
+                        subject="Antigravity Live Harness",
+                        model_id="*",
+                        message=f"Live `agy models` probe failed (non-fatal): {exc}",
+                    )
+                )
+
     if json_output:
         print(json.dumps(report.to_dict(), indent=2))
         return 0 if report.passed else 1
@@ -123,6 +180,20 @@ async def run_models_check_command(
             console.print(f"  [red]Missing models:[/red] {', '.join(report.live_missing_models)}")
     elif report.live_error:
         console.print(f"\n[yellow]⚠️ Live API probe skipped/failed:[/yellow] {report.live_error}")
+
+    if report.live_agy_checked:
+        console.print(
+            f"\n[bold]Live Antigravity (`agy models`) Check:[/bold] "
+            f"{len(report.live_agy_new_models)} new model(s), {len(report.live_agy_missing_models)} missing active model(s)."
+        )
+        if report.live_agy_new_models:
+            console.print(f"  [yellow]New harness models:[/yellow] {', '.join(report.live_agy_new_models)}")
+        if report.live_agy_missing_models:
+            console.print(f"  [red]Missing harness models:[/red] {', '.join(report.live_agy_missing_models)}")
+    elif report.live_agy_error:
+        console.print(
+            f"\n[yellow]⚠️ Live Antigravity (`agy models`) probe skipped/failed:[/yellow] {report.live_agy_error}"
+        )
 
     errors = [i for i in report.issues if i.severity == "error"]
     warnings = [i for i in report.issues if i.severity == "warning"]

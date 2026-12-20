@@ -15,9 +15,17 @@ import inspect
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
 
-import httpx
+from credence.pipeline.model_registry_live import (
+    GEMINI_MODELS_LIST_URL,
+    compute_agy_catalog_drift,
+    compute_live_catalog_drift,
+    fetch_live_agy_models,
+    fetch_live_gemini_models,
+    parse_agy_models_output,
+    strip_agy_effort_suffix,
+)
 
 ThinkingMode = Literal["level", "budget", "none"]
 ModelStatus = Literal["active", "deprecated", "retired"]
@@ -30,9 +38,7 @@ VALID_THINKING_MODES: frozenset[str] = frozenset({"budget", "level", "none"})
 VALID_THINKING_LEVELS: frozenset[str] = frozenset({"high", "low", "medium", "minimal"})
 VALID_STATUSES: frozenset[str] = frozenset({"active", "deprecated", "retired"})
 
-GEMINI_MODELS_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-
-_GEMINI_LEVEL_RE = re.compile(r"^gemini-(?:[4-9](?:[.-]|$)|3\.8(?:[.-]|$))")
+_GEMINI_LEVEL_RE = re.compile(r"^gemini-(?:[4-9](?:[.-]|$)|3\.8(?:[.-]|$)|helium(?:[.-]|$))")
 _GEMINI_BUDGET_RE = re.compile(r"^gemini-(?:3\.[0-7]|2\.5)(?:[.-]|$)")
 
 _S_GEM_AGY = frozenset({"antigravity-harness", "gemini-api", "vertex-model-garden"})
@@ -97,6 +103,10 @@ class ModelCatalogAuditReport:
     live_new_models: List[str] = field(default_factory=list)
     live_missing_models: List[str] = field(default_factory=list)
     live_error: Optional[str] = None
+    live_agy_checked: bool = False
+    live_agy_new_models: List[str] = field(default_factory=list)
+    live_agy_missing_models: List[str] = field(default_factory=list)
+    live_agy_error: Optional[str] = None
 
     @property
     def passed(self) -> bool:
@@ -115,42 +125,47 @@ class ModelCatalogAuditReport:
             "live_new_models": self.live_new_models,
             "live_missing_models": self.live_missing_models,
             "live_error": self.live_error,
+            "live_agy_checked": self.live_agy_checked,
+            "live_agy_new_models": self.live_agy_new_models,
+            "live_agy_missing_models": self.live_agy_missing_models,
+            "live_agy_error": self.live_agy_error,
         }
 
 
 _DEP: ModelStatus = "deprecated"
 _RET: ModelStatus = "retired"
-_G38 = "gemini-3.8-flash"
+_G4H = "gemini-4-hydrogen"
 
 # (model_id, family, surfaces, thinking_mode, prompt, completion, status, sunset_iso, replacement)
 _MODEL_ROWS: Tuple[
     Tuple[str, str, frozenset[str], ThinkingMode, float, float, ModelStatus, Optional[str], Optional[str]], ...
 ] = (
-    # Active Antigravity-Aligned Gemini 3.8 & Gemini 4 Lineup
-    ("gemini-3.8-flash", "google/gemini-3.8", _S_GEM_AGY, "level", 0.10, 0.40, "active", None, None),
+    # Active Antigravity-Aligned Gemini 4 & Helium Lineup
     ("gemini-4-hydrogen", "google/gemini-4", _S_GEM_AGY, "level", 0.15, 0.60, "active", None, None),
-    ("gemini-4-argon", "google/gemini-4", _S_GEM_AGY, "level", 0.30, 1.20, "active", None, None),
+    ("gemini-helium", "google/gemini-4", _S_GEM_AGY, "level", 0.25, 1.00, "active", None, None),
     ("gemini-4-neon", "google/gemini-4", _S_GEM_AGY, "level", 0.50, 2.00, "active", None, None),
     ("gemini-4-carbon", "google/gemini-4", _S_GEM_AGY, "level", 1.25, 5.00, "active", None, None),
-    # Other Valid Active API / Model Garden / Local Models
+    # Other Valid Active API / Model Garden / Local Models (retired from Antigravity harness catalog where applicable)
+    ("gemini-3.8-flash", "google/gemini-3.8", _S_GEM_VTX, "level", 0.10, 0.40, "active", None, _G4H),
+    ("gemini-4-argon", "google/gemini-4", _S_GEM_VTX, "level", 0.30, 1.20, "active", None, "gemini-4-neon"),
     ("gemini-3.5-flash-lite", "google/gemini-3.5", _S_GEM_VTX, "budget", 0.075, 0.30, "active", None, None),
     ("claude-sonnet-5-5", "anthropic/claude", _S_CLAUDE_AGY, "none", 3.00, 15.00, "active", None, None),
     ("claude-opus-5-5", "anthropic/claude", _S_CLAUDE_AGY, "none", 15.00, 75.00, "active", None, None),
     ("claude-3-7-sonnet-20250219", "anthropic/claude", _S_CLAUDE, "none", 3.00, 15.00, "active", None, None),
     ("gpt-4o", "openai/gpt", _S_OAI, "none", 2.50, 10.00, "active", None, None),
-    ("gpt-oss-120b", "openai/gpt-oss", _S_OAI_AGY, "none", 0.50, 1.50, "active", None, None),
+    ("gpt-oss-120b", "openai/gpt-oss", _S_OAI_VTX, "none", 0.50, 1.50, "active", None, None),
     ("deepseek-chat", "deepseek/deepseek", _S_OAI, "none", 0.27, 1.10, "active", None, None),
     ("deepseek-r1", "deepseek/deepseek", _S_OAI_VTX, "budget", 0.55, 2.19, "active", None, None),
     ("meta/llama-3.3-70b-instruct-maas", "meta/llama", _S_VTX, "none", 0.30, 0.40, "active", None, None),
     ("llama3.3:70b", "meta/llama", _S_OLLAMA, "none", 0.0, 0.0, "active", None, None),
     ("offline-heuristic", "credence/heuristic", _S_LOCAL, "none", 0.0, 0.0, "active", None, None),
     # Legacy / Deprecated / Retired Models (Retained for Historical Replay)
-    ("gemini-3.7-flash", "google/gemini-3.7", _S_GEM_VTX, "budget", 0.15, 0.60, _DEP, "2027-03-01", _G38),
-    ("gemini-3.6-flash", "google/gemini-3.6", _S_GEM_VTX, "budget", 0.05, 0.20, _DEP, "2026-12-01", _G38),
+    ("gemini-3.7-flash", "google/gemini-3.7", _S_GEM_VTX, "budget", 0.15, 0.60, _DEP, "2027-03-01", _G4H),
+    ("gemini-3.6-flash", "google/gemini-3.6", _S_GEM_VTX, "budget", 0.05, 0.20, _DEP, "2026-12-01", _G4H),
     ("gemini-3.1-pro", "google/gemini-3.1", _S_GEM_VTX, "budget", 1.25, 5.00, _DEP, "2026-12-01", "gemini-4-neon"),
-    ("gemini-2.5-flash-lite", "google/gemini-2.5", _S_GEM_VTX, "budget", 0.075, 0.30, _DEP, "2026-12-01", _G38),
-    ("gemini-2.0-flash-lite", "google/gemini-2.0", _S_GEM_API, "none", 0.075, 0.30, _RET, "2026-06-01", _G38),
-    ("gemini-2.0-flash", "google/gemini-2.0", _S_GEM_API, "none", 0.10, 0.40, _RET, "2026-06-01", _G38),
+    ("gemini-2.5-flash-lite", "google/gemini-2.5", _S_GEM_VTX, "budget", 0.075, 0.30, _DEP, "2026-12-01", _G4H),
+    ("gemini-2.0-flash-lite", "google/gemini-2.0", _S_GEM_API, "none", 0.075, 0.30, _RET, "2026-06-01", _G4H),
+    ("gemini-2.0-flash", "google/gemini-2.0", _S_GEM_API, "none", 0.10, 0.40, _RET, "2026-06-01", _G4H),
     ("gemini-1.5-pro", "google/gemini-1.5", _S_GEM_API, "none", 1.25, 5.00, _RET, "2025-09-24", "gemini-4-carbon"),
 )
 
@@ -359,53 +374,6 @@ def audit_model_catalog(
     )
 
 
-async def fetch_live_gemini_models(api_key: str, timeout: float = 15.0) -> List[str]:
-    """Query the live Gemini REST API models endpoint and return normalized generative Gemini model IDs."""
-    if not api_key:
-        raise ValueError("A Gemini API key is required for live model catalog checks.")
-
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.get(GEMINI_MODELS_LIST_URL, headers={"x-goog-api-key": api_key})
-        if resp.status_code != 200:
-            raise RuntimeError(f"Gemini models API error ({resp.status_code}): {resp.text[:200]}")
-        payload = resp.json()
-
-    discovered: List[str] = []
-    for entry in payload.get("models", []):
-        model_id = str(entry.get("name", "")).removeprefix("models/").strip()
-        if not model_id.startswith("gemini-"):
-            continue
-        methods = entry.get("supportedGenerationMethods")
-        if methods is not None and "generateContent" not in methods:
-            continue
-        discovered.append(model_id)
-    return sorted(set(discovered))
-
-
-def compute_live_catalog_drift(
-    live_models: Iterable[str],
-    profiles: Optional[Mapping[Any, Any]] = None,
-) -> Tuple[List[str], List[str]]:
-    """Compute newly released and missing active Gemini models relative to the live API catalog."""
-    from credence.config import COST_PROFILES, CostProfile
-
-    live_set = {normalize_model_id(m) for m in live_models}
-    new_models = sorted(m for m in live_set if m not in MODEL_REGISTRY)
-
-    active_profiles = COST_PROFILES if profiles is None else profiles
-    active_gemini_ids = set()
-    for prof_key, cfg in active_profiles.items():
-        if prof_key == CostProfile.OFFLINE:
-            continue
-        for role_attr in ("primary_model", "escalation_model", "triage_model"):
-            spec = get_model_spec(getattr(cfg, role_attr))
-            if spec and "gemini-api" in spec.supported_surfaces:
-                active_gemini_ids.add(spec.model_id)
-
-    missing_models = sorted(m for m in active_gemini_ids if m not in live_set)
-    return new_models, missing_models
-
-
 __all__ = [
     "GEMINI_MODELS_LIST_URL",
     "MODEL_REGISTRY",
@@ -417,10 +385,14 @@ __all__ = [
     "ModelCatalogAuditReport",
     "ModelSpec",
     "audit_model_catalog",
+    "compute_agy_catalog_drift",
     "compute_live_catalog_drift",
     "compute_thinking_mode",
+    "fetch_live_agy_models",
     "fetch_live_gemini_models",
     "get_model_pricing_per_million",
     "get_model_spec",
     "normalize_model_id",
+    "parse_agy_models_output",
+    "strip_agy_effort_suffix",
 ]

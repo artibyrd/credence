@@ -31,8 +31,10 @@ from credence.pipeline.adapters import (
 )
 from credence.pipeline.cross_model_benchmark import (
     SpendCapExceededError,
+    UnpricedModelError,
     build_cli_parser,
     compute_call_cost_usd,
+    compute_dry_run_plan,
     enforce_spend_cap,
     invoke_model_adapter,
     main,
@@ -122,11 +124,16 @@ def test_resolve_provider_for_model_routes_all_families(monkeypatch: pytest.Monk
     # Local Antigravity CLI default routing when agy is on PATH and venue="auto"
     with patch("shutil.which", return_value="/usr/bin/agy"):
         assert isinstance(resolve_provider_for_model("gemini-4-neon", venue="auto"), AntigravityCLIProvider)
+        assert isinstance(resolve_provider_for_model("gemini-helium", venue="auto"), AntigravityCLIProvider)
         assert isinstance(resolve_provider_for_model("claude-opus-5-5", venue="auto"), AntigravityCLIProvider)
-        assert isinstance(resolve_provider_for_model("gpt-oss-120b", venue="auto"), AntigravityCLIProvider)
+        # Retired harness models fall through to their commercial API providers instead of agy
+        assert isinstance(resolve_provider_for_model("gemini-3.8-flash", venue="auto"), GeminiProvider)
+        assert isinstance(resolve_provider_for_model("gemini-4-argon", venue="auto"), GeminiProvider)
+        assert isinstance(resolve_provider_for_model("gpt-oss-120b", venue="auto"), OpenAIProvider)
         assert isinstance(resolve_provider_for_model("gemini-4-neon", venue="api"), GeminiProvider)
 
     assert resolve_antigravity_cli_model("gemini-4-hydrogen", "low") == "gemini-4-hydrogen-low"
+    assert resolve_antigravity_cli_model("gemini-helium", None) == "gemini-helium-high"
     assert resolve_antigravity_cli_model("gemini-3.8-flash", "minimal") == "gemini-3.8-flash-low"
     assert resolve_antigravity_cli_model("claude-opus-5-5", "high") == "claude-opus-5-5-high"
     assert resolve_antigravity_cli_model("gpt-oss-120b", None) == "gpt-oss-120b-medium"
@@ -326,3 +333,84 @@ async def test_fatal_billing_error_aborts_early_and_zeroes_metrics(tmp_path: Pat
     assert stats["f1_score"] == 0.0
     assert stats["grounding_fidelity"] == 0.0
     assert "monthly spending cap" in stats["sample_error"]
+
+
+@pytest.mark.unit
+def test_compute_call_cost_usd_fails_closed_on_unregistered_billable_models() -> None:
+    """Unregistered models must fail closed on billable venues instead of defaulting to $0.00."""
+    assert issubclass(UnpricedModelError, ValueError)
+
+    # Registered models (bare and prefixed) compute exact pricing cleanly
+    cost_hydrogen = compute_call_cost_usd("gemini-4-hydrogen", 1_000_000, 1_000_000, 0)
+    assert cost_hydrogen == pytest.approx(0.75)
+    assert compute_call_cost_usd("google/gemini-4-hydrogen", 1_000_000, 1_000_000, 0) == pytest.approx(0.75)
+
+    # Default fail-closed (allow_unpriced=False) raises UnpricedModelError / ValueError
+    with pytest.raises(UnpricedModelError, match="unregistered-frontier-99"):
+        compute_call_cost_usd("unregistered-frontier-99", 1000, 500, 0)
+
+    # Billable venue="api" ALWAYS fails closed even if allow_unpriced=True is passed
+    with pytest.raises(UnpricedModelError, match="unregistered-frontier-99"):
+        compute_call_cost_usd("unregistered-frontier-99", 1000, 500, 0, allow_unpriced=True, venue="api")
+
+    # Explicit allow_unpriced=True (non-API) or local/free venues resolve to $0.00
+    assert compute_call_cost_usd("unregistered-frontier-99", 1000, 500, 0, allow_unpriced=True) == 0.0
+    for free_venue in ("local", "offline", "ollama", "antigravity", "agy", "Local Python"):
+        assert compute_call_cost_usd("unregistered-frontier-99", 1000, 500, 0, venue=free_venue) == 0.0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_tournament_and_replay_fail_closed_on_unpriced_api_model(tmp_path: Path) -> None:
+    """Billable tournament dispatch, dry-run, and replay reject unpriced models before any call."""
+    from credence.config import CostProfile
+    from credence.pipeline.replay import compute_replay_cost_estimate
+
+    corpus_file = _write_mini_corpus(tmp_path, count=2)
+    stub = _StubProvider("mystery-paid-model")
+
+    with pytest.raises(UnpricedModelError, match="mystery-paid-model"):
+        await run_corpus_tournament(
+            corpus_file,
+            model_ids=["mystery-paid-model"],
+            max_spend_usd=6.00,
+            concurrency=1,
+            venue="api",
+            provider_factory=lambda _m: stub,
+        )
+    assert len(stub.calls) == 0
+
+    # Dry-run on billable API venue also rejects unpriced models
+    articles = json.loads(corpus_file.read_text(encoding="utf-8"))["articles"]
+    with pytest.raises(UnpricedModelError, match="gemini-99-unregistered"):
+        compute_dry_run_plan(
+            [("gemini-99-unregistered", "medium", "custom")],
+            articles,
+            venue="api",
+        )
+
+    # Local self-hosted Ollama / localhost vLLM models remain allowed at $0.00
+    local_plan = compute_dry_run_plan(
+        [("qwen2.5:14b", None, "custom")],
+        articles,
+        venue="auto",
+    )
+    assert local_plan["models"]["qwen2.5:14b"]["estimated_cost_usd"] == 0.0
+
+    # Replay pre-flight cost estimate rejects unpriced models on billable API venue, allows local agy
+    with pytest.raises(UnpricedModelError, match="mystery-paid-model"):
+        compute_replay_cost_estimate(
+            cohort_size=5,
+            profile=CostProfile.BALANCED,
+            venue="api",
+            model_override="mystery-paid-model",
+            resolved_venue="api",
+        )
+    est_agy = compute_replay_cost_estimate(
+        cohort_size=5,
+        profile=CostProfile.BALANCED,
+        venue="agy",
+        model_override="mystery-local-model",
+        resolved_venue="agy",
+    )
+    assert est_agy.billable_est_usd == 0.0
