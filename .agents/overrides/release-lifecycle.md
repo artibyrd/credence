@@ -43,7 +43,9 @@ just check
 # 3. Synchronize all 7 version manifests & attestations (when bumping version)
 just sync-version <X.Y.Z>
 
-# 4. Open staged PR triad with required [vX.Y.Z] <type>(<scope>): <summary> title
+# 4. Open staged PR triad with required [vX.Y.Z] <type>(<scope>): <summary> title upfront
+#    (Note: validate-pr reads the pull_request event title payload; editing a title later via
+#    gh pr edit does not refresh a rerun—pushing a new commit triggers a fresh synchronize check)
 just pr-create "[vX.Y.Z] <type>(<scope>): <imperative summary>"
 
 # 5. Monitor Dev CI/CD (deploy-dev.yml) and probe live Dev Cloud Run + Edge endpoints
@@ -54,7 +56,7 @@ just cloud-probe credence-dev dev
 - **Playwright Live Dev Gate:** For any UI, documentation engine (`app.js`), or workstation change, run headless Playwright verification against live Dev (`https://dev.credence.run/docs/`, `https://dev.credence.run/`) asserting zero `pageerror` exceptions, substantive `#doc-content` rendering, and scrolled lazy-loaded `<img>` completeness before presenting `walkthrough.md`.
 - **Cloudflare Secret Centralization:** `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` live exclusively in `artibyrd/credence`. Pushing isolated commits to `credence-docs` requires dispatching `credence`'s Dev workflow to preview edge changes.
 - **Push-and-Delegate CI/CD (Protected `main` Tag-Only Release):** Always run `just sync-version <X.Y.Z>` on the feature branch **before** opening/merging the PR triad (never post-merge on branch-protected `main`). After `just pr-merge`, switch to `main`, pull merged commits across all three repos, and run `just --yes release <X.Y.Z> "<msg>"`, which verifies clean synced trees, runs `just check`, tags `v<X.Y.Z>`, and pushes ONLY the `v<X.Y.Z>` tags in topological order (`credence-docs` -> `credence-agent` -> `credence`) so `credence`'s `release.yml` clones the matching `credence-docs` tag. Monitor with `gh run watch` instead of running manual local production deploys; when probing production docs, follow the canonical 301 redirect (`curl -sSL https://credence.run/docs/` -> `https://docs.credence.run/`).
-- **Production Blog & Static Catalog Probes:** Probe live blog essays via their clean slug redirect (`curl -sSL https://docs.credence.run/blog/<slug>` -> `https://blog.credence.run/<slug>`, never `*.md` on `docs.credence.run`), API health via `https://credence.run/api/health`, and resealed static catalogs via `https://credence.report/reports.json` and `https://credence.nexus/genesis_attestations.json`.
+- **Dev & Production Blog/Doc Probes:** On **Dev**, probe and link rendered pages via `https://dev.credence.run/blog/<slug>` (blogs) and `https://dev.credence.run/docs/<path>` (docs/cookbooks—never `docs.dev.credence.run` or `dev.docs.credence.run`), and explicitly list every newly added/refreshed Dev URL in both PR descriptions and `walkthrough.md`. On **Production**, probe live blog essays via their clean slug redirect (`curl -sSL https://docs.credence.run/blog/<slug>` -> `https://blog.credence.run/<slug>`, never `*.md` on `docs.credence.run`), API health via `https://credence.run/api/health`, and resealed static catalogs via `https://credence.report/reports.json` and `https://credence.nexus/genesis_attestations.json`.
 
 ### 3. Split `/learn` Delivery (Upstream `antigravity-customizations` + Credence Triad)
 When a `/learn` retrospective produces approved learnings across both the upstream plugin suite and Credence:

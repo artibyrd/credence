@@ -11,6 +11,18 @@ last_verified: 2026-12-20
 
 All notable changes to the **Credence** network and documentation are documented here following [Semantic Versioning](https://semver.org/).
 
+## [2.33.1] - 2026-12-20
+
+### Fixed
+- **CLI Stdin Piping for `credence evaluate` (`credence/cli/dispatch.py`, `tests/unit/cli/test_cli_evaluate_stdin.py`)**:
+  - Wired `credence evaluate` to read piped text from `sys.stdin` whenever the positional `text` argument is omitted or `-` is passed, and exit cleanly with code `2` and an actionable message on empty/TTY stdin instead of raising `AttributeError`.
+  - Added 4 hermetic unit tests in `tests/unit/cli/test_cli_evaluate_stdin.py`.
+
+### Changed
+- **PR Brief & Release Lifecycle Overlays (`credence-agent/overrides/`, synced to `credence/.agents/overrides/`)**:
+  - Updated `overrides/pr-brief.md` to require an explicit bulleted list of every Newly Added and Refreshed doc/blog linked directly to its rendered Dev URL (`https://dev.credence.run/blog/<slug>` and `https://dev.credence.run/docs/<path>`) in both PR descriptions and `walkthrough.md`, and updated the QA checklist gate range to `Gates 1–18`.
+  - Updated `overrides/release-lifecycle.md` with exact Dev rendered blog/doc URL conventions and a `validate-pr` reminder that conventional PR titles must be passed upfront (or followed by a `synchronize` push after `gh pr edit`).
+
 ## [2.33.0] - 2026-12-20
 
 ### Added

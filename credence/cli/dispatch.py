@@ -58,7 +58,13 @@ def dispatch_command(args: argparse.Namespace) -> None:
         res = asyncio.run(cli_audit(args.url, profile=args.profile, output_format=args.format))
         sys.exit(0 if res is not None else 1)
     elif args.command == "evaluate":
-        asyncio.run(cli_audit(args.text, profile=args.profile, output_format=args.format))
+        eval_text = args.text
+        if eval_text is None or eval_text == "-":
+            eval_text = "" if sys.stdin.isatty() else sys.stdin.read().strip()
+        if not eval_text:
+            console.print("[bold red]❌ Error:[/bold red] Provide text as an argument or pipe content via stdin.")
+            sys.exit(2)
+        asyncio.run(cli_audit(eval_text, profile=args.profile, output_format=args.format))
     elif args.command in ("report", "lookup"):
         asyncio.run(cli_report_view(args.identifier, output_format=args.format))
     elif args.command == "browse":
