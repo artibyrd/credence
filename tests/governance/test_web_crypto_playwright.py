@@ -447,8 +447,8 @@ async def test_report_index_html_real_ed25519_and_unsigned_cas_branches(
         )
         return (await browser_page.inner_text("#crypto-verify-result")).strip()
 
-    # 1. Real user click on overlapping SAMPLE_DATABASE + signed catalog .selection-card (B5 + B6)
-    await browser_page.click('.selection-card[onclick*="copper-sky-land-sale-is-no-scandal"]')
+    # 1. Real user click on signed catalog .selection-card (B5 + B6, delegated data-inspect-url)
+    await browser_page.click('.selection-card[data-inspect-url*="copper-sky-land-sale-is-no-scandal"]')
     await browser_page.wait_for_function(
         "() => document.getElementById('crypto-verify-result')?.dataset.verifyState === 'verified-trusted'",
         timeout=10_000,

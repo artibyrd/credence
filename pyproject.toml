@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "credence"
-version = "2.30.1"
+version = "2.31.0"
 description = "Verifiable epistemic trust network, journalistic ethics auditing, and decentralized P2P consensus engine."
 
 authors = ["Credence Network Contributors"]

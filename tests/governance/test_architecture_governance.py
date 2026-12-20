@@ -15,6 +15,7 @@ import hashlib
 import os
 import re
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -37,9 +38,54 @@ EXPECTED_SKILL_OVERLAYS = (
 )
 
 
+class _InlineScriptLineCounter(HTMLParser):
+    """Count total inline JavaScript lines inside HTML `<script>` elements.
+
+    Excludes external `<script src=...>` tags and JSON data blocks
+    (`type="application/ld+json"` / `type="application/json"`).
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._in_inline_script = False
+        self._buf: list[str] = []
+        self.total_lines = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "script":
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if attr_map.get("src", "").strip():
+            return
+        script_type = attr_map.get("type", "").strip().lower()
+        if script_type in {"application/ld+json", "application/json"}:
+            return
+        self._in_inline_script = True
+        self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_inline_script:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_inline_script:
+            body = "".join(self._buf).strip()
+            if body:
+                self.total_lines += len(body.splitlines())
+            self._in_inline_script = False
+            self._buf = []
+
+
+def _count_inline_script_lines(html_text: str) -> int:
+    counter = _InlineScriptLineCounter()
+    counter.feed(html_text)
+    counter.close()
+    return counter.total_lines
+
+
 @pytest.mark.unit
 def test_1000_loc_anti_god_file_safety_rail() -> None:
-    """Verify no Python or JavaScript source file exceeds the 1,000-LOC anti-god-file safety rail.
+    """Verify no Python, JavaScript, or HTML inline `<script>` exceeds the 1,000-LOC anti-god-file safety rail.
 
     Per D1 (Ousterhout Deep Modules), ~500 LOC is the soft internal decomposition trigger in
     architecture-review, while 1,000 LOC is the hard Tier 2 anti-god-file safety rail.
@@ -58,20 +104,32 @@ def test_1000_loc_anti_god_file_safety_rail() -> None:
         if line_count > MAX_ANTI_GOD_FILE_LOC:
             violating_files.append((f"credence/{rel}", line_count))
 
-    # 2. JavaScript source files in web/
+    # 2. JavaScript files and HTML inline <script> blocks in web/
     web_dir = REPO_ROOT / "web"
-    if web_dir.exists():
-        for js_file in web_dir.rglob("*.js"):
-            rel = js_file.relative_to(web_dir)
-            if any(part in excluded_rel_parts for part in rel.parts):
-                continue
-            line_count = len(js_file.read_text(encoding="utf-8").splitlines())
-            if line_count > MAX_ANTI_GOD_FILE_LOC:
-                violating_files.append((f"web/{rel}", line_count))
+    assert web_dir.is_dir(), f"Expected web directory at {web_dir}"
+    for js_file in web_dir.rglob("*.js"):
+        rel = js_file.relative_to(web_dir)
+        if any(part in excluded_rel_parts for part in rel.parts):
+            continue
+        line_count = len(js_file.read_text(encoding="utf-8").splitlines())
+        if line_count > MAX_ANTI_GOD_FILE_LOC:
+            violating_files.append((f"web/{rel}", line_count))
 
-    # 3. JavaScript source files in credence-docs/
+    for html_file in web_dir.rglob("*.html"):
+        rel = html_file.relative_to(web_dir)
+        if any(part in excluded_rel_parts for part in rel.parts):
+            continue
+        script_lines = _count_inline_script_lines(html_file.read_text(encoding="utf-8"))
+        if script_lines > MAX_ANTI_GOD_FILE_LOC:
+            violating_files.append((f"web/{rel} (inline <script>)", script_lines))
+
+    # 3. JavaScript files and HTML inline <script> blocks in credence-docs/
     docs_dir = REPO_ROOT.parent / "credence-docs"
-    if docs_dir.exists():
+    if os.environ.get("CI") and not docs_dir.is_dir():
+        pytest.fail(
+            f"Expected sibling credence-docs checkout at {docs_dir} in CI for 1,000-LOC anti-god-file safety rail"
+        )
+    if docs_dir.is_dir():
         for js_file in docs_dir.rglob("*.js"):
             rel = js_file.relative_to(docs_dir)
             if any(part in excluded_rel_parts for part in rel.parts):
@@ -79,6 +137,14 @@ def test_1000_loc_anti_god_file_safety_rail() -> None:
             line_count = len(js_file.read_text(encoding="utf-8").splitlines())
             if line_count > MAX_ANTI_GOD_FILE_LOC:
                 violating_files.append((f"credence-docs/{rel}", line_count))
+
+        for html_file in docs_dir.rglob("*.html"):
+            rel = html_file.relative_to(docs_dir)
+            if any(part in excluded_rel_parts for part in rel.parts):
+                continue
+            script_lines = _count_inline_script_lines(html_file.read_text(encoding="utf-8"))
+            if script_lines > MAX_ANTI_GOD_FILE_LOC:
+                violating_files.append((f"credence-docs/{rel} (inline <script>)", script_lines))
 
     assert not violating_files, (
         f"Files exceeding {MAX_ANTI_GOD_FILE_LOC}-LOC anti-god-file safety rail: {violating_files}"

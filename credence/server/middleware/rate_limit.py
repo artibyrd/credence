@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import os
 import time
@@ -77,18 +78,63 @@ def resolve_trusted_proxy_hops() -> int:
     return 0
 
 
+def _get_single_header(headers: Any, name: str) -> Optional[str]:
+    """Return a single HTTP header value if present exactly once, else None (fail-closed on duplicates)."""
+    if headers is None:
+        return None
+    if hasattr(headers, "getlist"):
+        values = [v for v in headers.getlist(name) if isinstance(v, str)]
+        if len(values) != 1:
+            return None
+        return values[0]
+    if isinstance(headers, dict):
+        target = name.lower()
+        matches = [v for k, v in headers.items() if str(k).lower() == target and isinstance(v, str)]
+        if len(matches) != 1:
+            return None
+        return matches[0]
+    val = headers.get(name)
+    return val if isinstance(val, str) else None
+
+
+def _extract_authenticated_edge_client_ip(headers: Any) -> Optional[str]:
+    """Extract validated CF-Connecting-IP iff X-Credence-Edge-Auth matches CREDENCE_EDGE_ORIGIN_SECRET."""
+    expected_raw = settings.CREDENCE_EDGE_ORIGIN_SECRET
+    expected = expected_raw.strip() if isinstance(expected_raw, str) else ""
+    if not expected:
+        return None
+
+    supplied_raw = _get_single_header(headers, "x-credence-edge-auth")
+    supplied = supplied_raw.strip() if isinstance(supplied_raw, str) else ""
+    if not supplied:
+        return None
+
+    if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        return None
+
+    cf_ip_raw = _get_single_header(headers, "cf-connecting-ip")
+    if not cf_ip_raw:
+        return None
+    return _normalize_ip_token(cf_ip_raw)
+
+
 def extract_client_ip(request: Request) -> str:
-    """Extract canonical client IP using rightmost-hop X-Forwarded-For semantics (fail-closed to peer IP)."""
+    """Extract canonical client IP via edge-authenticated CF-Connecting-IP or rightmost-hop XFF (fail-closed)."""
     client = getattr(request, "client", None)
     raw_peer = client.host if client is not None and client.host else ""
     peer_ip = _normalize_ip_token(raw_peer) or (raw_peer.strip() if raw_peer.strip() else "unknown")
 
-    trusted_hops = resolve_trusted_proxy_hops()
-    if trusted_hops <= 0:
-        return peer_ip
-
     headers = getattr(request, "headers", None)
     if headers is None:
+        return peer_ip
+
+    # N3 Option A: Trust validated CF-Connecting-IP strictly when edge origin secret matches
+    edge_client_ip = _extract_authenticated_edge_client_ip(headers)
+    if edge_client_ip is not None:
+        return edge_client_ip
+
+    trusted_hops = resolve_trusted_proxy_hops()
+    if trusted_hops <= 0:
         return peer_ip
 
     if hasattr(headers, "getlist"):

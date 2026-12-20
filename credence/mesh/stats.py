@@ -16,10 +16,15 @@ from urllib.parse import urlparse
 from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from credence import __version__
 from credence.config import settings
 from credence.identity import load_or_create_node_identity
 from credence.mesh.merit import get_local_node_merit
-from credence.mesh.topology import compute_network_mesh_health
+from credence.mesh.topology import (
+    compute_epistemic_consensus_metrics,
+    compute_local_memory_mb,
+    compute_network_mesh_health,
+)
 from credence.models import Audit, FeedItem, Snapshot, Violation, public_audit_clause, utc_now
 from credence.pipeline.governor import get_token_headroom_status
 
@@ -81,6 +86,7 @@ async def _compute_audit_aggregates(
         dt_utc = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
         return dt_utc >= today_start
 
+    audit_domain_by_id: Dict[int, str] = {}
     for rec, snap in audit_rows:
         score = rec.suspicion_score
         total_score += score
@@ -128,6 +134,8 @@ async def _compute_audit_aggregates(
             elif snap.site_name:
                 domain = snap.site_name
 
+        if rec.id is not None:
+            audit_domain_by_id[rec.id] = domain
         if domain not in source_buckets:
             source_buckets[domain] = {
                 "domain": domain,
@@ -135,6 +143,8 @@ async def _compute_audit_aggregates(
                 "total_score": 0.0,
                 "clean_count": 0,
                 "flagged_count": 0,
+                "grounded_violations": 0,
+                "total_violations": 0,
             }
         source_buckets[domain]["total_audits"] += 1
         source_buckets[domain]["total_score"] += score
@@ -160,16 +170,28 @@ async def _compute_audit_aggregates(
 
     avg_score = round(total_score / max(1, total_audits), 1)
 
+    stmt_public_viols = (
+        select(Violation).join(Audit, col(Violation.audit_id) == col(Audit.id)).where(public_audit_clause())
+    )
+    for viol in (await session.exec(stmt_public_viols)).all():
+        v_domain = audit_domain_by_id.get(viol.audit_id)
+        if v_domain and v_domain in source_buckets:
+            source_buckets[v_domain]["total_violations"] += 1
+            if (viol.quote_or_element or "").strip():
+                source_buckets[v_domain]["grounded_violations"] += 1
+
     sources_breakdown = []
     for d, sdata in source_buckets.items():
         cnt = sdata["total_audits"]
         avg_s = round(sdata["total_score"] / max(1, cnt), 1)
+        tot_v = sdata["total_violations"]
+        domain_grounding_rate = round(sdata["grounded_violations"] / tot_v, 4) if tot_v > 0 else None
         sources_breakdown.append(
             {
                 "domain": d,
                 "total_audits": cnt,
                 "avg_suspicion": avg_s,
-                "grounding_rate": 1.00,
+                "grounding_rate": domain_grounding_rate,
                 "trust_band": _get_trust_band(avg_s),
                 "clean_count": sdata["clean_count"],
                 "flagged_count": sdata["flagged_count"],
@@ -221,9 +243,7 @@ async def _compute_mesh_dynamics(session: AsyncSession, total_audits: int) -> Di
     adopted_from_mesh = len(adopted_items)
 
     total_queries_resolved = total_audits + adopted_from_mesh
-    tokens_saved_estimate = sum(item.tokens_saved for item in adopted_items) if adopted_items else 0
-    if tokens_saved_estimate == 0 and adopted_from_mesh > 0:
-        tokens_saved_estimate = adopted_from_mesh * 4200
+    tokens_saved_estimate = sum(max(0, int(item.tokens_saved or 0)) for item in adopted_items) if adopted_items else 0
     usd_saved_estimate = round((tokens_saved_estimate / 1_000_000.0) * 0.70, 2)
 
     work_sharing_efficiency = (
@@ -317,25 +337,27 @@ async def compute_mesh_stats(
     # 2. Subsystem Aggregates
     audit_data = await _compute_audit_aggregates(session, now, today_start)
     mesh_data = await _compute_mesh_dynamics(session, audit_data["total_audits"])
+    consensus_metrics = await compute_epistemic_consensus_metrics(session, [])
+    avg_grounding_quotient = consensus_metrics["grounding_quotient"]
     storage_data = _compute_storage_gravity()
 
     # 3. SRE Metrics
     sre = telemetry_snapshot or {}
-    uptime_sec = sre.get("uptime_seconds", 3600)
+    uptime_sec = int(sre.get("uptime_seconds", 0) or 0)
     days = uptime_sec // 86400
     hours = (uptime_sec % 86400) // 3600
     minutes = (uptime_sec % 3600) // 60
     uptime_human = f"{days}d {hours}h {minutes}m" if days > 0 else f"{hours}h {minutes}m"
 
-    memory_mb = sre.get("memory_mb", 128.0)
+    memory_mb = compute_local_memory_mb(telemetry_snapshot)
     memory_limit_mb = 850.0
-    memory_percent = round((memory_mb / memory_limit_mb) * 100.0, 1)
+    memory_percent = round((memory_mb / memory_limit_mb) * 100.0, 1) if memory_mb is not None else None
 
     verdicts = audit_data["verdicts"]
 
     return {
         "service": "credence",
-        "version": settings.credence_version if hasattr(settings, "credence_version") else "2.6.0",
+        "version": __version__,
         "timestamp": now.isoformat(),
         "my_node": {
             "node_id": node_id,
@@ -350,7 +372,7 @@ async def compute_mesh_stats(
             "total_audited_lifetime": audit_data["total_audits"],
             "total_audited_today": audit_data["today_audits"],
             "avg_suspicion_score": audit_data["avg_score"],
-            "avg_grounding_quotient": 1.00,
+            "avg_grounding_quotient": avg_grounding_quotient,
             "verdicts_breakdown": verdicts,
             "merit": {
                 "score": merit_score,

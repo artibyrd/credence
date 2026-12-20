@@ -173,22 +173,29 @@ async def test_satire_cloaking_defamation_override(db_session: Any) -> None:
 
 @pytest.mark.integration
 def test_zero_build_web_xss_sanitization() -> None:
-    """Verify web/credence.report/viewer.html has CSP and context-aware HTML entity escaping."""
-    viewer_path = Path(__file__).resolve().parents[2] / "web" / "credence.report" / "viewer.html"
+    """Verify web/credence.report/viewer.html and its ES modules enforce CSP and HTML escaping."""
+    web_root = Path(__file__).resolve().parents[2] / "web"
+    viewer_path = web_root / "credence.report" / "viewer.html"
+    dom_safety_path = web_root / "assets" / "pages" / "dom-safety.js"
+    viewer_modules = sorted((web_root / "assets" / "pages").glob("viewer-*.js"))
     assert viewer_path.exists()
+    assert dom_safety_path.exists()
+    assert viewer_modules, "Extracted viewer-*.js ES modules must exist"
 
-    content = viewer_path.read_text(encoding="utf-8")
+    viewer_html = viewer_path.read_text(encoding="utf-8")
+    dom_safety_js = dom_safety_path.read_text(encoding="utf-8")
+    viewer_js = "\n".join(p.read_text(encoding="utf-8") for p in viewer_modules)
 
     # Verify CSP meta header
-    assert "Content-Security-Policy" in content
-    assert "default-src 'self'" in content
+    assert "Content-Security-Policy" in viewer_html
+    assert "default-src 'self'" in viewer_html
 
-    # Verify escapeHtml sanitization
-    assert "function escapeHtml" in content
-    assert "&amp;" in content
-    assert "&lt;" in content
-    assert "&gt;" in content
-    assert "escapeHtml(v.quote_or_element)" in content
+    # Verify shared escapeHtml sanitization primitive and viewer usage
+    assert "function escapeHtml" in dom_safety_js
+    assert "&amp;" in dom_safety_js
+    assert "&lt;" in dom_safety_js
+    assert "&gt;" in dom_safety_js
+    assert "escapeHtml(v.quote_or_element)" in viewer_js
 
 
 @pytest.mark.integration

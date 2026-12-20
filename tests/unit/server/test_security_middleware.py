@@ -982,3 +982,192 @@ async def test_require_operator_real_mcp_streamable_http_and_sse_asgi(monkeypatc
     assert sse_auth["status"] == "ok"
     assert sse_auth["identity"]["role"] == "OPERATOR"
     assert sse_auth["identity"]["method"] == "API_KEY"
+
+
+@pytest.mark.unit
+def test_n3_edge_origin_secret_defaults_unset_and_scrubbed_in_unit_env() -> None:
+    """N3 Option A: CREDENCE_EDGE_ORIGIN_SECRET defaults to None and is scrubbed in hermetic unit tests."""
+    import os
+
+    cfg = _new_settings_no_dotenv()
+    assert cfg.CREDENCE_EDGE_ORIGIN_SECRET is None
+    assert settings.CREDENCE_EDGE_ORIGIN_SECRET is None
+    assert os.environ.get("CREDENCE_EDGE_ORIGIN_SECRET") is None
+
+
+@pytest.mark.unit
+def test_n3_extract_client_ip_authenticated_edge_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N3 Option A: Trust validated CF-Connecting-IP strictly when X-Credence-Edge-Auth matches; fail closed otherwise."""
+    from credence.server.middleware.rate_limit import compute_rate_limit_key, extract_client_ip
+
+    secret = "edge-origin-secret-alpha-777"
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
+    monkeypatch.setattr(settings, "CREDENCE_EDGE_ORIGIN_SECRET", secret)
+
+    # 1. Valid X-Credence-Edge-Auth + CF-Connecting-IP isolates users behind the same Cloudflare PoP IP
+    req_user_a = _make_request(
+        headers=[
+            ("X-Credence-Edge-Auth", secret),
+            ("CF-Connecting-IP", "203.0.113.10"),
+            ("X-Forwarded-For", "203.0.113.10, 172.70.1.5"),
+        ],
+        client_host="10.0.0.1",
+    )
+    req_user_b = _make_request(
+        headers=[
+            ("X-Credence-Edge-Auth", secret),
+            ("CF-Connecting-IP", "203.0.113.20"),
+            ("X-Forwarded-For", "203.0.113.20, 172.70.1.5"),
+        ],
+        client_host="10.0.0.1",
+    )
+    assert extract_client_ip(req_user_a) == "203.0.113.10"
+    assert extract_client_ip(req_user_b) == "203.0.113.20"
+
+    # IPv6 and IPv4-mapped IPv6 normalization via CF-Connecting-IP
+    req_v6 = _make_request(
+        headers=[
+            ("X-Credence-Edge-Auth", secret),
+            ("CF-Connecting-IP", "2001:0db8:abcd:1234::beef"),
+            ("X-Forwarded-For", "172.70.1.5"),
+        ],
+        client_host="10.0.0.1",
+    )
+    assert extract_client_ip(req_v6) == "2001:db8:abcd:1234::beef"
+    assert compute_rate_limit_key(extract_client_ip(req_v6)) == "2001:db8:abcd:1234::/64"
+
+    req_v4_mapped = _make_request(
+        headers=[
+            ("X-Credence-Edge-Auth", secret),
+            ("CF-Connecting-IP", "::ffff:203.0.113.44"),
+            ("X-Forwarded-For", "172.70.1.5"),
+        ],
+        client_host="10.0.0.1",
+    )
+    assert extract_client_ip(req_v4_mapped) == "203.0.113.44"
+
+    # 2. Valid X-Credence-Edge-Auth with absent, malformed, multi-value, or duplicate CF-Connecting-IP -> rightmost hop
+    for bad_cf_headers in (
+        [("X-Credence-Edge-Auth", secret), ("X-Forwarded-For", "9.9.9.9, 172.70.1.5")],
+        [("X-Credence-Edge-Auth", secret), ("CF-Connecting-IP", ""), ("X-Forwarded-For", "9.9.9.9, 172.70.1.5")],
+        [
+            ("X-Credence-Edge-Auth", secret),
+            ("CF-Connecting-IP", "not-an-ip"),
+            ("X-Forwarded-For", "9.9.9.9, 172.70.1.5"),
+        ],
+        [
+            ("X-Credence-Edge-Auth", secret),
+            ("CF-Connecting-IP", "203.0.113.10, 203.0.113.11"),
+            ("X-Forwarded-For", "9.9.9.9, 172.70.1.5"),
+        ],
+        [
+            ("X-Credence-Edge-Auth", secret),
+            ("CF-Connecting-IP", "203.0.113.10"),
+            ("CF-Connecting-IP", "203.0.113.11"),
+            ("X-Forwarded-For", "9.9.9.9, 172.70.1.5"),
+        ],
+    ):
+        assert extract_client_ip(_make_request(headers=bad_cf_headers, client_host="10.0.0.1")) == "172.70.1.5"
+
+    # 3. Missing, wrong, non-ASCII, or duplicate X-Credence-Edge-Auth -> NEVER trust CF-Connecting-IP or leftmost XFF
+    for bad_auth_headers in (
+        [("CF-Connecting-IP", "198.51.100.7"), ("X-Forwarded-For", "9.9.9.9, 198.51.100.99")],
+        [
+            ("X-Credence-Edge-Auth", "wrong-secret"),
+            ("CF-Connecting-IP", "198.51.100.7"),
+            ("X-Forwarded-For", "9.9.9.9, 198.51.100.99"),
+        ],
+        [
+            ("X-Credence-Edge-Auth", "s3cr\xe9t-non-ascii"),
+            ("CF-Connecting-IP", "198.51.100.7"),
+            ("X-Forwarded-For", "9.9.9.9, 198.51.100.99"),
+        ],
+        [
+            ("X-Credence-Edge-Auth", secret),
+            ("X-Credence-Edge-Auth", secret),
+            ("CF-Connecting-IP", "198.51.100.7"),
+            ("X-Forwarded-For", "9.9.9.9, 198.51.100.99"),
+        ],
+    ):
+        assert extract_client_ip(_make_request(headers=bad_auth_headers, client_host="10.0.0.1")) == "198.51.100.99"
+
+    # 4. Unset / blank CREDENCE_EDGE_ORIGIN_SECRET -> fail closed (never trusts CF-Connecting-IP)
+    for unset_secret in (None, "", "   "):
+        monkeypatch.setattr(settings, "CREDENCE_EDGE_ORIGIN_SECRET", unset_secret)
+        req_unset = _make_request(
+            headers=[
+                ("X-Credence-Edge-Auth", ""),
+                ("CF-Connecting-IP", "198.51.100.7"),
+                ("X-Forwarded-For", "9.9.9.9, 198.51.100.99"),
+            ],
+            client_host="10.0.0.1",
+        )
+        assert extract_client_ip(req_unset) == "198.51.100.99"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_n3_http_rate_limit_middleware_dual_ingress_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N3 Option A: HTTP rate-limit middleware isolates Cloudflare users while blocking forged direct ingress."""
+    from credence.server.app import create_server_app
+    from credence.server.middleware.rate_limit import http_api_limiter, reset_rate_limiters
+
+    secret = "edge-origin-http-secret-555"
+    reset_rate_limiters()
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
+    monkeypatch.setattr(settings, "CREDENCE_EDGE_ORIGIN_SECRET", secret)
+    monkeypatch.setattr(http_api_limiter, "max_requests", 3)
+
+    app = create_server_app(enable_sifter=False, enable_boredom=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        # User A behind shared Cloudflare PoP 172.70.1.5 consumes its 3-request bucket -> 4th gets 429
+        for _ in range(3):
+            ok_a = await client.get(
+                "/api/auth/config",
+                headers={
+                    "X-Credence-Edge-Auth": secret,
+                    "CF-Connecting-IP": "203.0.113.10",
+                    "X-Forwarded-For": "203.0.113.10, 172.70.1.5",
+                },
+            )
+            assert ok_a.status_code == 200
+        blocked_a = await client.get(
+            "/api/auth/config",
+            headers={
+                "X-Credence-Edge-Auth": secret,
+                "CF-Connecting-IP": "203.0.113.10",
+                "X-Forwarded-For": "203.0.113.10, 172.70.1.5",
+            },
+        )
+        assert blocked_a.status_code == 429
+
+        # User B behind the EXACT SAME Cloudflare PoP 172.70.1.5 has an independent bucket -> 200
+        ok_b = await client.get(
+            "/api/auth/config",
+            headers={
+                "X-Credence-Edge-Auth": secret,
+                "CF-Connecting-IP": "203.0.113.20",
+                "X-Forwarded-For": "203.0.113.20, 172.70.1.5",
+            },
+        )
+        assert ok_b.status_code == 200
+
+        # Direct *.run.app attacker rotating forged CF-Connecting-IP + leftmost XFF without valid secret -> 429 on 4th
+        for idx in range(3):
+            res_direct = await client.get(
+                "/api/auth/config",
+                headers={
+                    "X-Credence-Edge-Auth": "forged-secret" if idx % 2 else "",
+                    "CF-Connecting-IP": f"203.0.113.{50 + idx}",
+                    "X-Forwarded-For": f"10.0.0.{idx + 1}, 198.51.100.99",
+                },
+            )
+            assert res_direct.status_code == 200
+        blocked_direct = await client.get(
+            "/api/auth/config",
+            headers={
+                "CF-Connecting-IP": "203.0.113.99",
+                "X-Forwarded-For": "10.0.0.99, 198.51.100.99",
+            },
+        )
+        assert blocked_direct.status_code == 429
