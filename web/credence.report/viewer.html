@@ -571,13 +571,27 @@
   <script type="module">
     // Context-Aware DOM Sanitizer to eliminate XSS risks
     function escapeHtml(str) {
-      if (!str) return "";
+      if (str === null || str === undefined) return "";
       return String(str)
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#039;");
+    }
+
+    function sanitizeRuleUri(uri) {
+      if (typeof uri !== "string") return "N/A";
+      const trimmed = uri.trim();
+      if (!trimmed) return "N/A";
+      const lower = trimmed.toLowerCase();
+      if (lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("vbscript:")) {
+        return "[blocked-uri]";
+      }
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+        return "[blocked-uri]";
+      }
+      return trimmed;
     }
 
     // Curated Genesis Audit Registry for Instant Discovery & Deterministic Canonical Verification
@@ -872,7 +886,14 @@ City council members expressed optimism regarding the new administration's forei
             if (c && (c.content_sha256 || c.url || c.id)) {
               const key = c.content_sha256 || c.url || c.id;
               const existing = corpusMap.get(key);
-              corpusMap.set(key, { ...existing, ...c });
+              const merged = (c.signable_payload || (c.node_signature && c.node_pubkey))
+                ? {
+                    ...c,
+                    title: c.title || (existing && existing.title) || "",
+                    article_text: c.article_text || (existing && existing.article_text) || "",
+                  }
+                : { ...existing, ...c };
+              corpusMap.set(key, merged);
             }
           });
         }
@@ -889,7 +910,14 @@ City council members expressed optimism regarding the new administration's forei
             if (c && (c.content_sha256 || c.url || c.id)) {
               const key = c.content_sha256 || c.url || c.id;
               const existing = corpusMap.get(key);
-              corpusMap.set(key, { ...existing, ...c });
+              const merged = (c.signable_payload || (c.node_signature && c.node_pubkey))
+                ? {
+                    ...c,
+                    title: c.title || (existing && existing.title) || "",
+                    article_text: c.article_text || (existing && existing.article_text) || "",
+                  }
+                : { ...existing, ...c };
+              corpusMap.set(key, merged);
             }
           });
         }
@@ -993,9 +1021,9 @@ City council members expressed optimism regarding the new administration's forei
         const badgeLabel = item.is_satire ? "SATIRE" : (score <= 15 ? "CLEAN" : (item.classification || "AUDITED"));
         const sha = item.content_sha256 || item.id || "";
         return `
-          <div class="drawer-card" onclick="loadReportByHash('${sha}')">
+          <div class="drawer-card" data-sha="${escapeHtml(sha)}">
             <div class="drawer-card-top">
-              <span class="badge ${scoreClass}">${badgeLabel}</span>
+              <span class="badge ${scoreClass}">${escapeHtml(badgeLabel)}</span>
               <span class="drawer-score ${scoreClass}">${score.toFixed(1)}</span>
             </div>
             <div class="drawer-title-text">${escapeHtml(item.title || String(sha).slice(0, 30))}</div>
@@ -1003,6 +1031,11 @@ City council members expressed optimism regarding the new administration's forei
           </div>
         `;
       }).join("");
+      gridEl.querySelectorAll(".drawer-card").forEach(card => {
+        card.addEventListener("click", () => {
+          if (card.dataset.sha) loadReportByHash(card.dataset.sha);
+        });
+      });
 
       drawer.classList.add("open");
     };
@@ -1236,40 +1269,32 @@ City council members expressed optimism regarding the new administration's forei
       document.getElementById("header-query").value = "";
     }
 
-    // Main Report Renderer across all 3 view modes
-    function renderReport(report) {
-      activeReport = report;
+    let activeCryptoVerifySeq = 0;
 
-      // Normalize findings / violations
-      if (!report.violations && report.findings) {
-        report.violations = report.findings;
-      }
-
-      // Derive title if empty or raw mesh submission
+    function resolveDisplayTitle(report) {
       let rawT = report.title || "";
-      const displayTitle = (function() {
-        if (rawT && !rawT.startsWith("Mesh Submission:") && !rawT.startsWith("http://") && !rawT.startsWith("https://") && rawT !== "Epistemic Audit Report" && rawT !== "Audited Article") {
-          return rawT;
-        }
-        if (report.url || rawT) {
-          const target = (rawT && rawT.startsWith("Mesh Submission:") ? rawT.replace(/^Mesh Submission:\s*/, "") : (report.url || ""));
-          const matchCorpus = dynamicCorpus.find(c => c && (c.url === target || c.url === report.url || c.content_sha256 === report.content_sha256));
-          if (matchCorpus && matchCorpus.title && !matchCorpus.title.startsWith("Mesh Submission:")) return matchCorpus.title;
-          const matchMock = GENESIS_AUDIT_REGISTRY.find(c => c && (c.url === target || c.url === report.url || c.content_sha256 === report.content_sha256));
-          if (matchMock && matchMock.title && !matchMock.title.startsWith("Mesh Submission:")) return matchMock.title;
-          try {
-            const u = new URL(target.startsWith("http") ? target : `https://${target}`);
-            const slug = u.pathname.replace(/^\/|\/$/g, '').split('/').pop();
-            if (slug && slug.length > 2) {
-              const cleanSlug = slug.replace(/\.[a-zA-Z0-9]+$/, "");
-              return decodeURIComponent(cleanSlug).replace(/[-_]/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
-            }
-          } catch (_) {}
-        }
-        return rawT && !rawT.startsWith("Mesh Submission:") ? rawT : "Epistemic Audit Report";
-      })();
-      report.title = displayTitle;
+      if (rawT && !rawT.startsWith("Mesh Submission:") && !rawT.startsWith("http://") && !rawT.startsWith("https://") && rawT !== "Epistemic Audit Report" && rawT !== "Audited Article") {
+        return rawT;
+      }
+      if (report.url || rawT) {
+        const target = (rawT && rawT.startsWith("Mesh Submission:") ? rawT.replace(/^Mesh Submission:\s*/, "") : (report.url || ""));
+        const matchCorpus = dynamicCorpus.find(c => c && (c.url === target || c.url === report.url || c.content_sha256 === report.content_sha256));
+        if (matchCorpus && matchCorpus.title && !matchCorpus.title.startsWith("Mesh Submission:")) return matchCorpus.title;
+        const matchMock = GENESIS_AUDIT_REGISTRY.find(c => c && (c.url === target || c.url === report.url || c.content_sha256 === report.content_sha256));
+        if (matchMock && matchMock.title && !matchMock.title.startsWith("Mesh Submission:")) return matchMock.title;
+        try {
+          const u = new URL(target.startsWith("http") ? target : `https://${target}`);
+          const slug = u.pathname.replace(/^\/|\/$/g, '').split('/').pop();
+          if (slug && slug.length > 2) {
+            const cleanSlug = slug.replace(/\.[a-zA-Z0-9]+$/, "");
+            return decodeURIComponent(cleanSlug).replace(/[-_]/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+          }
+        } catch (_) {}
+      }
+      return rawT && !rawT.startsWith("Mesh Submission:") ? rawT : "Epistemic Audit Report";
+    }
 
+    function applyReportDisplayFields(report, displayTitle) {
       // Update OpenGraph Title
       document.title = `${displayTitle} — Credence Epistemic Audit`;
 
@@ -1290,7 +1315,7 @@ City council members expressed optimism regarding the new administration's forei
 
       const scoreEl = document.getElementById("suspicion-score");
       const badgeEl = document.getElementById("classification-badge");
-      
+
       scoreEl.className = "score-big";
       badgeEl.className = "verdict-tag";
 
@@ -1333,42 +1358,6 @@ City council members expressed optimism regarding the new administration's forei
         }
       }
 
-      // Dynamic Ed25519 Signature Verification
-      const sigStatusEl = document.getElementById("signature-status");
-      if (sigStatusEl) {
-        if (!report.node_signature || !report.node_pubkey) {
-          sigStatusEl.className = "sig-pill";
-          sigStatusEl.style.background = "rgba(148, 163, 184, 0.15)";
-          sigStatusEl.style.borderColor = "rgba(148, 163, 184, 0.4)";
-          sigStatusEl.style.color = "var(--text-muted, #94a3b8)";
-          sigStatusEl.textContent = "⚠️ UNVERIFIED (UNSIGNED)";
-        } else if (window.CredenceWS && window.CredenceWS.verifyEd25519Signature) {
-          sigStatusEl.className = "sig-pill";
-          sigStatusEl.textContent = "⏳ VERIFYING ED25519";
-          window.CredenceWS.verifyEd25519Signature(report).then(isValid => {
-            if (isValid) {
-              sigStatusEl.className = "sig-pill sig-valid";
-              sigStatusEl.style.background = "";
-              sigStatusEl.style.borderColor = "";
-              sigStatusEl.style.color = "";
-              sigStatusEl.textContent = "✅ ED25519 VERIFIED (RFC 8785)";
-            } else {
-              sigStatusEl.className = "sig-pill sig-invalid";
-              sigStatusEl.style.background = "rgba(244, 63, 94, 0.15)";
-              sigStatusEl.style.borderColor = "rgba(244, 63, 94, 0.4)";
-              sigStatusEl.style.color = "#f43f5e";
-              sigStatusEl.textContent = "❌ SIGNATURE MISMATCH";
-            }
-          }).catch(() => {
-            sigStatusEl.className = "sig-pill sig-invalid";
-            sigStatusEl.textContent = "❌ VERIFICATION ERROR";
-          });
-        } else {
-          sigStatusEl.className = "sig-pill sig-valid";
-          sigStatusEl.textContent = "✅ ED25519 SIGNED (RFC 8785)";
-        }
-      }
-
       // Executive Briefing Generation
       generateExecutiveSummary(report);
 
@@ -1392,7 +1381,7 @@ City council members expressed optimism regarding the new administration's forei
       generateExportPreviews(report);
 
       // 2. Render Compact View
-      document.getElementById("compact-title").textContent = report.title || "Epistemic Audit";
+      document.getElementById("compact-title").textContent = displayTitle || "Epistemic Audit";
       document.getElementById("compact-url").textContent = report.url || "N/A";
       document.getElementById("compact-verdict-pill").className = `sig-pill ${scoreClass}`;
       document.getElementById("compact-verdict-pill").textContent = `${verdictLabel} (${suspScore.toFixed(1)})`;
@@ -1410,15 +1399,18 @@ City council members expressed optimism regarding the new administration's forei
           compactBody.innerHTML = `<tr><td colspan="5" style="color: var(--accent-green); padding: 1rem; text-align: center;">✓ No grounded violations detected on this page. High epistemic integrity.</td></tr>`;
         }
       } else {
-        compactBody.innerHTML = report.violations.map(v => `
+        compactBody.innerHTML = report.violations.map(v => {
+          const sev = Number(v.severity) || 0;
+          return `
           <tr>
-            <td><code style="color: var(--accent-cyan);">${v.rule_id}</code></td>
-            <td style="color: var(--text-dim); font-size: 0.8rem;">${v.domain}</td>
-            <td style="text-align: center;"><span class="severity-pill ${v.severity >= 4 ? 'sev-high' : (v.severity === 3 ? 'sev-med' : 'sev-low')}">${v.severity}/5</span></td>
+            <td><code style="color: var(--accent-cyan);">${escapeHtml(v.rule_id)}</code></td>
+            <td style="color: var(--text-dim); font-size: 0.8rem;">${escapeHtml(v.domain)}</td>
+            <td style="text-align: center;"><span class="severity-pill ${sev >= 4 ? 'sev-high' : (sev === 3 ? 'sev-med' : 'sev-low')}">${sev}/5</span></td>
             <td style="font-style: italic; color: #cbd5e1; font-size: 0.85rem;">"${escapeHtml(v.quote_or_element)}"</td>
             <td style="color: var(--text-muted); font-size: 0.85rem;">${escapeHtml(v.reasoning)}</td>
           </tr>
-        `).join("");
+        `;
+        }).join("");
       }
 
       // 3. Render Machine Raw View
@@ -1433,11 +1425,11 @@ City council members expressed optimism regarding the new administration's forei
           "@context": "https://schema.org",
           "@type": "ClaimReview",
           "url": window.location.href,
-          "claimReviewed": report.title || "Webpage Content Integrity",
+          "claimReviewed": displayTitle || "Webpage Content Integrity",
           "itemReviewed": {
             "@type": "WebPage",
             "url": report.url,
-            "name": report.title
+            "name": displayTitle
           },
           "author": {
             "@type": "Organization",
@@ -1453,6 +1445,151 @@ City council members expressed optimism regarding the new administration's forei
           }
         };
         schemaScript.textContent = JSON.stringify(ldData, null, 2);
+      }
+    }
+
+    // Main Report Renderer across all 3 view modes
+    function renderReport(rawReport) {
+      // Clone for display mutations so rawReport stays byte-intact for WebCrypto verification
+      const displayTitle = resolveDisplayTitle(rawReport);
+      const displayReport = {
+        ...rawReport,
+        title: displayTitle,
+        violations: rawReport.violations || rawReport.findings || [],
+      };
+      activeReport = displayReport;
+      applyReportDisplayFields(displayReport, displayTitle);
+
+      // Fail-Closed Ed25519 Signature & Unsigned CAS Verification
+      const verifySeq = ++activeCryptoVerifySeq;
+      const sigStatusEl = document.getElementById("signature-status");
+      if (sigStatusEl) {
+        const hasSignatureFields = Boolean(rawReport.node_signature || rawReport.node_pubkey);
+        if (!hasSignatureFields) {
+          const expectedSha = String(rawReport.content_sha256 || rawReport.sha || "").replace(/^sha256:/i, "").trim();
+          const sourceText = typeof rawReport.article_text === "string" ? rawReport.article_text : "";
+          if (!sourceText) {
+            sigStatusEl.className = "sig-pill";
+            sigStatusEl.style.background = "rgba(245, 158, 11, 0.15)";
+            sigStatusEl.style.borderColor = "rgba(245, 158, 11, 0.4)";
+            sigStatusEl.style.color = "#fbbf24";
+            sigStatusEl.dataset.verifyState = "unsigned-unchecked";
+            sigStatusEl.textContent = "⚠️ UNSIGNED — HASH NOT CHECKED";
+          } else if (!/^[0-9a-fA-F]{64}$/.test(expectedSha)) {
+            sigStatusEl.className = "sig-pill sig-invalid";
+            sigStatusEl.style.background = "rgba(244, 63, 94, 0.15)";
+            sigStatusEl.style.borderColor = "rgba(244, 63, 94, 0.4)";
+            sigStatusEl.style.color = "#f43f5e";
+            sigStatusEl.dataset.verifyState = "unsigned-cas-mismatch";
+            sigStatusEl.textContent = "❌ CAS HASH MISMATCH";
+          } else if (window.crypto && window.crypto.subtle) {
+            sigStatusEl.className = "sig-pill";
+            sigStatusEl.style.background = "";
+            sigStatusEl.style.borderColor = "";
+            sigStatusEl.style.color = "";
+            sigStatusEl.dataset.verifyState = "verifying";
+            sigStatusEl.textContent = "⏳ CHECKING CAS HASH";
+            window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(sourceText)).then(buf => {
+              if (verifySeq !== activeCryptoVerifySeq) return;
+              const computedHex = Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, "0")).join("");
+              if (computedHex.toLowerCase() === expectedSha.toLowerCase()) {
+                sigStatusEl.className = "sig-pill";
+                sigStatusEl.style.background = "rgba(245, 158, 11, 0.15)";
+                sigStatusEl.style.borderColor = "rgba(245, 158, 11, 0.4)";
+                sigStatusEl.style.color = "#fbbf24";
+                sigStatusEl.dataset.verifyState = "unsigned-cas-match";
+                sigStatusEl.textContent = "⚠️ UNSIGNED — CAS HASH MATCH";
+              } else {
+                sigStatusEl.className = "sig-pill sig-invalid";
+                sigStatusEl.style.background = "rgba(244, 63, 94, 0.15)";
+                sigStatusEl.style.borderColor = "rgba(244, 63, 94, 0.4)";
+                sigStatusEl.style.color = "#f43f5e";
+                sigStatusEl.dataset.verifyState = "unsigned-cas-mismatch";
+                sigStatusEl.textContent = "❌ CAS HASH MISMATCH";
+              }
+            }).catch(() => {
+              if (verifySeq !== activeCryptoVerifySeq) return;
+              sigStatusEl.className = "sig-pill sig-invalid";
+              sigStatusEl.style.background = "rgba(244, 63, 94, 0.15)";
+              sigStatusEl.style.borderColor = "rgba(244, 63, 94, 0.4)";
+              sigStatusEl.style.color = "#f43f5e";
+              sigStatusEl.dataset.verifyState = "unavailable";
+              sigStatusEl.textContent = "❌ VERIFICATION UNAVAILABLE";
+            });
+          } else {
+            sigStatusEl.className = "sig-pill sig-invalid";
+            sigStatusEl.style.background = "rgba(244, 63, 94, 0.15)";
+            sigStatusEl.style.borderColor = "rgba(244, 63, 94, 0.4)";
+            sigStatusEl.style.color = "#f43f5e";
+            sigStatusEl.dataset.verifyState = "unavailable";
+            sigStatusEl.textContent = "❌ VERIFICATION UNAVAILABLE";
+          }
+        } else if (window.CredenceWS && typeof window.CredenceWS.verifyAuditReport === "function") {
+          sigStatusEl.className = "sig-pill";
+          sigStatusEl.style.background = "";
+          sigStatusEl.style.borderColor = "";
+          sigStatusEl.style.color = "";
+          sigStatusEl.dataset.verifyState = "verifying";
+          sigStatusEl.textContent = "⏳ VERIFYING ED25519";
+          window.CredenceWS.verifyAuditReport(rawReport).then(result => {
+            if (verifySeq !== activeCryptoVerifySeq) return;
+            if (result && result.valid === true && result.payload) {
+              const verifiedDisplay = {
+                ...displayReport,
+                ...result.payload,
+                title: displayTitle,
+                node_pubkey: rawReport.node_pubkey,
+                node_signature: rawReport.node_signature,
+                signable_payload: result.payload,
+              };
+              activeReport = verifiedDisplay;
+              applyReportDisplayFields(verifiedDisplay, displayTitle);
+              if (result.trustedSigner === true) {
+                sigStatusEl.className = "sig-pill sig-valid";
+                sigStatusEl.style.background = "";
+                sigStatusEl.style.borderColor = "";
+                sigStatusEl.style.color = "";
+                sigStatusEl.dataset.verifyState = "verified-trusted";
+                sigStatusEl.textContent = "✅ ED25519 VERIFIED (RFC 8785)";
+                sigStatusEl.title = `Trusted Genesis signer (${(result.signerPubkey || "").slice(0, 16)}...)`;
+              } else {
+                const fp = (result.signerPubkey || String(rawReport.node_pubkey || "")).slice(0, 8);
+                sigStatusEl.className = "sig-pill";
+                sigStatusEl.style.background = "rgba(245, 158, 11, 0.15)";
+                sigStatusEl.style.borderColor = "rgba(245, 158, 11, 0.4)";
+                sigStatusEl.style.color = "#fbbf24";
+                sigStatusEl.dataset.verifyState = "verified-untrusted";
+                sigStatusEl.textContent = `⚠️ ED25519 VALID — UNTRUSTED SIGNER (${fp})`;
+                sigStatusEl.title = `Valid signature from non-Genesis key ${result.signerPubkey || ""}`;
+              }
+            } else {
+              sigStatusEl.className = "sig-pill sig-invalid";
+              sigStatusEl.style.background = "rgba(244, 63, 94, 0.15)";
+              sigStatusEl.style.borderColor = "rgba(244, 63, 94, 0.4)";
+              sigStatusEl.style.color = "#f43f5e";
+              sigStatusEl.dataset.verifyState = "mismatch";
+              sigStatusEl.textContent = "❌ SIGNATURE MISMATCH";
+              sigStatusEl.title = (result && result.error) ? result.error : "Cryptographic verification failed";
+            }
+          }).catch(err => {
+            if (verifySeq !== activeCryptoVerifySeq) return;
+            sigStatusEl.className = "sig-pill sig-invalid";
+            sigStatusEl.style.background = "rgba(244, 63, 94, 0.15)";
+            sigStatusEl.style.borderColor = "rgba(244, 63, 94, 0.4)";
+            sigStatusEl.style.color = "#f43f5e";
+            sigStatusEl.dataset.verifyState = "error";
+            sigStatusEl.textContent = "❌ VERIFICATION ERROR";
+            sigStatusEl.title = err && err.message ? err.message : String(err);
+          });
+        } else {
+          // Fail closed whenever WebCrypto verifier module is unavailable
+          sigStatusEl.className = "sig-pill sig-invalid";
+          sigStatusEl.style.background = "rgba(244, 63, 94, 0.15)";
+          sigStatusEl.style.borderColor = "rgba(244, 63, 94, 0.4)";
+          sigStatusEl.style.color = "#f43f5e";
+          sigStatusEl.dataset.verifyState = "unavailable";
+          sigStatusEl.textContent = "❌ VERIFICATION UNAVAILABLE";
+        }
       }
     }
 
@@ -1487,9 +1624,9 @@ City council members expressed optimism regarding the new administration's forei
       const deceptive = violations.filter(v => v.domain === "DECEPTIVE_PATTERN");
 
       const findings = [];
-      if (deceptive.length) findings.push(`<strong>${deceptive.length} deceptive pattern(s)</strong> (${deceptive.map(d => d.rule_id).join(", ")})`);
-      if (fallacies.length) findings.push(`<strong>${fallacies.length} logical fallacy(ies)</strong> (${fallacies.map(f => f.rule_id).join(", ")})`);
-      if (ethics.length) findings.push(`<strong>${ethics.length} journalistic sourcing issue(s)</strong> (${ethics.map(e => e.rule_id).join(", ")})`);
+      if (deceptive.length) findings.push(`<strong>${deceptive.length} deceptive pattern(s)</strong> (${deceptive.map(d => escapeHtml(d.rule_id)).join(", ")})`);
+      if (fallacies.length) findings.push(`<strong>${fallacies.length} logical fallacy(ies)</strong> (${fallacies.map(f => escapeHtml(f.rule_id)).join(", ")})`);
+      if (ethics.length) findings.push(`<strong>${ethics.length} journalistic sourcing issue(s)</strong> (${ethics.map(e => escapeHtml(e.rule_id)).join(", ")})`);
 
       if (findings.length > 0) {
         summaryEl.innerHTML = `Credence multi-agent auditors evaluated this snapshot and identified ${findings.join(" and ")}. Readers should exercise caution before citing or sharing these claims without independent secondary verification.`;
@@ -1508,9 +1645,9 @@ City council members expressed optimism regarding the new administration's forei
       } else {
         // Fallback when itemized violations array is omitted or empty but suspicion score is elevated
         const scoreVal = suspScore.toFixed(1);
-        const verdict = report.classification || (suspScore >= 70.0 ? "HIGH DECEPTION" : "SUSPICIOUS");
-        
-        summaryEl.innerHTML = `Credence multi-agent auditors evaluated this snapshot and identified <strong>elevated heuristic suspicion (${scoreVal} / 100)</strong> with <strong>${verdict}</strong> risk indicators. Readers should exercise caution before citing or sharing these claims without independent secondary verification.`;
+        const verdict = String(report.classification || (suspScore >= 70.0 ? "HIGH DECEPTION" : "SUSPICIOUS"));
+
+        summaryEl.innerHTML = `Credence multi-agent auditors evaluated this snapshot and identified <strong>elevated heuristic suspicion (${scoreVal} / 100)</strong> with <strong>${escapeHtml(verdict)}</strong> risk indicators. Readers should exercise caution before citing or sharing these claims without independent secondary verification.`;
 
         let signalPills = "";
         if (suspScore >= 60.0 || verdict.includes("DECEPT")) {
@@ -1598,10 +1735,10 @@ City council members expressed optimism regarding the new administration's forei
       let annotated = escapeHtml(report.article_text);
 
       (report.violations || []).forEach((v, idx) => {
-        if (!v.quote_or_element) return;
+        if (!v || typeof v.quote_or_element !== "string" || !v.quote_or_element.trim()) return;
         const qEsc = escapeHtml(v.quote_or_element.trim());
         const hlClass = v.domain === "JOURNALISTIC_ETHICS" ? "hl-ethics" : (v.domain === "LOGICAL_FALLACY" ? "hl-fallacy" : "hl-deceptive");
-        const replacement = `<mark class="hl-marker ${hlClass}" onclick="inspectFinding(${idx})" title="${v.rule_id}: ${escapeHtml(v.reasoning)}">${qEsc}</mark>`;
+        const replacement = `<mark class="hl-marker ${hlClass}" onclick="inspectFinding(${Number(idx)})" title="${escapeHtml(v.rule_id)}: ${escapeHtml(v.reasoning)}">${qEsc}</mark>`;
         annotated = annotated.split(qEsc).join(replacement);
       });
 
@@ -1615,14 +1752,15 @@ City council members expressed optimism regarding the new administration's forei
       const card = document.getElementById("reader-active-card");
 
       const badgeClass = v.domain === "JOURNALISTIC_ETHICS" ? "badge-ethics" : (v.domain === "LOGICAL_FALLACY" ? "badge-fallacy" : "badge-deceptive");
-      const sevClass = v.severity >= 4 ? "sev-high" : (v.severity === 3 ? "sev-med" : "sev-low");
+      const sev = Number(v.severity) || 0;
+      const sevClass = sev >= 4 ? "sev-high" : (sev === 3 ? "sev-med" : "sev-low");
 
       card.innerHTML = `
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-          <span class="domain-badge ${badgeClass}">${v.domain}</span>
-          <span class="severity-pill ${sevClass}">Severity ${v.severity}/5</span>
+          <span class="domain-badge ${badgeClass}">${escapeHtml(v.domain)}</span>
+          <span class="severity-pill ${sevClass}">Severity ${sev}/5</span>
         </div>
-        <div style="font-family: var(--font-mono); font-weight: 700; color: #fff; margin-bottom: 0.5rem;">${v.rule_id}</div>
+        <div style="font-family: var(--font-mono); font-weight: 700; color: #fff; margin-bottom: 0.5rem;">${escapeHtml(v.rule_id)}</div>
         <div class="v-quote-box">"${escapeHtml(v.quote_or_element)}"</div>
         <p style="color: var(--text-main); font-size: 0.9rem; line-height: 1.5;">${escapeHtml(v.reasoning)}</p>
       `;
@@ -1645,7 +1783,7 @@ City council members expressed optimism regarding the new administration's forei
               <div style="font-size: 2rem; margin-bottom: 0.5rem;">⚠️</div>
               <h3 style="color: var(--accent-amber); margin-bottom: 0.25rem;">Heuristic Deception Signals Detected</h3>
               <p style="color: var(--text-muted); font-size: 0.9rem; max-width: 580px; margin: 0 auto; line-height: 1.6;">
-                This audit holds an elevated suspicion score of <strong>${suspScore.toFixed(1)} / 100</strong> (${report.classification || 'HIGH DECEPTION'}).
+                This audit holds an elevated suspicion score of <strong>${suspScore.toFixed(1)} / 100</strong> (${escapeHtml(report.classification || 'HIGH DECEPTION')}).
                 Summary catalog view loaded. Trigger a live on-demand re-audit above to inspect granular DOM-grounded violation markers.
               </p>
             </li>
@@ -1663,18 +1801,20 @@ City council members expressed optimism regarding the new administration's forei
       }
 
       const filtered = violations.filter(v => {
+        if (!v || typeof v !== "object") return false;
+        const sev = Number(v.severity) || 0;
         const matchesCategory = 
           currentFilter === "ALL" ||
           (currentFilter === "ETHICS" && v.domain === "JOURNALISTIC_ETHICS") ||
           (currentFilter === "FALLACY" && v.domain === "LOGICAL_FALLACY") ||
           (currentFilter === "DECEPTIVE" && v.domain === "DECEPTIVE_PATTERN") ||
-          (currentFilter === "CRITICAL" && v.severity >= 4);
+          (currentFilter === "CRITICAL" && sev >= 4);
 
         const matchesSearch = 
           !currentSearchTerm ||
-          v.rule_id.toLowerCase().includes(currentSearchTerm) ||
-          v.reasoning.toLowerCase().includes(currentSearchTerm) ||
-          v.quote_or_element.toLowerCase().includes(currentSearchTerm);
+          String(v.rule_id || "").toLowerCase().includes(currentSearchTerm) ||
+          String(v.reasoning || "").toLowerCase().includes(currentSearchTerm) ||
+          String(v.quote_or_element || "").toLowerCase().includes(currentSearchTerm);
 
         return matchesCategory && matchesSearch;
       });
@@ -1686,21 +1826,23 @@ City council members expressed optimism regarding the new administration's forei
 
       container.innerHTML = filtered.map(v => {
         const badgeClass = v.domain === "JOURNALISTIC_ETHICS" ? "badge-ethics" : (v.domain === "LOGICAL_FALLACY" ? "badge-fallacy" : "badge-deceptive");
-        const sevClass = v.severity >= 4 ? "sev-high" : (v.severity === 3 ? "sev-med" : "sev-low");
+        const sev = Number(v.severity) || 0;
+        const sevClass = sev >= 4 ? "sev-high" : (sev === 3 ? "sev-med" : "sev-low");
+        const safeRuleUri = sanitizeRuleUri(v.rule_uri);
 
         return `
           <li class="violation-card">
             <div class="v-header">
               <div class="v-rule-id">
-                <span>${v.rule_id}</span>
-                <span class="domain-badge ${badgeClass}">${v.domain}</span>
+                <span>${escapeHtml(v.rule_id)}</span>
+                <span class="domain-badge ${badgeClass}">${escapeHtml(v.domain)}</span>
               </div>
-              <span class="severity-pill ${sevClass}">Severity ${v.severity}/5</span>
+              <span class="severity-pill ${sevClass}">Severity ${sev}/5</span>
             </div>
             <div class="v-quote-box">"${escapeHtml(v.quote_or_element)}"</div>
             <div class="v-reasoning">${escapeHtml(v.reasoning)}</div>
             <div class="v-footer">
-              <span>Rule URI: ${v.rule_uri}</span>
+              <span>Rule URI: ${escapeHtml(safeRuleUri)}</span>
               <span>Grounding: Verbatim Match (G=1.0)</span>
             </div>
           </li>
@@ -1955,11 +2097,11 @@ ${summaryContent}
       } else {
         rulesBody.innerHTML = profile.top_violated_rules.map(r => `
           <tr>
-            <td><code style="color: var(--accent-cyan);">${r.rule_id}</code></td>
-            <td style="color: var(--text-dim); font-size: 0.8rem;">${r.domain}</td>
+            <td><code style="color: var(--accent-cyan);">${escapeHtml(r.rule_id)}</code></td>
+            <td style="color: var(--text-dim); font-size: 0.8rem;">${escapeHtml(r.domain)}</td>
             <td style="color: #fff; font-weight: 500;">${escapeHtml(r.name)}</td>
-            <td style="text-align: right; color: var(--accent-amber); font-weight: 700;">${r.violations_count}</td>
-            <td style="text-align: right; color: var(--accent-rose); font-weight: 700;">${r.frequency_pct.toFixed(1)}%</td>
+            <td style="text-align: right; color: var(--accent-amber); font-weight: 700;">${Number(r.violations_count) || 0}</td>
+            <td style="text-align: right; color: var(--accent-rose); font-weight: 700;">${Number(r.frequency_pct || 0).toFixed(1)}%</td>
           </tr>
         `).join("");
       }
@@ -2003,7 +2145,7 @@ ${summaryContent}
         barsSvg += `<rect x="${(x - 8).toFixed(1)}" y="${barY.toFixed(1)}" width="16" height="${barH.toFixed(1)}" fill="rgba(56, 189, 248, 0.15)" rx="2" />`;
 
         // Period Label
-        labelsSvg += `<text x="${x.toFixed(1)}" y="${h - 4}" fill="#64748b" font-size="10" font-family="monospace" text-anchor="middle">${b.period_label}</text>`;
+        labelsSvg += `<text x="${x.toFixed(1)}" y="${h - 4}" fill="#64748b" font-size="10" font-family="monospace" text-anchor="middle">${escapeHtml(b.period_label)}</text>`;
       });
 
       const deiPath = deiPoints.join(" ");
@@ -2078,6 +2220,36 @@ ${summaryContent}
         navigator.clipboard.writeText(csvStr).then(() => showToast(`Exported ${activePublisherProfile.domain} CSV to clipboard!`));
       }
     };
+
+    function decodeBase64UrlUtf8(raw) {
+      const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
+      const padLen = (4 - (normalized.length % 4)) % 4;
+      const padded = normalized + '='.repeat(padLen);
+      const bin = atob(padded);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      return new TextDecoder().decode(bytes);
+    }
+
+    function checkUrlHashData() {
+      const hash = (window.location.hash || '').replace(/^#/, '').trim();
+      if (!hash.startsWith('data=')) return false;
+      const encoded = hash.slice('data='.length).trim();
+      if (!encoded) return false;
+      try {
+        const decodedText = decodeBase64UrlUtf8(encoded);
+        const parsed = JSON.parse(decodedText);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          renderReport(parsed);
+          return true;
+        }
+      } catch (err) {
+        console.warn('Invalid #data= payload:', err);
+      }
+      return false;
+    }
 
     // Universal Client-Side Hash & Parameter Router
     async function handleLocationRouting() {

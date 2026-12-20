@@ -18,6 +18,12 @@ test-docs extra="": (preflight "poetry")
     poetry run python -m pytest tests/governance/test_docs_integrity.py -v {{extra}}
     @echo -e "\033[1;32m✅ Documentation & living canon integrity verified.\033[0m"
 
+# Run WebCrypto UI & <credence-badge> headless Chromium behavioral verification suite
+[group('core: test')]
+test-web-crypto extra="": (preflight "poetry")
+    poetry run python -m pytest tests/governance/test_web.py tests/governance/test_web_crypto_playwright.py -v {{extra}}
+    @echo -e "\033[1;32m✅ WebCrypto UI & <credence-badge> behavioral suite passed.\033[0m"
+
 # Run mock end-to-end integration tests
 [group('core: test')]
 test-mock extra="": (preflight "poetry")
@@ -61,7 +67,7 @@ format: (preflight "poetry")
 # High-speed parallel pre-commit / pre-push QA verification gate (<3s)
 [group('core: quality')]
 [parallel]
-check: lint test-unit test-docs tf-validate agent-check
+check: lint test-unit test-docs test-web-crypto tf-validate agent-check
     @echo ""
     @echo -e "\033[1;32m🎉 Complete Multi-Plane QA Verification Passed Cleanly in Parallel!\033[0m"
     @echo -e "\033[1;36m💡 NEXT STEP: If on a feature branch, run 'just sync-version <vX.Y.Z>' and 'just pr-create <title>'.\033[0m"

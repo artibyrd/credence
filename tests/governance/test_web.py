@@ -751,3 +751,43 @@ process.stdout.write(JSON.stringify({{
     assert summary["tamperedRes"]["valid"] is False
     assert summary["tamperedRes"]["trustedSigner"] is False
     assert summary["tamperedRes"]["payload"] is None
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_credence_widget_byte_parity_and_fail_closed_ui_contracts(web_dir: Path) -> None:
+    """Verify P0-6: widget copies are byte-identical, widget defaults fail-closed, and report UIs use verifyAuditReport."""
+    import hashlib
+
+    web_widget = web_dir / "assets" / "credence-widget.js"
+    docs_widget = web_dir.parent.parent / "credence-docs" / "assets" / "credence-widget.js"
+    assert web_widget.is_file(), "credence/web/assets/credence-widget.js must exist"
+
+    web_bytes = web_widget.read_bytes()
+    web_text = web_bytes.decode("utf-8")
+
+    # 1. Fail-closed widget defaults (never VERIFIED / 100.0 / isHashMatch: true on mount)
+    assert "status: 'UNVERIFIED'" in web_text
+    assert "score: null" in web_text
+    assert "isHashMatch: false" in web_text
+    assert "status: 'VERIFIED'" not in web_text
+
+    # 2. Byte-for-byte parity between credence/web and credence-docs copies
+    if not docs_widget.is_file():
+        pytest.skip("Sibling credence-docs/assets/credence-widget.js not present in workspace")
+    docs_bytes = docs_widget.read_bytes()
+    assert hashlib.sha256(web_bytes).hexdigest() == hashlib.sha256(docs_bytes).hexdigest(), (
+        "credence/web/assets/credence-widget.js and credence-docs/assets/credence-widget.js must be byte-identical"
+    )
+
+    # 3. viewer.html and credence.report/index.html must invoke verifyAuditReport and never 1-arg verifyEd25519Signature(report)
+    for rel in ("credence.report/viewer.html", "credence.report/index.html"):
+        html = (web_dir / rel).read_text(encoding="utf-8")
+        assert "verifyAuditReport(" in html, f"{rel} must invoke window.CredenceWS.verifyAuditReport"
+        assert "verifyEd25519Signature(report)" not in html, (
+            f"{rel} still contains broken 1-arg verifyEd25519Signature(report) call (P0-6)"
+        )
+        assert "CAS Verification Passed" not in html, (
+            f"{rel} must never print 'CAS Verification Passed' without explicit hash comparison"
+        )
+        assert "result.valid === true" in html, f"{rel} must branch strictly on result.valid === true"
