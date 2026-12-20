@@ -28,11 +28,11 @@ Self-contained Credence pull-request titling, scoping, and review-brief policy. 
 For cross-repo milestones touching `credence-docs`, `credence-agent`, and `credence`, prohibit single-repo PR dropouts on cross-plane features. Synchronize changes across all affected repos and perform bidirectional documentation review (`test_docs_schema_and_blueprint_staleness_guard`) whenever models, heuristics, or invariants change. Every PR description MUST include:
 - **Triad PR Links:** Direct links to sibling PRs across all touched repos, plus an **Upstream Companion PR** link whenever a milestone or `/learn` pass also modifies `artibyrd/antigravity-customizations`.
 - **Explicit Topological Merge Order:** `credence-docs` -> `credence-agent` -> `credence` (plus `antigravity-customizations` **first** if modified—keeping `antigravity-customizations` on standard conventional PR titles without `[vX.Y.Z]` triad tags and strictly free of Credence-specific prose or code).
-- **Live Dev Verification Links:** Clickable links to the verified `deploy-dev.yml` Cloud Run health endpoint (`https://credence-dev-wukzqiyqbq-uc.a.run.app/health`) and preview edge surfaces (`https://dev.credence.run/`, `https://dev.credence.run/docs/`) when applicable.
+- **Live Dev Verification Links (Explicit Per-Doc List):** Clickable links to the verified `deploy-dev.yml` Cloud Run health endpoint (`https://credence-dev-wukzqiyqbq-uc.a.run.app/health` and `https://dev.credence.run/api/health`), preview edge surfaces (`https://dev.credence.run/`, `https://dev.credence.run/docs/`), **and an explicit bulleted list of every Newly Added and Refreshed doc/blog linked directly to its rendered Dev URL** (`https://dev.credence.run/blog/<slug>` for blog essays, `https://dev.credence.run/docs/<path>` for docs/cookbooks/guides—never `docs.dev.credence.run`, `dev.docs.credence.run`, or raw `.md` files) in **both** the PR description and `walkthrough.md`.
 
 ### 2. Required Verification Checklist in PR Body
 Include exact command outcomes for:
-- `just check` (lint, hermetic unit tests, docs Gates 1–15, Terraform validate, `agent-check`)
+- `just check` (lint, hermetic unit tests, docs Gates 1–18, Terraform validate, `agent-check`)
 - `just sync-overlays` / standalone overlay parity (if `credence-agent/overrides/` changed)
 - `just check-models` (if model catalog, adapters, or cost profiles changed)
 - `agy plugin validate --strict credence-agent` (when `agy` is installed)
