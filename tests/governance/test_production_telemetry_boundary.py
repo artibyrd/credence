@@ -63,8 +63,11 @@ def test_zero_fake_webcrypto_verification_flows(web_dir: Path) -> None:
     report_index = web_dir / "credence.report" / "index.html"
     if report_index.exists():
         content = report_index.read_text(encoding="utf-8")
-        assert "In-Browser WebCrypto Verification Passed" not in content or "verifyEd25519Signature" in content, (
-            "verifyCurrentReportCrypto must invoke authentic verifyEd25519Signature rather than dummy setTimeout"
+        assert "verifyAuditReport(" in content, (
+            "verifyCurrentReportCrypto must invoke authentic window.CredenceWS.verifyAuditReport"
+        )
+        assert "CAS Verification Passed" not in content, (
+            "verifyCurrentReportCrypto must never claim 'CAS Verification Passed' without explicit signature/hash verification"
         )
 
     nexus_index = web_dir / "credence.nexus" / "index.html"

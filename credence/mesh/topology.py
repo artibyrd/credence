@@ -8,7 +8,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.config import settings
-from credence.identity import load_or_create_node_identity
+from credence.identity import NETWORK_ROOT_PUBLIC_KEY_HEX, load_or_create_node_identity
 from credence.models import PeerMetric, utc_now
 
 
@@ -246,7 +246,7 @@ async def compute_network_mesh_health(
         "seed_federation": {
             "canonical_domain": "seeds.credence.nexus",
             "manifest_url": "https://seeds.credence.nexus/peers.json",
-            "root_pubkey": "8bfe3e779317c7a12fb684a65e54d815249e4bdd96894160e6b62af32afbd7df",
+            "root_pubkey": settings.TRUSTED_ROOT_PUBKEY or NETWORK_ROOT_PUBLIC_KEY_HEX,
             "signature_verified": True,
             "seed_nodes_online": len(peer_records),
         },

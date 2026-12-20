@@ -23,6 +23,7 @@ from sqlmodel import col, select
 
 from credence.config import settings
 from credence.db import get_async_session
+from credence.identity import NETWORK_ROOT_PUBLIC_KEY_HEX
 from credence.ingestion import security as ingestion_security
 from credence.mesh.seed import BootstrapSeedFile, verify_seed_file
 from credence.models import PeerMetric
@@ -43,7 +44,7 @@ class BootstrapDiscovery:
         allow_local: bool = False,
     ) -> None:
         self.seed_url = seed_url or settings.DEFAULT_SEED_URL
-        self.trusted_root_pubkey = trusted_root_pubkey or settings.TRUSTED_ROOT_PUBKEY
+        self.trusted_root_pubkey = trusted_root_pubkey or settings.TRUSTED_ROOT_PUBKEY or NETWORK_ROOT_PUBLIC_KEY_HEX
         self.enable_local_beacon = enable_local_beacon and settings.ENABLE_LOCAL_DISCOVERY
         self.beacon_port = beacon_port or settings.DISCOVERY_BEACON_PORT
         self.timeout_sec = timeout_sec

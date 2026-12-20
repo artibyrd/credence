@@ -10,6 +10,7 @@ from starlette.responses import JSONResponse
 
 from credence.config import COST_PROFILES, CostProfile
 from credence.db import get_async_session, init_db
+from credence.identity import GENESIS_NODE_PUBLIC_KEY_HEX
 from credence.models import Audit, Snapshot, Violation, public_audit_clause
 from credence.pipeline.evaluator import audit_url
 from credence.server.middleware.security import _check_admin_auth
@@ -74,7 +75,8 @@ def _derive_source_type(
 
     if node_pubkey:
         np_lower = node_pubkey.lower()
-        if "genesis" in np_lower or np_lower.startswith("9580dc91") or np_lower == "genesis-root-seed":
+        # Require exact 64-hex match against Genesis Node Identity Key (never prefix matching)
+        if "genesis" in np_lower or np_lower == GENESIS_NODE_PUBLIC_KEY_HEX.lower() or np_lower == "genesis-root-seed":
             return "Genesis Seeder"
 
     if snap_url and any(sub in snap_url.lower() for sub in GENESIS_SEED_SUBSTRINGS):

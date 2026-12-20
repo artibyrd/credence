@@ -27,7 +27,7 @@
 
   <!-- Unified Ecosystem Navigation Bar -->
   <nav class="credence-nav">
-    <a href="https://credence.run" class="brand"><img src="/assets/logo.svg" alt="Credence Shield" class="brand-logo"> Credence <span class="badge">v2.29.1</span></a>
+    <a href="https://credence.run" class="brand"><img src="/assets/logo.svg" alt="Credence Shield" class="brand-logo"> Credence <span class="badge">v2.30.0</span></a>
     <ul class="nav-links">
       <li><a href="https://credence.run">Home</a></li>
       <li><a href="https://docs.credence.run">Docs</a></li>
@@ -351,6 +351,11 @@
                 </div>
               </div>
 
+              <!-- Live WebCrypto Verification Banner (always visible across all lenses, driven strictly by verifyCurrentReportCrypto) -->
+              <div id="crypto-verify-result" data-verify-state="pending" style="display:block; padding:0.55rem 0.85rem; background:rgba(148, 163, 184, 0.1); border:1px solid rgba(148, 163, 184, 0.35); border-radius:6px; margin:0.75rem 0 0; font-size:0.8rem; color:#cbd5e1; font-family:var(--font-mono);">
+                ⏳ Awaiting WebCrypto verification...
+              </div>
+
               <!-- Epistemic Lensing Stepper Bar -->
               <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(0,0,0,0.25); border:1px solid var(--border); border-radius:6px; padding:0.35rem 0.6rem; margin:0.85rem 0 1.15rem; flex-wrap:wrap; gap:0.4rem;">
                 <div style="display:flex; align-items:center; gap:0.35rem;">
@@ -371,7 +376,7 @@
                 <div style="background:var(--bg-secondary); border:1px solid var(--border); border-radius:6px; padding:0.9rem 1.1rem; margin-bottom:0.85rem;">
                   <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.4rem; flex-wrap:wrap; gap:0.4rem;">
                     <h4 style="color:#fff; font-size:0.95rem; margin:0; font-weight:700;">Executive Verdict &amp; Analysis</h4>
-                    <span id="insp-surface-verdict-badge" class="badge" style="font-size:0.72rem; background:rgba(74,222,128,0.15); color:#4ade80; border:1px solid #4ade80;">Verified Evaluation</span>
+                    <span id="insp-surface-verdict-badge" class="badge" style="font-size:0.72rem; background:rgba(148,163,184,0.12); color:#cbd5e1; border:1px solid rgba(148,163,184,0.4);">Awaiting Verification</span>
                   </div>
                   <p id="insp-summary" style="color:var(--text-muted); font-size:0.88rem; line-height:1.55; margin:0 0 0.65rem 0;">
                     Rigorous empirical wire reporting on international clean energy capacity additions. All statistical figures are explicitly attributed to the International Energy Agency and Department of Energy datasets with multi-source independent verification.
@@ -507,20 +512,12 @@
                     <h4 style="color:#fff; font-size:0.92rem; margin:0;">Live WebCrypto Envelope Verification</h4>
                     <button class="info-btn" onclick="window.CredenceWS.openInfoModal('webcrypto')" title="Info: WebCrypto Verification">ℹ</button>
                   </div>
-                  <button type="button" class="btn-primary" style="font-size:0.75rem; padding:0.25rem 0.6rem;" onclick="runCryptoVerification()">🔐 Run Live Signature Proof</button>
+                  <button type="button" id="btn-webcrypto-verify-action" class="btn-primary" style="font-size:0.75rem; padding:0.25rem 0.6rem;" onclick="window.verifyCurrentReportCrypto()">🔐 Run Live Signature Proof</button>
                 </div>
 
-                <div id="crypto-verify-result" style="display:none; padding:0.6rem 0.85rem; background:rgba(74, 222, 128, 0.1); border:1px solid #4ade80; border-radius:6px; margin-bottom:0.75rem; font-size:0.82rem; color:#4ade80; font-family:var(--font-mono);">
-                  ✅ In-Browser WebCrypto Verification Passed (0.34ms) &bull; DOM Hash Match Confirmed
-                </div>
-
-                <h4 style="color:#fff; font-size:0.88rem; margin-bottom:0.4rem;">Ed25519 Signed Envelope (RFC 8785 Canonical JSON)</h4>
+                <h4 style="color:#fff; font-size:0.88rem; margin-bottom:0.4rem;">Cryptographic Attestation Envelope (RFC 8785 Canonical JSON)</h4>
                 <pre style="background:var(--bg-code, #030712); border:1px solid var(--border); padding:0.75rem; border-radius:6px; overflow-x:auto;"><code id="insp-envelope-raw" style="color:var(--accent-cyan); font-size:0.78rem;">{
-  "protocol": "CREDENCE-RFC8785-ED25519-v1",
-  "content_sha256": "a3f589c100000000000000000000000000000000000000000000000000000001",
-  "suspicion_score": 0.0,
-  "classification": "CLEAN",
-  "signer": "anchor-us-central1"
+  "status": "awaiting_selection"
 }</code></pre>
               </div>
             </div>
@@ -1913,57 +1910,267 @@
       });
     };
 
+    let activeIndexCryptoVerifySeq = 0;
+
+    function escapeCryptoHtml(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function renderInspectorEvidenceFromPayload(payload) {
+      if (!payload || typeof payload !== 'object') return;
+      const susp = Number(payload.suspicion_score);
+      const scoreNum = Number.isFinite(susp) ? susp : 0.0;
+      const isClean = scoreNum <= 15.0;
+      const isSusp = scoreNum > 15.0 && scoreNum < 60.0;
+      const badgeColor = payload.is_satire ? '#c084fc' : (isClean ? '#4ade80' : (isSusp ? '#f59e0b' : '#ef4444'));
+      const badgeBg = payload.is_satire ? 'rgba(192, 132, 252, 0.15)' : (isClean ? 'rgba(74, 222, 128, 0.15)' : (isSusp ? 'rgba(245, 158, 11, 0.15)' : 'rgba(239, 68, 68, 0.15)'));
+      const verifiedBadge = payload.classification || (payload.is_satire ? 'SATIRE' : (isClean ? 'CLEAN' : (isSusp ? 'SUSPICIOUS' : 'DECEPTIVE')));
+
+      const scoreEl = document.getElementById('insp-score');
+      if (scoreEl) {
+        scoreEl.textContent = scoreNum.toFixed(1);
+        scoreEl.style.color = badgeColor;
+      }
+      for (const id of ['insp-badge', 'insp-surface-verdict-badge']) {
+        const el = document.getElementById(id);
+        if (el) {
+          el.textContent = verifiedBadge;
+          el.style.color = badgeColor;
+          el.style.background = badgeBg;
+          el.style.borderColor = badgeColor;
+        }
+      }
+
+      const rawViols = Array.isArray(payload.violations) ? payload.violations : [];
+      const violations = rawViols.map(v => ({
+        rule: ((v && v.rule_id) ? `${v.rule_id} ` : '') + ((v && (v.rule_uri || v.rule)) || 'Policy Violation'),
+        sev: (v && typeof v.severity === 'number') ? `Sev ${Number(v.severity)}` : String((v && v.sev) || 'Sev 3'),
+        quote: (v && (v.quote_or_element || v.quote)) || '',
+        reasoning: (v && v.reasoning) || '',
+      }));
+      const quotes = rawViols.map(v => v && (v.quote_or_element || v.quote)).filter(Boolean);
+
+      const summaryEl = document.getElementById('insp-summary');
+      const fallbackSummary = violations.length > 0
+        ? (violations[0].reasoning || 'Empirical audit evaluation flagged potential epistemic violations.')
+        : 'Rigorous empirical evaluation meeting full journalistic integrity standards.';
+      if (summaryEl) summaryEl.textContent = fallbackSummary;
+
+      const takeawaysList = document.getElementById('insp-surface-takeaways');
+      if (takeawaysList) {
+        const items = [];
+        if (violations.length === 0) {
+          items.push('<b>Verified Primary Sources</b>: Claims are directly attributed to empirical institutions and official public records.');
+          items.push('<b>Editorial Independence</b>: Clear author bylines with zero hidden commercial promotions or affiliate steering.');
+          items.push('<b>Balanced Context</b>: Neutral reporting tone with zero misleading hyperbole or deceptive presentation.');
+        } else {
+          violations.forEach(v => {
+            items.push(`<b>${escapeCryptoHtml(v.rule)}</b> (${escapeCryptoHtml(v.sev)}): Flagged in passage: <em>"${escapeCryptoHtml(v.quote)}"</em>`);
+          });
+        }
+        takeawaysList.innerHTML = items.map(it => `<li style="margin-bottom:0.35rem;">${it}</li>`).join('');
+      }
+
+      const quotesList = document.getElementById('insp-quotes-list');
+      if (quotesList) {
+        if (quotes.length > 0) {
+          quotesList.innerHTML = quotes.map(q => `
+            <div style="background:var(--bg-secondary); border-left:3px solid var(--accent-green); padding:0.55rem 0.85rem; border-radius:0 4px 4px 0; font-size:0.84rem; color:var(--text-muted);">
+              "${escapeCryptoHtml(q)}"
+            </div>
+          `).join('');
+        } else {
+          quotesList.innerHTML = `
+            <div style="background:var(--bg-secondary); border-left:3px solid var(--accent-cyan); padding:0.55rem 0.85rem; border-radius:0 4px 4px 0; font-size:0.84rem; color:var(--text-muted);">
+              "${escapeCryptoHtml(fallbackSummary)}"
+            </div>
+          `;
+        }
+      }
+
+      const violCount = document.getElementById('insp-violation-count');
+      if (violCount) {
+        violCount.textContent = violations.length === 0 ? '0 Violations Flagged' : `${violations.length} Violation${violations.length > 1 ? 's' : ''} Flagged`;
+        violCount.style.color = violations.length === 0 ? 'var(--accent-green)' : 'var(--accent-rose)';
+      }
+
+      const violList = document.getElementById('insp-violations-list');
+      if (violList) {
+        if (violations.length === 0) {
+          violList.innerHTML = `<div style="color:var(--accent-green); font-family:var(--font-mono); font-size:0.82rem; padding:0.85rem; background:var(--bg-secondary); border-radius:6px; border:1px solid var(--border);">✅ Zero violations detected. All claims meet G=1.00 verbatim empirical grounding standards.</div>`;
+        } else {
+          violList.innerHTML = violations.map(v => `
+            <div style="background:var(--bg-secondary); padding:0.65rem 0.85rem; border-radius:6px; border:1px solid var(--border);">
+              <div style="display:flex; justify-content:space-between; margin-bottom:0.2rem;">
+                <b style="color:#fff; font-size:0.82rem;">${escapeCryptoHtml(v.rule)}</b>
+                <span class="badge" style="background:#7f1d1d; color:#f87171; border:1px solid #ef4444; border-radius:9999px; padding:0.05rem 0.35rem; font-size:0.68rem;">${escapeCryptoHtml(v.sev)}</span>
+              </div>
+              <div style="font-family:var(--font-mono); font-size:0.78rem; color:var(--accent-amber); background:var(--bg-code, #030712); padding:0.4rem 0.6rem; border-radius:4px; margin-top:0.2rem;">
+                "${escapeCryptoHtml(v.quote)}"
+              </div>
+            </div>
+          `).join('');
+        }
+      }
+    }
+
+    function setCryptoVerifyBannerTone(resBox, state, chipLabel) {
+      const palette = {
+        'verified-trusted': { bg: 'rgba(74, 222, 128, 0.1)', border: '#4ade80', color: '#4ade80' },
+        'verified-untrusted': { bg: 'rgba(245, 158, 11, 0.12)', border: '#fbbf24', color: '#fbbf24' },
+        'unsigned-cas-match': { bg: 'rgba(245, 158, 11, 0.12)', border: '#fbbf24', color: '#fbbf24' },
+        'unsigned-unchecked': { bg: 'rgba(245, 158, 11, 0.12)', border: '#fbbf24', color: '#fbbf24' },
+        'unaudited': { bg: 'rgba(245, 158, 11, 0.12)', border: '#fbbf24', color: '#fbbf24' },
+        'mismatch': { bg: 'rgba(244, 63, 94, 0.12)', border: '#f43f5e', color: '#f43f5e' },
+        'unsigned-cas-mismatch': { bg: 'rgba(244, 63, 94, 0.12)', border: '#f43f5e', color: '#f43f5e' },
+        'unavailable': { bg: 'rgba(244, 63, 94, 0.12)', border: '#f43f5e', color: '#f43f5e' },
+        'error': { bg: 'rgba(244, 63, 94, 0.12)', border: '#f43f5e', color: '#f43f5e' },
+        'verifying': { bg: 'rgba(148, 163, 184, 0.1)', border: 'rgba(148, 163, 184, 0.4)', color: '#cbd5e1' },
+      };
+      const style = palette[state] || palette.verifying;
+      if (resBox) {
+        resBox.style.display = 'block';
+        resBox.dataset.verifyState = state;
+        resBox.style.background = style.bg;
+        resBox.style.borderColor = style.border;
+        resBox.style.color = style.color;
+      }
+      const chip = document.getElementById('insp-diff-crypto-chip');
+      if (chip) {
+        chip.dataset.verifyState = state;
+        chip.textContent = chipLabel;
+        chip.style.color = style.color;
+      }
+    }
+
     window.verifyCurrentReportCrypto = async function() {
       const btn = document.getElementById('btn-webcrypto-verify-action');
       const resBox = document.getElementById('crypto-verify-result');
+      const verifySeq = ++activeIndexCryptoVerifySeq;
       if (btn) btn.textContent = '⏳ Verifying via window.crypto';
-      
+      setCryptoVerifyBannerTone(resBox, 'verifying', '⏳ Verifying...');
+      if (resBox) resBox.textContent = '⏳ Verifying cryptographic signature...';
+
       try {
         if (!window.currentAudit || window.currentAudit.isUnaudited) {
+          setCryptoVerifyBannerTone(resBox, 'unaudited', '⚠️ Un-Audited');
           if (resBox) {
-            resBox.style.display = 'block';
             resBox.innerHTML = `⚠️ <b>Un-Audited Source</b><br/><span style="font-size:0.75rem; color:#f59e0b;">No cryptographic signature exists for un-audited content. Run an audit via <code>credence audit &lt;url&gt;</code> to sign an attestation.</span>`;
           }
-          if (btn) btn.textContent = '⚡ Re-Test WebCrypto Verify';
           return;
         }
 
         const report = window.currentAudit;
-        const sha = report.sha || report.content_sha256 || '';
+        const cryptoTarget = report.raw_report || report;
+        const sha = cryptoTarget.content_sha256 || report.content_sha256 || report.sha || '';
         const startTime = performance.now();
-        
-        // Execute real WebCrypto SHA-256 digest
-        const msgUint8 = new TextEncoder().encode(report.article_text || `${report.url}\n${report.title}`);
+        const hasSignatureFields = Boolean(cryptoTarget.node_pubkey || cryptoTarget.node_signature);
+
+        if (hasSignatureFields) {
+          if (!window.CredenceWS || typeof window.CredenceWS.verifyAuditReport !== 'function') {
+            if (verifySeq !== activeIndexCryptoVerifySeq) return;
+            setCryptoVerifyBannerTone(resBox, 'unavailable', '❌ Verification Unavailable');
+            if (resBox) {
+              resBox.innerHTML = `❌ <b>VERIFICATION UNAVAILABLE</b><br/>` +
+                `<span style="font-size:0.75rem; color:#f43f5e;">WebCrypto verifier (window.CredenceWS.verifyAuditReport) is unavailable.</span>`;
+            }
+            return;
+          }
+
+          const result = await window.CredenceWS.verifyAuditReport(cryptoTarget);
+          if (verifySeq !== activeIndexCryptoVerifySeq) return;
+          const duration = (performance.now() - startTime).toFixed(2);
+
+          if (result && result.valid === true && result.payload) {
+            renderInspectorEvidenceFromPayload(result.payload);
+
+            const canonicalDigest = escapeCryptoHtml(result.canonicalSha256 || sha);
+            if (result.trustedSigner === true) {
+              setCryptoVerifyBannerTone(resBox, 'verified-trusted', '✅ Ed25519 Verified');
+              if (resBox) {
+                resBox.innerHTML = `✅ <b>ED25519 VERIFIED (RFC 8785)</b> (${duration}ms)<br/>` +
+                  `<span style="font-size:0.75rem; color:#cbd5e1;">Trusted Genesis Signer &bull; Canonical SHA-256: <code style="color:var(--accent-cyan);">${canonicalDigest}</code></span>`;
+              }
+            } else {
+              const fp = escapeCryptoHtml((result.signerPubkey || String(cryptoTarget.node_pubkey || '')).slice(0, 8));
+              setCryptoVerifyBannerTone(resBox, 'verified-untrusted', `⚠️ Untrusted Signer (${fp})`);
+              if (resBox) {
+                resBox.innerHTML = `⚠️ <b>ED25519 VALID — UNTRUSTED SIGNER (${fp})</b> (${duration}ms)<br/>` +
+                  `<span style="font-size:0.75rem; color:#fbbf24;">Cryptographic signature matches payload, but signer key is not pinned to the Genesis Node authority. Canonical SHA-256: <code style="color:var(--accent-cyan);">${canonicalDigest}</code></span>`;
+              }
+            }
+          } else {
+            const errMsg = escapeCryptoHtml((result && result.error) ? result.error : 'Signature mismatch or invalid RFC 8785 canonical bytes.');
+            setCryptoVerifyBannerTone(resBox, 'mismatch', '❌ Signature Mismatch');
+            if (resBox) {
+              resBox.innerHTML = `❌ <b>SIGNATURE MISMATCH</b> (${duration}ms)<br/>` +
+                `<span style="font-size:0.75rem; color:#f43f5e;">${errMsg}</span>`;
+            }
+          }
+          return;
+        }
+
+        // Unsigned report: strict CAS SHA-256 comparison (never claims Ed25519 verification)
+        const sourceText = typeof cryptoTarget.article_text === 'string' ? cryptoTarget.article_text : '';
+        const cleanExpectedSha = String(sha).replace(/^sha256:/i, '').trim();
+
+        if (!sourceText) {
+          setCryptoVerifyBannerTone(resBox, 'unsigned-unchecked', '⚠️ Unsigned');
+          if (resBox) {
+            resBox.innerHTML = `⚠️ <b>UNSIGNED — HASH NOT CHECKED</b><br/>` +
+              `<span style="font-size:0.75rem; color:#fbbf24;">No Ed25519 signature and no source text available to compare against CAS digest <code style="color:var(--accent-cyan);">${escapeCryptoHtml(sha || 'none')}</code>.</span>`;
+          }
+          return;
+        }
+
+        if (!/^[0-9a-fA-F]{64}$/.test(cleanExpectedSha)) {
+          const duration = (performance.now() - startTime).toFixed(2);
+          setCryptoVerifyBannerTone(resBox, 'unsigned-cas-mismatch', '❌ CAS Mismatch');
+          if (resBox) {
+            resBox.innerHTML = `❌ <b>CAS HASH MISMATCH</b> (${duration}ms)<br/>` +
+              `<span style="font-size:0.75rem; color:#f43f5e;">Expected content_sha256 is missing or not a valid 64-hex SHA-256 digest.</span>`;
+          }
+          return;
+        }
+
+        const msgUint8 = new TextEncoder().encode(sourceText);
         const hashBuffer = await window.crypto.subtle.digest('SHA-256', msgUint8);
+        if (verifySeq !== activeIndexCryptoVerifySeq) return;
         const hashArray = Array.from(new Uint8Array(hashBuffer));
         const computedSha = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
         const duration = (performance.now() - startTime).toFixed(2);
 
-        if (resBox) {
-          resBox.style.display = 'block';
-          if (report.node_pubkey && report.node_signature && window.CredenceWS && window.CredenceWS.verifyEd25519Signature) {
-            const isValid = await window.CredenceWS.verifyEd25519Signature(report);
-            if (isValid) {
-              resBox.innerHTML = `✅ <b>In-Browser WebCrypto Verification Passed</b> (${duration}ms)<br/>` +
-                `<span style="font-size:0.75rem; color:#cbd5e1;">Ed25519 Signature Verified over RFC 8785 JSON Bytes &bull; CAS Digest: <code style="color:var(--accent-cyan);">${sha || computedSha}</code></span>`;
-            } else {
-              resBox.innerHTML = `❌ <b>Cryptographic Verification Failed</b> (${duration}ms)<br/>` +
-                `<span style="font-size:0.75rem; color:#f43f5e;">Signature mismatch or invalid RFC 8785 canonical bytes.</span>`;
-            }
-          } else {
-            resBox.innerHTML = `✅ <b>In-Browser WebCrypto CAS Verification Passed</b> (${duration}ms)<br/>` +
-              `<span style="font-size:0.75rem; color:#cbd5e1;">Content Hash: <code style="color:var(--accent-cyan);">${sha || computedSha}</code></span>`;
+        if (computedSha.toLowerCase() === cleanExpectedSha.toLowerCase()) {
+          setCryptoVerifyBannerTone(resBox, 'unsigned-cas-match', '⚠️ Unsigned (CAS Match)');
+          if (resBox) {
+            resBox.innerHTML = `⚠️ <b>UNSIGNED — CAS HASH MATCH</b> (${duration}ms)<br/>` +
+              `<span style="font-size:0.75rem; color:#fbbf24;">Source text matches SHA-256 <code style="color:var(--accent-cyan);">sha256:${computedSha}</code>, but report carries no Ed25519 signature.</span>`;
+          }
+        } else {
+          setCryptoVerifyBannerTone(resBox, 'unsigned-cas-mismatch', '❌ CAS Mismatch');
+          if (resBox) {
+            resBox.innerHTML = `❌ <b>CAS HASH MISMATCH</b> (${duration}ms)<br/>` +
+              `<span style="font-size:0.75rem; color:#f43f5e;">Computed <code>sha256:${computedSha}</code> does not match declared <code>sha256:${escapeCryptoHtml(cleanExpectedSha.toLowerCase())}</code>.</span>`;
           }
         }
       } catch (err) {
+        if (verifySeq !== activeIndexCryptoVerifySeq) return;
+        setCryptoVerifyBannerTone(resBox, 'error', '❌ Verification Error');
         if (resBox) {
-          resBox.style.display = 'block';
-          resBox.innerHTML = `❌ <b>Verification Error:</b> ${err.message}`;
+          resBox.innerHTML = `❌ <b>Verification Error:</b> ${escapeCryptoHtml(err && err.message ? err.message : String(err))}`;
         }
       } finally {
-        if (btn) btn.textContent = '⚡ Re-Test WebCrypto Verify';
+        if (verifySeq === activeIndexCryptoVerifySeq && btn) {
+          btn.textContent = '⚡ Re-Test WebCrypto Verify';
+        }
       }
     };
+    window.runCryptoVerification = window.verifyCurrentReportCrypto;
 
     window.cycleLensMode = function() {
       const idx = (lenses.indexOf(activeLens) + 1) % lenses.length;
@@ -2176,50 +2383,56 @@
 
     function formatRawReportToCard(r) {
       if (!r) return null;
-      let url = r.url || "";
+      const src = (r.signable_payload && typeof r.signable_payload === 'object' && !Array.isArray(r.signable_payload))
+        ? r.signable_payload
+        : r;
+      let url = src.url || r.url || "";
       let domain = "source";
       try {
         if (url.startsWith("http")) domain = new URL(url).hostname.replace(/^www\./, "");
       } catch (_) {}
-      
-      const scoreNum = parseFloat(r.suspicion_score !== undefined ? r.suspicion_score : (r.score !== undefined ? r.score : 0.0));
+
+      const scoreNum = parseFloat(src.suspicion_score !== undefined ? src.suspicion_score : (r.suspicion_score !== undefined ? r.suspicion_score : (r.score !== undefined ? r.score : 0.0)));
       const scoreStr = isNaN(scoreNum) ? "0.0" : scoreNum.toFixed(1);
+      const isSatire = Boolean(src.is_satire !== undefined ? src.is_satire : r.is_satire);
       const isClean = scoreNum <= 15.0;
       const isSusp = scoreNum > 15.0 && scoreNum < 60.0;
       const isDecept = scoreNum >= 60.0;
-      
-      const badge = r.classification || (r.is_satire ? "SATIRE PROTECTED • POE'S LAW" : (isClean ? "CLEAN • TIER A/B" : (isSusp ? "SUSPICIOUS" : "DECEPTIVE")));
-      const badgeColor = r.is_satire ? "#c084fc" : (isClean ? "#4ade80" : (isSusp ? "#f59e0b" : "#ef4444"));
-      const badgeBg = r.is_satire ? "rgba(192, 132, 252, 0.15)" : (isClean ? "rgba(74, 222, 128, 0.15)" : (isSusp ? "rgba(245, 158, 11, 0.15)" : "rgba(239, 68, 68, 0.15)"));
-      
-      const rawViols = r.violations || r.findings || [];
+
+      const badge = src.classification || r.classification || (isSatire ? "SATIRE PROTECTED • POE'S LAW" : (isClean ? "CLEAN • TIER A/B" : (isSusp ? "SUSPICIOUS" : "DECEPTIVE")));
+      const badgeColor = isSatire ? "#c084fc" : (isClean ? "#4ade80" : (isSusp ? "#f59e0b" : "#ef4444"));
+      const badgeBg = isSatire ? "rgba(192, 132, 252, 0.15)" : (isClean ? "rgba(74, 222, 128, 0.15)" : (isSusp ? "rgba(245, 158, 11, 0.15)" : "rgba(239, 68, 68, 0.15)"));
+
+      const rawViols = src.violations || r.violations || r.findings || [];
       const violations = rawViols.map(v => ({
         rule: (v.rule_id ? v.rule_id + " " : "") + (v.rule_uri || v.rule || "Policy Violation"),
         sev: typeof v.severity === "number" ? ("Sev " + v.severity) : (v.sev || "Sev 3"),
         quote: v.quote_or_element || v.quote || "",
         reasoning: v.reasoning || ""
       }));
-      
+
       const quotes = rawViols.map(v => v.quote_or_element || v.quote).filter(Boolean);
-      
+
       const ethicsScore = (Math.max(1.0, 10.0 - (scoreNum / 10.0))).toFixed(1) + " / 10";
       const logicScore = (Math.max(1.0, 10.0 - (scoreNum / 15.0))).toFixed(1) + " / 10";
       const uiScore = (isDecept ? "3.5 / 10" : "9.8 / 10");
 
       const cleanTitle = formatHumanTitle(r.title, url);
+      const evalMethod = src.evaluation_method || r.evaluation_method;
       let sourceStr = r.source || r.source_type;
       if (!sourceStr || sourceStr === "P2P Mesh") {
-        if (r.evaluation_method?.includes("sifter") || r.evaluation_method?.includes("sentinel") || r.evaluation_method?.includes("rss")) {
+        if (evalMethod?.includes("sifter") || evalMethod?.includes("sentinel") || evalMethod?.includes("rss")) {
           sourceStr = "Sentinel Feed";
-        } else if (r.evaluation_method?.includes("genesis") || isGenesisSeedUrl(url)) {
+        } else if (evalMethod?.includes("genesis") || isGenesisSeedUrl(url)) {
           sourceStr = "Genesis Seeder";
-        } else if (r.evaluation_method?.includes("cli") || r.evaluation_method?.includes("manual")) {
+        } else if (evalMethod?.includes("cli") || evalMethod?.includes("manual")) {
           sourceStr = "CLI / Manual";
         } else {
           sourceStr = "P2P Mesh";
         }
       }
-      
+
+      const contentSha = src.content_sha256 || r.content_sha256 || r.sha || "";
       return {
         title: cleanTitle,
         source: sourceStr,
@@ -2235,8 +2448,13 @@
         ui: uiScore,
         violations: violations,
         quotes: quotes,
-        content_sha256: r.content_sha256 || r.sha || "",
-        sha: r.content_sha256 || r.sha || "",
+        content_sha256: contentSha,
+        sha: contentSha,
+        node_pubkey: r.node_pubkey || null,
+        node_signature: r.node_signature || null,
+        signable_payload: r.signable_payload || null,
+        article_text: r.article_text || "",
+        raw_report: r,
         hasRevisions: Boolean(r.hasRevisions)
       };
     }
@@ -2274,9 +2492,11 @@
             }
           });
         }
-      } catch (e) {}
+      } catch (e) {} finally {
+        window._catalogLoaded = true;
+      }
     }
-    loadCatalogReports();
+    window._catalogReportsReady = loadCatalogReports();
 
     window.evaluateSource = function(targetUrl, pushHistory = true) {
       if (!targetUrl) return;
@@ -2296,23 +2516,24 @@
       const clearBtn = document.getElementById('btn-clear-search');
       if (clearBtn) clearBtn.style.display = 'block';
 
-      // 3. Match from SAMPLE_DATABASE or dynamic catalog
-      let data = SAMPLE_DATABASE[targetUrl] || REPORTS_CATALOG_MAP.get(targetUrl) || REPORTS_SHA_MAP.get(targetUrl);
-      
+      // 3. Prefer signed catalogMatch over unsigned SAMPLE_DATABASE; NEVER graft signed envelopes onto sample objects (B5)
+      const normTarget = targetUrl.replace(/\/$/, "");
+      let catalogMatch = REPORTS_CATALOG_MAP.get(targetUrl) || REPORTS_SHA_MAP.get(targetUrl) || null;
+      if (!catalogMatch) {
+        for (const [k, v] of REPORTS_CATALOG_MAP.entries()) {
+          if (k.replace(/\/$/, "") === normTarget) {
+            catalogMatch = v;
+            break;
+          }
+        }
+      }
+
+      let data = catalogMatch || SAMPLE_DATABASE[targetUrl];
       if (!data) {
-        const normTarget = targetUrl.replace(/\/$/, "");
         for (const [k, v] of Object.entries(SAMPLE_DATABASE)) {
           if (k.replace(/\/$/, "") === normTarget) {
             data = v;
             break;
-          }
-        }
-        if (!data) {
-          for (const [k, v] of REPORTS_CATALOG_MAP.entries()) {
-            if (k.replace(/\/$/, "") === normTarget) {
-              data = v;
-              break;
-            }
           }
         }
       }
@@ -2560,24 +2781,26 @@
               <p style="color:var(--text-muted); font-size:0.8rem; margin:0 0 0.4rem;">
                 Bitwise SimHash-64 distance is 0 bits. Zero unacknowledged stealth edits detected (ΔSt = 0.0).
               </p>
-              <div style="display:inline-flex; gap:0.5rem; font-family:var(--font-mono); font-size:0.72rem; color:var(--accent-green); background:var(--bg-card); padding:0.25rem 0.65rem; border-radius:4px; border:1px solid var(--border);">
-                <span>1 Canonical Record</span> &bull; <span>0 Hamming Drift</span> &bull; <span>Ed25519 Signed</span>
+              <div style="display:inline-flex; gap:0.5rem; font-family:var(--font-mono); font-size:0.72rem; color:var(--text-muted); background:var(--bg-card); padding:0.25rem 0.65rem; border-radius:4px; border:1px solid var(--border);">
+                <span>1 Canonical Record</span> &bull; <span>0 Hamming Drift</span> &bull; <span id="insp-diff-crypto-chip" data-verify-state="verifying">⏳ Verifying...</span>
               </div>
             </div>
           `;
         }
       }
 
-      // Deep Crypto Raw Envelope in Lens 3
-      document.getElementById('insp-envelope-raw').textContent = JSON.stringify({
-        protocol: "CREDENCE-RFC8785-ED25519-v1",
-        content_sha256: data.sha || "0000000000000000000000000000000000000000000000000000000000000000",
-        suspicion_score: parseFloat(data.score),
-        classification: data.badge.split(' • ')[0],
-        signer: "anchor-us-central1"
-      }, null, 2);
+      // Deep Crypto Raw Envelope in Lens 3 (authentic envelope, never synthetic anchor-us-central1 stub)
+      const envEl = document.getElementById('insp-envelope-raw');
+      if (envEl) {
+        envEl.textContent = JSON.stringify(data.raw_report || data, null, 2);
+      }
       if (typeof window.updateInspPinBtn === 'function') {
         window.updateInspPinBtn();
+      }
+
+      // Auto-invoke real WebCrypto verification on every inspector render (race-guarded by activeIndexCryptoVerifySeq)
+      if (typeof window.verifyCurrentReportCrypto === 'function') {
+        void window.verifyCurrentReportCrypto();
       }
     };
 

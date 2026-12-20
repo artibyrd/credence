@@ -61,10 +61,36 @@ async def test_tier3_signed_seed_file_discovery(tmp_path):
 
     discovery = BootstrapDiscovery(
         seed_url=str(seed_file_path),
+        trusted_root_pubkey=identity.public_key_hex,
         enable_local_beacon=False,
     )
     peers = await discovery.discover_peers()
     assert "wss://seeds.credence.nexus:8765" in peers
+
+
+@pytest.mark.asyncio
+async def test_tier3_untrusted_signer_seed_file_rejected_by_default(tmp_path):
+    """A2: Without an explicit trusted_root_pubkey override, discovery pins NETWORK_ROOT_PUBLIC_KEY_HEX."""
+    identity = load_or_create_node_identity(key_path=tmp_path / "rogue_root.key")
+    nodes = [
+        SeedNodeEntry(
+            node_pubkey="d" * 64,
+            node_alias="rogue-seed-node",
+            ws_url="wss://rogue.example.invalid:8765",
+            quality_score=0.99,
+            uptime_pct=99.9,
+        )
+    ]
+    manifest = generate_seed_file(nodes=nodes, identity=identity)
+    seed_file_path = tmp_path / "rogue_seeds.json"
+    seed_file_path.write_text(json.dumps(manifest.model_dump(mode="json")), encoding="utf-8")
+
+    discovery = BootstrapDiscovery(
+        seed_url=str(seed_file_path),
+        enable_local_beacon=False,
+    )
+    peers = await discovery.discover_peers()
+    assert "wss://rogue.example.invalid:8765" not in peers
 
 
 @pytest.mark.asyncio

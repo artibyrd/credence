@@ -88,7 +88,7 @@ def dispatch_command(args: argparse.Namespace) -> None:
             )
         )
     elif args.command == "verify":
-        run_verify_command(args.file)
+        sys.exit(run_verify_command([args.file]))
     elif args.command == "identity":
         cli_identity(action=args.action, key_path=args.key_path)
     elif args.command == "key":

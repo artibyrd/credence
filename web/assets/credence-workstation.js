@@ -1,4 +1,4 @@
-export const CREDENCE_VERSION = "v2.29.1";
+export const CREDENCE_VERSION = "v2.30.0";
 /**
  * Credence Workstation Engine & Shared Zero-Build Controller (credence-workstation.js)
  * 
@@ -42,6 +42,10 @@ import {
 } from './workstation-modals.js';
 
 import {
+  GENESIS_NODE_PUBLIC_KEY_HEX,
+  NETWORK_ROOT_PUBLIC_KEY_HEX,
+  canonicalizeJson,
+  verifyAuditReport,
   verifyEd25519Signature,
 } from './workstation-crypto.js';
 
@@ -343,6 +347,10 @@ Object.assign(window.CredenceWS, {
   toggleTuiMode,
   showToast,
   fetchWithAuth,
+  GENESIS_NODE_PUBLIC_KEY_HEX,
+  NETWORK_ROOT_PUBLIC_KEY_HEX,
+  canonicalizeJson,
+  verifyAuditReport,
   verifyEd25519Signature,
   INFO_TOPICS,
   fetchWorkerLeaderboard,
