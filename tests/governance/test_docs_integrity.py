@@ -3519,3 +3519,124 @@ def test_docs_navigation_sections_homepage_and_search_dialog_integrity(docs_root
     )
     assert proc.returncode == 0, f"M4 nav/homepage/read-time Node check failed: {proc.stderr}"
     assert "M4_NAV_HOME_RT_OK" in proc.stdout
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_docs_playgrounds_refresh_and_wetware_chronicles_v2344(docs_root: Path) -> None:
+    """Gate 17 (v2.34.4): Verify reordered Playgrounds Hub, live model_registry pricing parity, modern-sim math, and 5 new Wetware Chronicles."""
+    import json
+    import shutil
+    import subprocess
+
+    from credence.cli.commands.docs_impact import evaluate_eyeball_advisories
+    from credence.pipeline.entropy import compute_penalized_topic_entropy
+    from credence.pipeline.model_registry import MODEL_REGISTRY
+
+    new_essays = [
+        "blog/210-lies-in-four-seconds.md",
+        "blog/death-by-backtick.md",
+        "blog/the-library-with-no-front-door.md",
+        "blog/fresh-eyes-for-a-blind-author.md",
+        "blog/when-the-quota-runs-dry.md",
+    ]
+    for rel in new_essays:
+        essay_path = docs_root / rel
+        assert essay_path.exists(), f"Missing new Wetware Chronicles essay: {rel}"
+        text = essay_path.read_text(encoding="utf-8")
+        assert "series: 'The Wetware Chronicles'" in text
+        assert "rule_id: 'SPJ-42.0'" in text
+        advisories = evaluate_eyeball_advisories(text, rel)
+        bad = [a for a in advisories if "backtick-heavy" in a or "inline-formula-clutter" in a]
+        assert not bad, f"{rel} must have zero backtick-heavy / inline-formula-clutter advisories: {bad}"
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js required for modern-sim.js verification"
+
+    civic_sample = (
+        "Municipal transit engineers published quarterly bridge inspection data while coastal climatologists "
+        "released updated watershed hydrology models and regional housing boards debated zoning reforms "
+        "alongside independent hospital audits, library literacy grants, and solar microgrid interconnect filings."
+    )
+    astroturf_sample = (
+        "Pizza Hut launched a new stuffed crust pizza deal today. Pizza Hut fans love the new Pizza Hut "
+        "stuffed crust deal. Order Pizza Hut stuffed crust pizza deal now at Pizza Hut. "
+        "Every Pizza Hut store features the Pizza Hut stuffed crust pizza deal with Pizza Hut delivery."
+    )
+    py_civic = compute_penalized_topic_entropy([civic_sample]).h_penalized
+    py_astro = compute_penalized_topic_entropy([astroturf_sample]).h_penalized
+
+    expected_pricing = {
+        "Google Gemini 4 Hydrogen": dict(MODEL_REGISTRY["gemini-4-hydrogen"].pricing_per_million),
+        "Google Gemini 4 Neon": dict(MODEL_REGISTRY["gemini-4-neon"].pricing_per_million),
+        "Google Gemini 4 Carbon": dict(MODEL_REGISTRY["gemini-4-carbon"].pricing_per_million),
+        "DeepSeek-R1 (API)": dict(MODEL_REGISTRY["deepseek-r1"].pricing_per_million),
+        "Anthropic Claude Sonnet 5.5": dict(MODEL_REGISTRY["claude-sonnet-5-5"].pricing_per_million),
+    }
+
+    app_uri = (docs_root / "app.js").as_uri()
+    modern_uri = (docs_root / "modules" / "playgrounds" / "modern-sim.js").as_uri()
+    node_script = f"""
+    Promise.all([import('{app_uri}'), import('{modern_uri}')]).then(([appMod, simMod]) => {{
+      const pgCat = appMod.DOCS_REGISTRY.find(g => g.category === 'Interactive Playgrounds');
+      if (!pgCat || pgCat.items[0].id !== 'docs/playground') {{
+        throw new Error('Interactive Playgrounds Hub must be listed first in Interactive Playgrounds');
+      }}
+      for (const item of pgCat.items) {{
+        if (/Playground\\s+1[34]:/i.test(item.title)) {{
+          throw new Error('Stale Playground 13/14 numbering found in title: ' + item.title);
+        }}
+      }}
+
+      const wetwareCat = appMod.DOCS_REGISTRY.find(g => g.category === 'The Wetware Chronicles (Rule SPJ-42.0)');
+      const wetwareIds = new Set((wetwareCat?.items || []).map(it => it.id));
+      const requiredIds = {json.dumps(new_essays)}.map(p => p.replace(/\\.md$/, ''));
+      for (const id of requiredIds) {{
+        if (!wetwareIds.has(id)) throw new Error('Missing Wetware Chronicles registration: ' + id);
+      }}
+
+      const pricingByName = Object.fromEntries(appMod.MODELS_PRICING.map(m => [m.name, m]));
+      if (pricingByName['Anthropic Claude 3.7 Sonnet'] || pricingByName['OpenAI GPT-4o']) {{
+        throw new Error('Retired models still present in MODELS_PRICING');
+      }}
+      const expected = {json.dumps(expected_pricing)};
+      for (const [name, p] of Object.entries(expected)) {{
+        const got = pricingByName[name];
+        if (!got || got.inputPerM !== p.prompt || got.outputPerM !== p.completion) {{
+          throw new Error('MODELS_PRICING mismatch for ' + name + ': got ' + JSON.stringify(got) + ' expected ' + JSON.stringify(p));
+        }}
+      }}
+
+      const civic = simMod.computeClientPenalizedEntropy({json.dumps(civic_sample)});
+      const astro = simMod.computeClientPenalizedEntropy({json.dumps(astroturf_sample)});
+      if (Math.abs(civic.hPen - {py_civic}) > 0.02 || civic.astroturfRisk !== false) {{
+        throw new Error('Civic entropy parity mismatch: JS=' + JSON.stringify(civic) + ' PY={py_civic}');
+      }}
+      if (Math.abs(astro.hPen - {py_astro}) > 0.02 || astro.astroturfRisk !== true) {{
+        throw new Error('Astroturf entropy parity mismatch: JS=' + JSON.stringify(astro) + ' PY={py_astro}');
+      }}
+
+      const votes = [
+        {{ id: 'g1', family: 'Gemini 4', score: 74, grounded: true }},
+        {{ id: 'c1', family: 'Claude 5.5', score: 70, grounded: true }},
+        {{ id: 's1', family: 'SybilClone', score: 4, grounded: false }},
+        {{ id: 's2', family: 'SybilClone', score: 4, grounded: false }},
+        {{ id: 's3', family: 'SybilClone', score: 4, grounded: false }},
+        {{ id: 's4', family: 'SybilClone', score: 4, grounded: false }},
+        {{ id: 's5', family: 'SybilClone', score: 4, grounded: false }},
+      ];
+      const res = simMod.computeLineageWeightedConsensus(votes);
+      if (!(res.rawMedian < 10 && res.lineageWeightedMedian > 60 && res.galileoConsensus >= 70 && res.galileoOverrideApplied)) {{
+        throw new Error('Mempool lineage consensus failed: ' + JSON.stringify(res));
+      }}
+      console.log('M5_PLAYGROUNDS_WETWARE_OK');
+    }}).catch(err => {{
+      console.error(err);
+      process.exit(1);
+    }});
+    """
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", node_script], capture_output=True, text=True, timeout=15
+    )
+    assert proc.returncode == 0, f"M5 playgrounds/wetware Node check failed: {proc.stderr}"
+    assert "M5_PLAYGROUNDS_WETWARE_OK" in proc.stdout
