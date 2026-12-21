@@ -3485,8 +3485,11 @@ def test_docs_navigation_sections_homepage_and_search_dialog_integrity(docs_root
 
       const allIds = new Set(appMod.DOCS_REGISTRY.flatMap(g => g.items.map(it => it.id)));
       const homeHtml = homeMod.renderDocsHomepage();
-      if (!homeHtml.includes('home-section-doc-desc')) {{
-        throw new Error('Homepage must include 1-sentence summaries for linked section documents');
+      if (!homeHtml.includes('home-section-doc-desc') || !homeHtml.includes('home-receipt-card') || !homeHtml.includes('launchpad-tabs')) {{
+        throw new Error('Homepage must render V2 receipt card, interactive launchpad tabs, and 1-sentence section summaries');
+      }}
+      if (/\\b21[0-9]\\b/.test(homeHtml)) {{
+        throw new Error('Homepage must not hardcode total doc inventory counts in copy');
       }}
       const docIdMatches = [...homeHtml.matchAll(/data-doc-id="([^"]+)"/g)].map(m => m[1]);
       if (docIdMatches.length < 20) {{
