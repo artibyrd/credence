@@ -1373,6 +1373,7 @@ def test_docs_honest_freshness_and_posted_edited_metadata_bar(docs_root: Path) -
       const blogEdited = [
         '---',
         'title: Living Essay',
+        'since_version: v2.7.2',
         `verified_version: ${{CURRENT_ECOSYSTEM_VERSION}}`,
         'last_verified: 2026-12-20',
         "date: '2026-08-22'",
@@ -1387,6 +1388,14 @@ def test_docs_honest_freshness_and_posted_edited_metadata_bar(docs_root: Path) -
       }}
       if (!blogHtml.includes('Originally posted 2026-08-22') || !blogHtml.includes('Last edited 2026-12-20')) {{
         throw new Error('Expected Originally posted and Last edited badges, got: ' + blogHtml);
+      }}
+      const idxBadge = blogHtml.indexOf('id="doc-hero-badge"');
+      const idxVerifiedFor = blogHtml.indexOf('Verified for');
+      const idxAddedIn = blogHtml.indexOf('Added in v2.7.2');
+      const idxPosted = blogHtml.indexOf('Originally posted 2026-08-22');
+      const idxEdited = blogHtml.indexOf('Last edited 2026-12-20');
+      if (!(idxBadge < idxVerifiedFor && idxVerifiedFor < idxAddedIn && idxAddedIn < idxPosted && idxPosted < idxEdited)) {{
+        throw new Error('Unexpected metadata badge order: ' + JSON.stringify({{ idxBadge, idxVerifiedFor, idxAddedIn, idxPosted, idxEdited }}));
       }}
 
       const blogUnedited = [

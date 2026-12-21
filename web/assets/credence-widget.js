@@ -262,17 +262,21 @@ function checkReceiptUrlBinding(payload, receiptKind) {
   const receipt = normalizeBindingUrl(receiptRawUrl);
   if (!receipt) return false;
   if (receiptKind === 'docs_self_audit') {
+    const lowerPath = page.path.toLowerCase();
+    const isDevDocsRoute =
+      page.host === 'dev.credence.run' &&
+      (lowerPath === '/docs' || lowerPath.startsWith('/docs/') || lowerPath === '/blog' || lowerPath.startsWith('/blog/'));
     const docsHostMatch =
-      page.host === receipt.host || (receipt.host === 'docs.credence.run' && page.host === 'blog.credence.run');
+      page.host === receipt.host ||
+      (receipt.host === 'docs.credence.run' && (page.host === 'blog.credence.run' || isDevDocsRoute));
     if (!docsHostMatch) return false;
     if (!receipt.hash) return page.path === receipt.path;
     const slug = receipt.hash;
-    const lowerPath = page.path.toLowerCase();
     return (
       page.hash === slug ||
       lowerPath === `/${slug}` ||
       lowerPath.endsWith(`/${slug}`) ||
-      ((slug === 'readme' || slug === 'index') && lowerPath === '/')
+      ((slug === 'readme' || slug === 'index' || slug === 'intro') && (lowerPath === '/' || lowerPath === '/docs'))
     );
   }
   return page.host === receipt.host && page.path === receipt.path;
