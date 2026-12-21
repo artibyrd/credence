@@ -1363,8 +1363,11 @@ def test_docs_honest_freshness_and_posted_edited_metadata_bar(docs_root: Path) -
         'Body prose.'
       ].join('\\n');
       const olderHtml = parseMarkdown(olderDoc);
-      if (!olderHtml.includes('meta-badge verified-older') || !olderHtml.includes('Verified for v2.27.3')) {{
-        throw new Error('Expected verified-older badge for v2.27.3, got: ' + olderHtml);
+      if (!olderHtml.includes('id="doc-hero-badge"') || !olderHtml.includes('version="v2.27.3"')) {{
+        throw new Error('Expected <credence-badge> with honest version="v2.27.3", got: ' + olderHtml);
+      }}
+      if (olderHtml.includes('meta-badge verified-')) {{
+        throw new Error('Redundant Verified for pill should not be rendered alongside <credence-badge>');
       }}
       if (!olderHtml.includes('2026-12-13')) {{
         throw new Error('Expected last_verified tooltip date in olderHtml');
@@ -1383,19 +1386,18 @@ def test_docs_honest_freshness_and_posted_edited_metadata_bar(docs_root: Path) -
         'Body prose.'
       ].join('\\n');
       const blogHtml = parseMarkdown(blogEdited);
-      if (!blogHtml.includes('meta-badge verified-latest')) {{
-        throw new Error('Expected verified-latest badge for current version');
+      if (blogHtml.includes('meta-badge verified-latest') || blogHtml.includes('meta-badge verified-older')) {{
+        throw new Error('Redundant verified-latest/verified-older pill should not be rendered alongside <credence-badge>');
       }}
       if (!blogHtml.includes('Originally posted 2026-08-22') || !blogHtml.includes('Last edited 2026-12-20')) {{
         throw new Error('Expected Originally posted and Last edited badges, got: ' + blogHtml);
       }}
       const idxBadge = blogHtml.indexOf('id="doc-hero-badge"');
-      const idxVerifiedFor = blogHtml.indexOf('Verified for');
       const idxAddedIn = blogHtml.indexOf('Added in v2.7.2');
       const idxPosted = blogHtml.indexOf('Originally posted 2026-08-22');
       const idxEdited = blogHtml.indexOf('Last edited 2026-12-20');
-      if (!(idxBadge < idxVerifiedFor && idxVerifiedFor < idxAddedIn && idxAddedIn < idxPosted && idxPosted < idxEdited)) {{
-        throw new Error('Unexpected metadata badge order: ' + JSON.stringify({{ idxBadge, idxVerifiedFor, idxAddedIn, idxPosted, idxEdited }}));
+      if (!(idxBadge < idxAddedIn && idxAddedIn < idxPosted && idxPosted < idxEdited)) {{
+        throw new Error('Unexpected metadata badge order: ' + JSON.stringify({{ idxBadge, idxAddedIn, idxPosted, idxEdited }}));
       }}
 
       const blogUnedited = [
