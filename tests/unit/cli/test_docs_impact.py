@@ -13,6 +13,7 @@ from credence.cli.commands.docs_audit import cli_audit_docs
 from credence.cli.commands.docs_impact import (
     analyze_docs_impact,
     build_staleness_report,
+    compute_read_time_minutes,
     evaluate_eyeball_advisories,
     resolve_changed_files,
     resolve_reader_level,
@@ -235,3 +236,47 @@ def test_forensic_lens_emits_unwrapped_parseable_json(tmp_path, capsys):
     parsed_impact = json.loads(impact_out)
     assert "related_docs" in parsed_impact
     assert "already_edited_docs" in parsed_impact
+
+
+def test_compute_read_time_minutes_accounts_for_persona_and_density():
+    light_prose = " ".join(f"story{i}" for i in range(600))
+    dense_technical = (
+        " ".join(f"proof{i}" for i in range(380))
+        + "\n\n$$S = 100(1 - e^{-x/12})$$\n\n$$H = H_n (1 - C)$$\n\n"
+        + "```python\n"
+        + "\n".join(f"result_{i} = compute_metric(alpha_{i}, beta_{i})" for i in range(45))
+        + "\n```\n\n| A | B |\n| :--- | :--- |\n| 1 | 2 |\n| 3 | 4 |\n"
+    )
+    vibe_minutes = compute_read_time_minutes(light_prose, "vibe-coder")
+    expert_minutes = compute_read_time_minutes(dense_technical, "domain-expert")
+    assert vibe_minutes >= 2
+    assert expert_minutes > vibe_minutes
+    assert compute_read_time_minutes(light_prose, "exempt") == 0
+
+
+def test_upgraded_backtick_heavy_and_inline_formula_clutter_advisories():
+    # Bullet list with >=5 code spans triggers backtick-heavy
+    noisy_bullets = "# Guide\n\n- Configure `foo`, `bar`, `baz`, `qux`, and `quux` before startup.\n"
+    assert any(
+        w.startswith("backtick-heavy:") for w in evaluate_eyeball_advisories("docs/quickstart.md", noisy_bullets)
+    )
+
+    # Non-formal doc with >=8 inline formulas + LaTeX-wrapped plain units triggers inline-formula-clutter
+    cluttered_guide = (
+        "# Guide\n\n"
+        "Check $Q_i$, $E_i$, $G=1.00$, $H_p$, $C_i$, $U_i$, $T_i$, $K_i$, and memory $<150\\text{MB}$ at $\\ge 30\\%$.\n"
+    )
+    guide_adv = evaluate_eyeball_advisories("docs/quickstart-worker.md", cluttered_guide)
+    assert any(w.startswith("inline-formula-clutter:") for w in guide_adv)
+
+    # Formal math doc is exempt from raw formula count, but still flags LaTeX-wrapped plain units
+    formal_with_units = "# Proof\n\nLet $Q_i$, $E_i$, $G$, $H$, $C$, $U$, $T$, $K$, $N$ hold under $<150\\text{MB}$.\n"
+    formal_adv = evaluate_eyeball_advisories("docs/mathematics/robust-consensus-proofs.md", formal_with_units)
+    assert any("LaTeX-wrapped plain units" in w for w in formal_adv)
+
+    # Clean formal math doc with >=8 symbols and NO LaTeX-wrapped plain units produces 0 formula clutter warnings
+    formal_clean = "# Proof\n\nLet $Q_i$, $E_i$, $G$, $H$, $C$, $U$, $T$, $K$, and $N$ be real numbers under 150 MB.\n"
+    assert not any(
+        w.startswith("inline-formula-clutter:")
+        for w in evaluate_eyeball_advisories("docs/mathematics/robust-consensus-proofs.md", formal_clean)
+    )
