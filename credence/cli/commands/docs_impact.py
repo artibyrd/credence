@@ -537,7 +537,7 @@ def render_impact_report(
     report = analyze_docs_impact(code_changes, doc_changes, docs_root)
 
     if lens == "forensic":
-        console.print(json.dumps(asdict(report), indent=2))
+        print(json.dumps(asdict(report), indent=2))
         return 0
 
     table = Table(title=f"Branch-Scoped Documentation Impact (base: {base_ref})")
@@ -570,7 +570,7 @@ def render_staleness_report(
     report = build_staleness_report(docs_root, current_version=current_version)
 
     if lens == "forensic":
-        console.print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2))
         return 0
 
     if lens == "focus":

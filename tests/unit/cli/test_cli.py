@@ -75,6 +75,23 @@ async def test_cli_quota(db_session: Any) -> None:
     await cli_quota(session=db_session)
 
 
+@pytest.mark.unit
+def test_cli_governor_alias_dispatches_to_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify 'credence governor' alias dispatches to run_quota_command."""
+    from credence.cli import dispatch
+    from credence.cli.main import build_parser
+
+    called: list[bool] = []
+
+    def _fake_quota() -> None:
+        called.append(True)
+
+    monkeypatch.setattr(dispatch, "run_quota_command", _fake_quota)
+    args = build_parser().parse_args(["governor"])
+    dispatch.dispatch_command(args)
+    assert called == [True]
+
+
 @pytest.mark.integration
 async def test_cli_audit_and_lookup(fixtures_dir: Path) -> None:
     """Verify CLI audit and lookup workflows."""

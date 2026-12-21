@@ -133,7 +133,7 @@ class CredenceApp(App):
                                     )
 
             with TabPane("2. Taxonomies", id="tab_taxonomies"):
-                yield Tree("Epistemic Taxonomies (36 Canonical Rules)", id="taxonomy_tree")
+                yield Tree("Epistemic Taxonomies (Canonical Rules)", id="taxonomy_tree")
 
             with TabPane("3. Subjects", id="tab_subjects"):
                 yield Tree("Subject Consensus Registries", id="subjects_tree")

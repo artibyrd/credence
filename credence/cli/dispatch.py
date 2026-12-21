@@ -143,7 +143,7 @@ def dispatch_command(args: argparse.Namespace) -> None:
             port=args.port,
             name=getattr(args, "name", None),
         )
-    elif args.command in ("quota", "cost", "profile"):
+    elif args.command in ("quota", "cost", "profile", "governor"):
         asyncio.run(run_quota_command()) if asyncio.iscoroutinefunction(run_quota_command) else run_quota_command()
     elif args.command == "db":
         if args.action == "init":

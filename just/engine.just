@@ -132,14 +132,14 @@ germinate burst="3" sync_mesh="true": (preflight "poetry")
 # Run syndicated feed sifter once
 [group('core: feeds')]
 sifter-run: (preflight "poetry")
-    poetry run credence sifter --once
+    poetry run credence sifter
     @echo -e "\033[1;32m✅ Feed sifter pass completed.\033[0m"
 
 # Bootstrap feed presets, run sifter, and export catalog
 [group('core: feeds')]
 sifter-bootstrap: (preflight "poetry")
-    poetry run credence feeds bootstrap-presets
-    poetry run credence sifter --once
+    poetry run credence germinate --burst 3
+    poetry run credence sifter
     poetry run credence export-catalog
     @echo -e "\033[1;32m✅ Feed presets bootstrapped and catalog exported.\033[0m"
 
