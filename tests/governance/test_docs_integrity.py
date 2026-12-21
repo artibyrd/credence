@@ -1337,6 +1337,118 @@ def test_javascript_markdown_parser_runtime_integrity(docs_root: Path) -> None:
 
 
 @pytest.mark.governance
+@pytest.mark.unit
+def test_docs_honest_freshness_and_posted_edited_metadata_bar(docs_root: Path) -> None:
+    """Slice 5: Verify honest verified_version lag styling, Originally posted / Last edited pills, XSS escaping, and 72ch prose CSS."""
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("Node.js runtime not installed in environment")
+
+    docs_dir_str = str(docs_root.resolve()).replace("\\", "/")
+    test_script = f"""
+    import path from 'path';
+    const appJsPath = path.resolve('{docs_dir_str}', 'app.js');
+    import(`file://${{appJsPath}}`).then(({{ parseMarkdown, CURRENT_ECOSYSTEM_VERSION }}) => {{
+      const olderDoc = [
+        '---',
+        'title: Older Verified Doc',
+        'since_version: v1.0.0',
+        'verified_version: v2.27.3',
+        'last_verified: 2026-12-13',
+        '---',
+        '# Older Verified Doc',
+        'Body prose.'
+      ].join('\\n');
+      const olderHtml = parseMarkdown(olderDoc);
+      if (!olderHtml.includes('meta-badge verified-older') || !olderHtml.includes('Verified for v2.27.3')) {{
+        throw new Error('Expected verified-older badge for v2.27.3, got: ' + olderHtml);
+      }}
+      if (!olderHtml.includes('2026-12-13')) {{
+        throw new Error('Expected last_verified tooltip date in olderHtml');
+      }}
+
+      const blogEdited = [
+        '---',
+        'title: Living Essay',
+        `verified_version: ${{CURRENT_ECOSYSTEM_VERSION}}`,
+        'last_verified: 2026-12-20',
+        "date: '2026-08-22'",
+        "last_edited: '2026-12-20'",
+        '---',
+        '# Living Essay',
+        'Body prose.'
+      ].join('\\n');
+      const blogHtml = parseMarkdown(blogEdited);
+      if (!blogHtml.includes('meta-badge verified-latest')) {{
+        throw new Error('Expected verified-latest badge for current version');
+      }}
+      if (!blogHtml.includes('Originally posted 2026-08-22') || !blogHtml.includes('Last edited 2026-12-20')) {{
+        throw new Error('Expected Originally posted and Last edited badges, got: ' + blogHtml);
+      }}
+
+      const blogUnedited = [
+        '---',
+        'title: Unedited Essay',
+        `verified_version: ${{CURRENT_ECOSYSTEM_VERSION}}`,
+        "date: '2026-08-22'",
+        '---',
+        '# Unedited Essay',
+        'Body prose.'
+      ].join('\\n');
+      const uneditedHtml = parseMarkdown(blogUnedited);
+      if (!uneditedHtml.includes('Originally posted 2026-08-22') || uneditedHtml.includes('Last edited')) {{
+        throw new Error('Expected Originally posted WITHOUT Last edited on unedited essay');
+      }}
+
+      const xssDoc = [
+        '---',
+        'title: XSS Probe',
+        'verified_version: v2.27.3" onmouseover="alert(1)',
+        'last_verified: 2026-12-20" onclick="alert(1)',
+        'date: 2026-08-22" onfocus="alert(1)',
+        'last_edited: <script>alert(1)</script>',
+        'invariants: [<img src=x onerror=alert(1)>]',
+        '---',
+        '# XSS Probe',
+        'Body prose.'
+      ].join('\\n');
+      const xssHtml = parseMarkdown(xssDoc);
+      if (
+        xssHtml.includes('<script>') ||
+        xssHtml.includes('onmouseover="alert(1)"') ||
+        xssHtml.includes('onclick="alert(1)"') ||
+        xssHtml.includes('onfocus="alert(1)"') ||
+        xssHtml.includes('<img src=x onerror=alert(1)>')
+      ) {{
+        throw new Error('XSS escape failed in metadata bar: ' + xssHtml);
+      }}
+      console.log('FRESHNESS_BAR_OK');
+    }}).catch(err => {{
+      console.error(err);
+      process.exit(1);
+    }});
+    """
+
+    res = subprocess.run(
+        [node_bin, "--input-type=module", "-e", test_script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, f"Metadata bar verification failed: {res.stderr}"
+    assert "FRESHNESS_BAR_OK" in res.stdout
+
+    styles = (docs_root / "styles.css").read_text(encoding="utf-8")
+    assert "max-width: 72ch;" in styles, "styles.css must cap prose reading measure at 72ch"
+    assert ".markdown-body p:has(> img)" in styles, "styles.css must allow standalone images inside <p> to exceed 72ch"
+    assert ".meta-badge.originally-posted" in styles, "styles.css must define .meta-badge.originally-posted"
+    assert ".meta-badge.last-edited" in styles, "styles.css must define .meta-badge.last-edited"
+
+
+@pytest.mark.governance
 def test_web_component_zero_clone_and_defensive_events(docs_root: Path) -> None:
     """Verify credence-widget.js adheres to the zero-clone and defensive event binding invariant."""
     widget_path = docs_root / "assets" / "credence-widget.js"
@@ -1955,57 +2067,90 @@ def test_edge_router_dynamic_opengraph_rewrite() -> None:
 @pytest.mark.governance
 @pytest.mark.unit
 def test_docs_attestation_and_manifest_version_parity(docs_root: Path) -> None:
-    """Gate 1: Assert all docs frontmatters and attestations.json match canonical pyproject.toml version and Ed25519 signatures."""
+    """Gate 1: Assert honest per-doc content SHA-256, semver <= current, frontmatter<->receipt parity, and Ed25519 signatures."""
     import json
     import tomllib
 
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
-    from credence.identity import canonical_json_bytes
+    from credence.cli.commands.docs_audit import (
+        VALID_READER_LEVELS,
+        parse_markdown_frontmatter,
+        parse_semver,
+        verify_receipt_signature,
+    )
+    from credence.ingestion.hasher import compute_content_sha256, compute_simhash
 
     credence_root = docs_root.parent / "credence"
     with open(credence_root / "pyproject.toml", "rb") as f:
         canonical_version = tomllib.load(f)["tool"]["poetry"]["version"]
-    expected_tag = f"v{canonical_version}"
+    canonical_tuple = parse_semver(canonical_version)
+    assert canonical_tuple is not None, f"Invalid canonical semver in pyproject.toml: {canonical_version}"
 
-    # 1. Frontmatter version verification across all markdown files
-    md_files = list(docs_root.glob("docs/**/*.md")) + list(docs_root.glob("blog/**/*.md"))
-    for md_file in md_files:
-        text = md_file.read_text(encoding="utf-8")
-        if text.startswith("---"):
-            parts = text.split("---", 2)
-            if len(parts) >= 3:
-                data = yaml.safe_load(parts[1])
-                if isinstance(data, dict) and "verified_version" in data:
-                    assert data["verified_version"] == expected_tag, (
-                        f"Stale verified_version in {md_file.name}: found {data['verified_version']}, expected {expected_tag}"
-                    )
-
-    # 2. attestations.json verification
     manifest_path = docs_root / "assets" / "attestations.json"
     assert manifest_path.exists(), "assets/attestations.json must exist"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert len(manifest) >= 150, f"Expected at least 150 attested docs, found {len(manifest)}"
 
-    for rel_path, receipt in manifest.items():
-        assert receipt.get("verified_version") == expected_tag, (
-            f"Stale verified_version in receipt for {rel_path}: {receipt.get('verified_version')}"
-        )
-        assert "node_pubkey" in receipt, f"Missing node_pubkey in receipt for {rel_path}"
-        assert "node_signature" in receipt, f"Missing node_signature in receipt for {rel_path}"
+    md_files = sorted(list(docs_root.glob("docs/**/*.md")) + list(docs_root.glob("blog/**/*.md")))
+    expected_keys: set[str] = set()
 
-        # Verify Ed25519 signature
-        pubkey = Ed25519PublicKey.from_public_bytes(bytes.fromhex(receipt["node_pubkey"]))
-        signable = {
-            "origin_url": receipt["origin_url"],
-            "content_sha256": receipt["content_sha256"],
-            "simhash_64": receipt["simhash_64"],
-            "audited_at": receipt["audited_at"],
-            "suspicion_score": receipt["suspicion_score"],
-            "classification": receipt["classification"],
-        }
-        canonical_bytes = canonical_json_bytes(signable)
-        pubkey.verify(bytes.fromhex(receipt["node_signature"]), canonical_bytes)
+    for md_file in md_files:
+        rel_path = str(md_file.relative_to(docs_root)).replace("\\", "/")
+        expected_keys.add(rel_path)
+        text = md_file.read_text(encoding="utf-8")
+        fm, body = parse_markdown_frontmatter(text)
+
+        fm_ver = fm.get("verified_version")
+        fm_tuple = parse_semver(fm_ver, require_v=True)
+        assert fm_ver and fm_tuple is not None, (
+            f"Missing/malformed verified_version in {rel_path}: {fm_ver!r} (expected vX.Y.Z)"
+        )
+        assert fm_tuple <= canonical_tuple, (
+            f"Future verified_version in {rel_path}: {fm_ver} exceeds v{canonical_version}"
+        )
+
+        reader_level = fm.get("reader_level")
+        if reader_level:
+            assert reader_level in VALID_READER_LEVELS, (
+                f"Invalid reader_level '{reader_level}' in {rel_path}; expected one of {sorted(VALID_READER_LEVELS)}"
+            )
+
+        assert rel_path in manifest, f"Missing attestation receipt in assets/attestations.json for {rel_path}"
+        receipt = manifest[rel_path]
+
+        expected_url = f"https://docs.credence.run#{md_file.stem}"
+        assert receipt.get("origin_url") == expected_url, (
+            f"origin_url mismatch in receipt for {rel_path}: {receipt.get('origin_url')!r} != {expected_url!r}"
+        )
+        assert receipt.get("verified_version") == fm_ver, (
+            f"Frontmatter verified_version '{fm_ver}' != receipt '{receipt.get('verified_version')}' for {rel_path}"
+        )
+        body_sha = compute_content_sha256(body)
+        assert receipt.get("content_sha256") == body_sha, (
+            f"Stale content_sha256 in assets/attestations.json for {rel_path} — run 'credence audit-docs --verify-changed'"
+        )
+        body_simhash = compute_simhash(body)
+        assert receipt.get("simhash_64") == body_simhash, (
+            f"Stale simhash_64 in assets/attestations.json for {rel_path} — run 'credence audit-docs --verify-changed'"
+        )
+        assert verify_receipt_signature(receipt), f"Invalid Ed25519 signature or receipt schema for {rel_path}"
+
+    orphans = sorted(set(manifest.keys()) - expected_keys)
+    assert not orphans, f"Orphaned receipts in assets/attestations.json for deleted files: {orphans}"
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_docs_impact_routing_map_targets_exist(docs_root: Path) -> None:
+    """Assert every doc path declared in SUBSYSTEM_DOCS_MAP exists on disk in credence-docs."""
+    from credence.cli.commands.docs_impact import SUBSYSTEM_DOCS_MAP
+
+    missing = [
+        f"{prefix} -> {doc_rel}"
+        for prefix, targets in SUBSYSTEM_DOCS_MAP.items()
+        for doc_rel in targets
+        if not (docs_root / doc_rel).is_file()
+    ]
+    assert not missing, "Broken paths in SUBSYSTEM_DOCS_MAP:\n" + "\n".join(f"  - {m}" for m in missing)
 
 
 @pytest.mark.governance
@@ -2129,11 +2274,19 @@ def test_docs_cli_commands_and_flags_validity(docs_root: Path) -> None:
         r"^(?:\$\s+)?(?:(?:poetry\s+run\s+)|(?:uvx\s+(?:--from\s+\S+\s+)?))?credence\s+([a-zA-Z0-9_-]+)(.*)"
     )
 
+    from credence.cli.commands.docs_audit import parse_semver
+
     violations: list[str] = []
     for md_file in md_files:
         content = md_file.read_text(encoding="utf-8")
-        is_v222_doc = md_file.name in strict_flag_docs or bool(
-            re.search(r"^since_version:\s*['\"]?v2\.2[2-9]", content, re.MULTILINE)
+        since_match = re.search(r"^since_version:\s*['\"]?(v?\d+\.\d+\.\d+)", content, re.MULTILINE)
+        since_tuple = parse_semver(since_match.group(1)) if since_match else None
+        verified_match = re.search(r"^verified_version:\s*['\"]?(v?\d+\.\d+\.\d+)", content, re.MULTILINE)
+        verified_tuple = parse_semver(verified_match.group(1)) if verified_match else None
+        is_v222_doc = (
+            md_file.name in strict_flag_docs
+            or (since_tuple is not None and since_tuple >= (2, 22, 0))
+            or (md_file.name != "changelog.md" and verified_tuple is not None and verified_tuple >= (2, 34, 0))
         )
         fenced_blocks = _extract_fenced_blocks(content)
 
@@ -2274,33 +2427,14 @@ def test_zero_hardcoded_invariant_counts_in_docs(docs_root: Path) -> None:
 @pytest.mark.governance
 @pytest.mark.unit
 def test_docs_minimum_meaningful_length(docs_root: Path) -> None:
-    """Gate 6: Enforce minimum meaningful documentation length across all documentation archetypes."""
-    thresholds = {
-        "blog": 600,
-        "docs/protocols": 700,
-        "docs/blueprints": 700,
-        "docs/operations": 500,
-        "docs/tutorials": 500,
-        "docs/walkthroughs": 500,
-        "docs/security": 500,
-        "docs/mathematics": 500,
-        "docs/mesh-engineering": 500,
-        "docs/cookbooks": 450,
-        "docs/integrations": 450,
-        "docs/agentic": 450,
-        "docs/portability": 450,
-        "docs": 450,
-    }
+    """Gate 6: Enforce honest anti-stub length floor (150 words docs / 200 words blog) without incentivizing padding."""
+    from credence.cli.commands.docs_audit import ANTI_STUB_MIN_WORDS_BLOG, ANTI_STUB_MIN_WORDS_DOCS
 
     violations = []
     md_files = list(docs_root.glob("docs/**/*.md")) + list(docs_root.glob("blog/**/*.md"))
     for md_file in md_files:
-        rel_path = str(md_file.relative_to(docs_root))
-        min_words = 450
-        for prefix, limit in thresholds.items():
-            if rel_path.startswith(prefix):
-                min_words = limit
-                break
+        rel_path = str(md_file.relative_to(docs_root)).replace("\\", "/")
+        min_words = ANTI_STUB_MIN_WORDS_BLOG if rel_path.startswith("blog/") else ANTI_STUB_MIN_WORDS_DOCS
 
         content = md_file.read_text(encoding="utf-8")
         body = content
@@ -2313,7 +2447,7 @@ def test_docs_minimum_meaningful_length(docs_root: Path) -> None:
         if len(words) < min_words:
             violations.append(f"{rel_path}: {len(words)} words (minimum {min_words} required)")
 
-    assert not violations, "Under-length documentation files found:\n" + "\n".join(violations)
+    assert not violations, "Under-length stub documentation files found:\n" + "\n".join(violations)
 
 
 @pytest.mark.governance

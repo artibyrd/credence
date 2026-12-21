@@ -124,3 +124,18 @@ challenge-invariant slug="inv-verbatim-grounding":
 sync-topics:
     @python3 scripts/sync_info_topics.py
     @echo -e "\033[1;32m✅ Workstation info topics synchronized with topic index.\033[0m"
+
+# Show docs & blog files impacted by current branch changes with 4-tier fresh-reader personas
+[group('core: quality')]
+docs-impact base="main" lens="surface": (preflight "poetry")
+    @poetry run credence audit-docs --impact --base "{{base}}" --lens "{{lens}}"
+
+# Explicitly stamp verified_version/last_verified and merge receipts for reviewed docs/blogs only
+[group('core: quality')]
+docs-verify *files: (preflight "poetry")
+    @poetry run credence audit-docs --verify --files {{files}}
+
+# Report doc/blog freshness lag, resolved reader_level, and non-blocking Mk.1 Eyeball advisories
+[group('core: quality')]
+docs-staleness lens="surface": (preflight "poetry")
+    @poetry run credence audit-docs --staleness --lens "{{lens}}"

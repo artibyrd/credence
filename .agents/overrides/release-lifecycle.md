@@ -28,30 +28,40 @@ Add the `## [X.Y.Z]` section to `credence-docs/docs/changelog.md` **before** run
 5. `credence-agent/plugin.json`
 6. Multi-domain HTML version badges (`web/` + `credence-docs/`)
 7. Open Graph cards (`og-card.svg` -> `og-card.png` rendered via `just render-assets`)
-8. Ed25519 documentation attestations (`poetry run credence audit-docs --update` -> `credence-docs/assets/attestations.json`)
+8. Change-scoped Ed25519 documentation attestations (`poetry run credence audit-docs --verify-changed --base main` -> merges only modified/verified files into `credence-docs/assets/attestations.json`, preserving untouched files' prior `verified_version` and receipts; sets `last_edited` only when a file's body `content_sha256` actually changed)
 
-### 2. Pre-PR QA, Staged PR Triad & Live Dev Verification Gate
+### 2. Branch-Scoped Docs Verification, Pre-PR QA, Staged PR Triad & Live Dev Verification Gate
 Execute the full Credence workflow chain prior to requesting human Mk1 Eyeball sign-off (`inv-mk1-eyeball`):
 
 ```bash
-# 1. Sync standalone overlays if credence-agent/overrides/ changed
+# 1. Discover docs/blogs impacted by branch changes (+ resolved 4-tier fresh-reader personas)
+just docs-impact
+
+# 2. Update impacted docs/blogs and run calibrated fresh-reader passes
+
+# 3. Sync standalone overlays if credence-agent/overrides/ changed
 just sync-overlays
 
-# 2. Full parallel pre-commit QA gate (lint, unit, docs, terraform, agent-check)
-just check
-
-# 3. Synchronize all 7 version manifests & attestations (when bumping version)
+# 4. Synchronize all 7 version manifests & re-sign branch-edited docs/blogs
 just sync-version <X.Y.Z>
 
-# 4. Open staged PR triad with required [vX.Y.Z] <type>(<scope>): <summary> title upfront
+# 5. Explicitly stamp any reviewed-unchanged impacted docs at the bumped version
+just docs-verify docs/<reviewed-unchanged>.md
+
+# 6. Full parallel pre-commit QA gate (lint, unit, docs, terraform, agent-check)
+just check
+
+# 7. Open staged PR triad with required [vX.Y.Z] <type>(<scope>): <summary> title upfront
 #    (Note: validate-pr reads the pull_request event title payload; editing a title later via
 #    gh pr edit does not refresh a rerun—pushing a new commit triggers a fresh synchronize check)
 just pr-create "[vX.Y.Z] <type>(<scope>): <imperative summary>"
 
-# 5. Monitor Dev CI/CD (deploy-dev.yml) and probe live Dev Cloud Run + Edge endpoints
+# 8. Monitor Dev CI/CD (deploy-dev.yml) and probe live Dev Cloud Run + Edge endpoints
 just ci-watch
 just cloud-probe credence-dev dev
 ```
+
+- **Selective Full-Read Sweeps:** Never stamp untouched docs on routine feature or `/learn` PRs. Use `just docs-staleness` and the `docs-verification` skill to run selective, persona-calibrated Full-Read sweeps when desired, finishing with `poetry run credence audit-docs --verify-all --confirm-full-read`.
 
 - **Playwright Live Dev Gate:** For any UI, documentation engine (`app.js`), or workstation change, run headless Playwright verification against live Dev (`https://dev.credence.run/docs/`, `https://dev.credence.run/`) asserting zero `pageerror` exceptions, substantive `#doc-content` rendering, and scrolled lazy-loaded `<img>` completeness before presenting `walkthrough.md`.
 - **Cloudflare Secret Centralization:** `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` live exclusively in `artibyrd/credence`. Pushing isolated commits to `credence-docs` requires dispatching `credence`'s Dev workflow to preview edge changes.

@@ -561,6 +561,15 @@ def test_just_release_respects_protected_main_and_topological_tag_order() -> Non
         "just/release.just must push release tags in topological order: credence-docs -> credence-agent -> credence."
     )
 
+    sync_idx = text.index("sync-version version:")
+    sync_body = text[sync_idx:release_idx]
+    assert "credence audit-docs --verify-changed" in sync_body, (
+        "just/release.just 'sync-version' must invoke 'credence audit-docs --verify-changed' rather than blanket mass-stamping."
+    )
+    assert "audit-docs --update" not in sync_body and "audit-docs --verify-all" not in sync_body, (
+        "just/release.just 'sync-version' must never run deprecated '--update' or blanket '--verify-all'."
+    )
+
 
 @pytest.mark.unit
 def test_hermetic_unit_env_scrubs_ambient_llm_keys() -> None:
