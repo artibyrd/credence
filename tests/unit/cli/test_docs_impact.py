@@ -209,3 +209,29 @@ def test_evaluate_eyeball_advisories_and_staleness_report_non_blocking(tmp_path)
     assert code == 0
     manifest = json.loads((docs_root / "assets/attestations.json").read_text(encoding="utf-8"))
     assert manifest["docs/protocols/noisy.md"]["verified_version"] == "v2.30.0"
+
+
+def test_forensic_lens_emits_unwrapped_parseable_json(tmp_path, capsys):
+    docs_root = tmp_path / "credence-docs"
+    long_rel = "docs/protocols/very-long-subsystem-name-for-json-wrapping-regression-guard-test.md"
+    _make_doc(
+        docs_root,
+        long_rel,
+        "# Long Path Doc\n\n"
+        + ("word " * 160)
+        + "\n\n| A | B | C | D | E |\n|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | "
+        + ("x" * 160)
+        + " |\n",
+    )
+
+    assert cli_audit_docs(docs_root=str(docs_root), staleness=True, current_version="v2.34.2", lens="forensic") == 0
+    staleness_out = capsys.readouterr().out
+    parsed_staleness = json.loads(staleness_out)
+    assert parsed_staleness["total_files"] == 1
+    assert parsed_staleness["entries"][0]["rel_path"] == long_rel
+
+    assert cli_audit_docs(docs_root=str(docs_root), impact=True, base_ref="main", lens="forensic") == 0
+    impact_out = capsys.readouterr().out
+    parsed_impact = json.loads(impact_out)
+    assert "related_docs" in parsed_impact
+    assert "already_edited_docs" in parsed_impact

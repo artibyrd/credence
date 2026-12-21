@@ -6,7 +6,7 @@ Self-contained Credence knowledge-governance policy. Applies automatically on to
 
 ## Overrides
 
-- **Tier 1 Progressive Disclosure Split:** Domain-specific Credence operational skills live in `credence-agent/skills/` (6 focused skills: `invariant-audit`, `epistemic-benchmark`, `forensic-audit`, `cloudrun-ops`, `mesh-cluster`, `white-label-ops`). Repo-specific extensions to generalized engineering workflows live in `credence-agent/overrides/<skill>.md` (symlinked at workspace `.agents/overrides/` and synced into `credence/.agents/overrides/` via `just sync-overlays`).
+- **Tier 1 Progressive Disclosure Split:** Domain-specific Credence operational skills live in `credence-agent/skills/` (7 focused skills: `invariant-audit`, `epistemic-benchmark`, `forensic-audit`, `cloudrun-ops`, `mesh-cluster`, `white-label-ops`, `docs-verification`). Repo-specific extensions to generalized engineering workflows live in `credence-agent/overrides/<skill>.md` (symlinked at workspace `.agents/overrides/` and synced into `credence/.agents/overrides/` via `just sync-overlays`).
 - **Cognitive Hierarchy in `AGENTS.md`:** Tier 0 invariants in all Credence `AGENTS.md` files MUST be organized under **Class α (Alpha — Sovereign Safety)**, **Class β (Beta — Topology & Lifecycle)**, and **Class γ (Gamma — Ergonomics & Governance)** while remaining strictly `< 800` tokens (`word_count * 1.33`).
 - **Tier 1.5 `CODING_STANDARDS.md` (D5):** Lazy optional — do not pre-scaffold an empty `CODING_STANDARDS.md`; create it only if unlintable repo-wide style rules emerge.
 
@@ -42,10 +42,12 @@ Every documentation entry point and feature guide in `credence-docs` follows Cre
 - **Prose Readability Rule:** Avoid walls of comma-separated inline `code-snippets` in prose or table cells; break catalogs into dedicated per-item rows and explain capabilities in plain English.
 
 ### 3. Frontmatter Version Provenance
-Every Markdown document in `credence-docs/docs/` and `credence-docs/blog/` MUST maintain version provenance frontmatter:
+Every Markdown document in `credence-docs/docs/` and `credence-docs/blog/` MUST maintain honest version provenance frontmatter:
 - `since_version`: Semantic version when first published (e.g., `v1.0.0`).
-- `verified_version`: Most recent semantic version verified against (e.g., `v2.22.1`).
+- `verified_version`: Most recent semantic version honestly verified against (e.g., `v2.34.1`).
 - `last_verified`: ISO-8601 date of the last verification audit (`YYYY-MM-DD`).
+- `date` / `originally_posted`: Original publication date for living blog essays (preserved across edits).
+- `last_edited`: Auto-managed body-hash-driven edit date (`YYYY-MM-DD`), written by `credence audit-docs` **only** when body `content_sha256` actually changes.
 
 ### 4. Credence 4-Phase Delivery & Continuous Learning Lifecycle
 1. **Code & Local QA:** Implement vertical slices, run `just check`, open staged PR triad (`just pr-create`), monitor `deploy-dev.yml`, and verify live Dev endpoints.
