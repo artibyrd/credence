@@ -3389,6 +3389,7 @@ def test_docs_navigation_sections_homepage_and_search_dialog_integrity(docs_root
     assert index_html == not_found_html, "index.html and 404.html must remain byte-identical SPA entrypoints"
     assert 'class="docs-section-bar"' in index_html
     assert 'id="search-dialog"' in index_html
+    assert 'id="sidebar-resizer"' in index_html
     assert "toc-sidebar" not in index_html, "Legacy right-rail .toc-sidebar must be removed"
 
     # 2. Dead legacy footer routes must be gone from modules/nav.js
@@ -3484,6 +3485,9 @@ def test_docs_navigation_sections_homepage_and_search_dialog_integrity(docs_root
 
       const allIds = new Set(appMod.DOCS_REGISTRY.flatMap(g => g.items.map(it => it.id)));
       const homeHtml = homeMod.renderDocsHomepage();
+      if (!homeHtml.includes('home-section-doc-desc')) {{
+        throw new Error('Homepage must include 1-sentence summaries for linked section documents');
+      }}
       const docIdMatches = [...homeHtml.matchAll(/data-doc-id="([^"]+)"/g)].map(m => m[1]);
       if (docIdMatches.length < 20) {{
         throw new Error('Expected >= 20 valid doc links on homepage, got ' + docIdMatches.length);
