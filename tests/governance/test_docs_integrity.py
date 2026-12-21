@@ -1436,6 +1436,24 @@ def test_docs_honest_freshness_and_posted_edited_metadata_bar(docs_root: Path) -
       ) {{
         throw new Error('XSS escape failed in metadata bar: ' + xssHtml);
       }}
+      const staleReadTimeDoc = [
+        '---',
+        'title: Stale Read Time Probe',
+        `verified_version: ${{CURRENT_ECOSYSTEM_VERSION}}`,
+        'read_time: 99 min read',
+        '---',
+        '# Stale Read Time Probe',
+        'Short intro paragraph for mechanized read-time verification.'
+      ].join('\\n');
+      const rtHtml = parseMarkdown(staleReadTimeDoc, {{ docPath: 'docs/intro.md' }});
+      if (rtHtml.includes('99 min read') || !rtHtml.includes('⏱️ 1 min read')) {{
+        throw new Error('Expected mechanized 1 min read ignoring manual 99 min read, got: ' + rtHtml);
+      }}
+      const exemptHtml = parseMarkdown(staleReadTimeDoc, {{ docPath: 'docs/changelog.md' }});
+      if (exemptHtml.includes('meta-badge read-time')) {{
+        throw new Error('Expected exempt doc (changelog.md) to omit read-time pill');
+      }}
+
       console.log('FRESHNESS_BAR_OK');
     }}).catch(err => {{
       console.error(err);
@@ -1453,8 +1471,10 @@ def test_docs_honest_freshness_and_posted_edited_metadata_bar(docs_root: Path) -
     assert "FRESHNESS_BAR_OK" in res.stdout
 
     styles = (docs_root / "styles.css").read_text(encoding="utf-8")
-    assert "max-width: 72ch;" in styles, "styles.css must cap prose reading measure at 72ch"
-    assert ".markdown-body p:has(> img)" in styles, "styles.css must allow standalone images inside <p> to exceed 72ch"
+    assert "max-width: 820px;" in styles, "styles.css must define unified balanced 820px .markdown-body column"
+    assert ".docs-layout.is-home .markdown-body" in styles, "styles.css must style full-width homepage hub"
+    assert ".page-outline" in styles, "styles.css must style collapsible in-page h2 outline"
+    assert ".search-dialog" in styles, "styles.css must style native <dialog> command palette"
     assert ".meta-badge.originally-posted" in styles, "styles.css must define .meta-badge.originally-posted"
     assert ".meta-badge.last-edited" in styles, "styles.css must define .meta-badge.last-edited"
 
@@ -3351,3 +3371,151 @@ def test_zero_zombie_boilerplate_tails_in_docs(docs_root: Path) -> None:
         "Synthetic zombie boilerplate tail detected (remove filler instead of padding length):\n"
         + "\n".join(f"  - {rel}" for rel in offenders)
     )
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_docs_navigation_sections_homepage_and_search_dialog_integrity(docs_root: Path) -> None:
+    """Verify M4 docs shell: homepage hub, 5-section parity, search dialog, read-time parity, & formula anchors."""
+    import json
+    import shutil
+    import subprocess
+
+    from credence.cli.commands.docs_impact import compute_read_time_minutes, resolve_reader_level
+
+    # 1. index.html and 404.html stay byte-identical, ship section bar + <dialog>, and drop .toc-sidebar
+    index_html = (docs_root / "index.html").read_text(encoding="utf-8")
+    not_found_html = (docs_root / "404.html").read_text(encoding="utf-8")
+    assert index_html == not_found_html, "index.html and 404.html must remain byte-identical SPA entrypoints"
+    assert 'class="docs-section-bar"' in index_html
+    assert 'id="search-dialog"' in index_html
+    assert 'id="sidebar-resizer"' in index_html
+    assert "toc-sidebar" not in index_html, "Legacy right-rail .toc-sidebar must be removed"
+
+    # 2. Dead legacy footer routes must be gone from modules/nav.js
+    nav_js = (docs_root / "modules" / "nav.js").read_text(encoding="utf-8")
+    for dead_route in (
+        "#docs/agent-invariants",
+        "#docs/whitepaper",
+        "#docs/tutorials/05-fastmcp-tools-and-resources",
+        "#docs/tutorials/07-cloudrun-production-ops",
+    ):
+        assert dead_route not in nav_js, f"Dead legacy footer link still present in nav.js: {dead_route}"
+
+    # 3. Formula Reference anchors: every /docs/mathematics/formula-reference#formula-* link must resolve cleanly
+    formula_ref_path = docs_root / "docs" / "mathematics" / "formula-reference.md"
+    assert formula_ref_path.exists(), "Canonical docs/mathematics/formula-reference.md must exist"
+    formula_anchors = set(re.findall(r"\{#(formula-[a-z0-9-]+)\}", formula_ref_path.read_text(encoding="utf-8")))
+    assert len(formula_anchors) >= 18, f"Expected >= 18 canonical #formula-* anchors, found {len(formula_anchors)}"
+
+    broken_formula_links: list[str] = []
+    for md_file in sorted(list(docs_root.glob("docs/**/*.md")) + list(docs_root.glob("blog/**/*.md"))):
+        rel = str(md_file.relative_to(docs_root)).replace("\\", "/")
+        for anchor in re.findall(
+            r"/docs/mathematics/formula-reference#(formula-[a-z0-9-]+)", md_file.read_text(encoding="utf-8")
+        ):
+            if anchor not in formula_anchors:
+                broken_formula_links.append(f"{rel}: #{anchor}")
+    assert not broken_formula_links, "Broken Formula Reference anchors:\n" + "\n".join(broken_formula_links)
+
+    # 4. Node.js checks: 100% NAV_SECTIONS coverage, valid homepage data-doc-id links, & Python<->JS read-time parity
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node is required to validate docs ES modules"
+
+    sample_cases = [
+        (
+            "docs/intro.md",
+            " ".join(f"word{i}" for i in range(600)) + "\n",
+        ),
+        (
+            "docs/tutorials/01-clickbait-teardown.md",
+            " ".join(f"guide{i}" for i in range(420)) + "\n\n```bash\ncredence audit https://example.com --full\n```\n",
+        ),
+        (
+            "docs/architecture.md",
+            " ".join(f"spec{i}" for i in range(450))
+            + "\n\n| A | B |\n| :--- | :--- |\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n",
+        ),
+        (
+            "docs/mathematics/formula-reference.md",
+            " ".join(f"proof{i}" for i in range(380))
+            + "\n\n$$S = 100(1 - e^{-x/12})$$\n\n$$H = H_n (1 - C)$$\n\n```python\n"
+            + "\n".join(f"val_{i} = compute_step_{i}(x, y)" for i in range(45))
+            + "\n```\n",
+        ),
+        (
+            "docs/changelog.md",
+            "# Changelog\n\n## [2.34.3]\n- Entry\n",
+        ),
+    ]
+    expected_py: dict[str, dict[str, str | int]] = {
+        rel: {"level": resolve_reader_level(rel), "minutes": compute_read_time_minutes(body, resolve_reader_level(rel))}
+        for rel, body in sample_cases
+    }
+    # Verify denser domain-expert doc (380 prose words + code + math) estimates longer than longer light vibe-coder doc (600 words)
+    assert int(expected_py["docs/mathematics/formula-reference.md"]["minutes"]) > int(
+        expected_py["docs/intro.md"]["minutes"]
+    )
+    assert int(expected_py["docs/changelog.md"]["minutes"]) == 0
+
+    app_uri = (docs_root / "app.js").as_uri()
+    nav_uri = (docs_root / "modules" / "nav.js").as_uri()
+    home_uri = (docs_root / "modules" / "homepage.js").as_uri()
+    rt_uri = (docs_root / "modules" / "read-time.js").as_uri()
+
+    node_check = f"""
+    Promise.all([
+      import('{app_uri}'),
+      import('{nav_uri}'),
+      import('{home_uri}'),
+      import('{rt_uri}')
+    ]).then(([appMod, navMod, homeMod, rtMod]) => {{
+      const allCats = appMod.DOCS_REGISTRY.map(g => g.category);
+      const mappedCats = navMod.NAV_SECTIONS.flatMap(s => s.categories);
+      const uniqueMapped = new Set(mappedCats);
+      if (uniqueMapped.size !== mappedCats.length) {{
+        throw new Error('Duplicate category in NAV_SECTIONS');
+      }}
+      for (const cat of allCats) {{
+        if (!uniqueMapped.has(cat)) throw new Error('Orphan category missing from NAV_SECTIONS: ' + cat);
+      }}
+      for (const cat of uniqueMapped) {{
+        if (!allCats.includes(cat)) throw new Error('Unknown category in NAV_SECTIONS: ' + cat);
+      }}
+
+      const allIds = new Set(appMod.DOCS_REGISTRY.flatMap(g => g.items.map(it => it.id)));
+      const homeHtml = homeMod.renderDocsHomepage();
+      if (!homeHtml.includes('home-section-doc-desc') || !homeHtml.includes('home-receipt-card') || !homeHtml.includes('launchpad-tabs')) {{
+        throw new Error('Homepage must render V2 receipt card, interactive launchpad tabs, and 1-sentence section summaries');
+      }}
+      if (/\\b21[0-9]\\b/.test(homeHtml)) {{
+        throw new Error('Homepage must not hardcode total doc inventory counts in copy');
+      }}
+      const docIdMatches = [...homeHtml.matchAll(/data-doc-id="([^"]+)"/g)].map(m => m[1]);
+      if (docIdMatches.length < 20) {{
+        throw new Error('Expected >= 20 valid doc links on homepage, got ' + docIdMatches.length);
+      }}
+      for (const id of docIdMatches) {{
+        if (!allIds.has(id)) throw new Error('Homepage references unknown DOCS_REGISTRY id: ' + id);
+      }}
+
+      const cases = {json.dumps(sample_cases)};
+      const expected = {json.dumps(expected_py)};
+      for (const [rel, body] of cases) {{
+        const jsLevel = rtMod.resolveReaderLevel(rel, {{}});
+        const jsRt = rtMod.computeReadTime(body, rel, {{}});
+        if (jsLevel !== expected[rel].level || jsRt.minutes !== expected[rel].minutes) {{
+          throw new Error('Read-time parity mismatch for ' + rel + ': JS=' + JSON.stringify({{ jsLevel, min: jsRt.minutes }}) + ' PY=' + JSON.stringify(expected[rel]));
+        }}
+      }}
+      console.log('M4_NAV_HOME_RT_OK');
+    }}).catch(err => {{
+      console.error(err);
+      process.exit(1);
+    }});
+    """
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", node_check], capture_output=True, text=True, timeout=15
+    )
+    assert proc.returncode == 0, f"M4 nav/homepage/read-time Node check failed: {proc.stderr}"
+    assert "M4_NAV_HOME_RT_OK" in proc.stdout

@@ -6,6 +6,7 @@ Supports `credence audit-docs --impact` and `credence audit-docs --staleness`.
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -143,6 +144,24 @@ _JUNIOR_ENGINEER_DOCS = frozenset(
     }
 )
 _EXEMPT_DOCS = frozenset({"docs/changelog.md", "docs/roadmap.md"})
+_FORMAL_MATH_DOCS = frozenset({"docs/protocols/scoring.md"})
+_READER_LEVEL_WPM: dict[str, int] = {
+    "domain-expert": 135,
+    "junior-engineer": 195,
+    "senior-engineer": 165,
+    "vibe-coder": 230,
+}
+_ASCII_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_CURRENCY_INNER_RE = re.compile(
+    r"^\d+(?:[.,]\d+)?(?:\s*(?:/[A-Za-z]+|k|M|B|USD|mo|yr|month|year|per|tokens?|spend|cost|audits?))?$",
+    re.IGNORECASE,
+)
+_CURRENCY_TOKEN_RE = re.compile(r"\$\d+(?:[.,]\d+)?(?:/[A-Za-z0-9]+|[kMB])?")
+_LATEX_PLAIN_UNIT_RE = re.compile(
+    r"\$\s*(?:\\le|\\ge|\\approx|<|>|=)?\s*\d[\d.,]*\s*"
+    r"(?:\\text\{(?:MB|GB|KB|ms|s|Hz|USD|min|hr|days?|tokens?|nodes?|%)\}|\\?%|MB|GB|KB|ms)\s*\$",
+    re.IGNORECASE,
+)
 
 _ZOMBIE_BOILERPLATE_MARKERS = (
     "## Diagnostic Verification & Invariant Enforcement",
@@ -221,6 +240,90 @@ def resolve_reader_level(rel_path: str, frontmatter: dict[str, str] | None = Non
     ):
         return "junior-engineer"
     return "senior-engineer"
+
+
+def compute_read_time_minutes(body: str, reader_level: str) -> int:
+    """Compute density-aware read time in minutes (exact parity with modules/read-time.js)."""
+    if reader_level == "exempt":
+        return 0
+
+    base_wpm = _READER_LEVEL_WPM.get(reader_level, 165)
+    lines = (body or "").splitlines()
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    in_math_block = False
+
+    prose_words = 0
+    code_words = 0
+    math_blocks = 0
+    inline_math_count = 0
+    table_rows = 0
+    images = 0
+
+    for raw_line in lines:
+        trimmed = raw_line.strip()
+
+        if not in_fence:
+            fm_match = re.match(r"^(`{3,}|~{3,})", trimmed)
+            if fm_match:
+                in_fence = True
+                fence_char = fm_match.group(1)[0]
+                fence_len = len(fm_match.group(1))
+                continue
+        else:
+            if len(trimmed) >= fence_len and trimmed[0] == fence_char and all(ch == fence_char for ch in trimmed):
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            else:
+                code_words += len(_ASCII_WORD_RE.findall(raw_line))
+            continue
+
+        if in_math_block:
+            if trimmed.endswith("$$"):
+                in_math_block = False
+            continue
+        if trimmed.startswith("$$"):
+            math_blocks += 1
+            if len(trimmed) == 2 or not trimmed.endswith("$$"):
+                in_math_block = True
+            continue
+        if trimmed.startswith("\\[") and trimmed.endswith("\\]") and len(trimmed) > 2:
+            math_blocks += 1
+            continue
+
+        images += len(re.findall(r"!\[[^\]]*\]\([^)]+\)", raw_line))
+        images += len(re.findall(r"<img\b", raw_line, re.IGNORECASE))
+
+        if trimmed.startswith("|") and trimmed.endswith("|"):
+            cells = [c.strip() for c in trimmed[1:-1].split("|")]
+            is_separator = bool(cells) and all(re.fullmatch(r":?-+:?", c) for c in cells)
+            if not is_separator:
+                table_rows += 1
+            continue
+
+        without_code_spans = re.sub(r"`[^`]+`", " ", raw_line)
+        for m in re.finditer(r"\$([^$\n]+?)\$", without_code_spans):
+            inner = m.group(1).strip()
+            if inner and not _CURRENCY_INNER_RE.fullmatch(inner):
+                inline_math_count += 1
+
+        cleaned_prose = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", raw_line)
+        cleaned_prose = re.sub(r"<[^>]+>", " ", cleaned_prose)
+        cleaned_prose = re.sub(r"https?://\S+", " ", cleaned_prose)
+        prose_words += len(_ASCII_WORD_RE.findall(cleaned_prose))
+
+    total_minutes = (
+        prose_words / base_wpm
+        + code_words / 95.0
+        + math_blocks * 0.2
+        + inline_math_count * 0.033
+        + table_rows * 0.05
+        + images * 0.167
+    )
+    return max(1, math.floor(total_minutes + 0.5))
 
 
 def resolve_changed_files(repo_root: Path, base: str = "main") -> list[str]:
@@ -439,26 +542,98 @@ def evaluate_eyeball_advisories(rel_path: str, body: str) -> list[str]:
     if bloated_callout:
         advisories.append("bloated-callout: alert box exceeds 80 words")
 
-    # Paragraphs (>100 words, >=6 backtick spans, or >=3 backticked plain metrics)
+    # Paragraphs & bullet lists (>100 words, dense inline code spans, or whole-doc inline-code confetti)
     paragraphs: list[str] = []
+    bullet_lines: list[str] = []
+    prose_and_list_lines: list[str] = []
     cur_para: list[str] = []
     for line in prose_lines:
         s = line.strip()
-        if not s or s.startswith(("#", "|", ">", "-", "*", "---", "<")) or re.match(r"^\d+\.\s", s):
+        is_bullet = bool(re.match(r"^(?:[-*]|\d+\.)\s+", s))
+        if not s or s.startswith(("#", "|", ">", "---", "<")) or is_bullet:
             if cur_para:
                 paragraphs.append(" ".join(cur_para))
                 cur_para = []
+            if is_bullet:
+                bullet_lines.append(s)
+                prose_and_list_lines.append(s)
         else:
             cur_para.append(s)
+            prose_and_list_lines.append(s)
     if cur_para:
         paragraphs.append(" ".join(cur_para))
 
     if any(len(p.split()) > 100 for p in paragraphs):
         advisories.append("long-paragraph: prose paragraph exceeds 100 words")
-    if any(
-        len(re.findall(r"`[^`]+`", p)) >= 6 or len(_BACKTICK_PLAIN_METRIC_PATTERN.findall(p)) >= 3 for p in paragraphs
-    ):
-        advisories.append("backtick-heavy: paragraph has dense inline code spans or backticked plain metrics")
+
+    if norm != "docs/changelog.md":
+        heavy_para = any(
+            len(re.findall(r"`[^`]+`", p)) >= 6 or len(_BACKTICK_PLAIN_METRIC_PATTERN.findall(p)) >= 3
+            for p in paragraphs
+        )
+        heavy_bullet = any(
+            len(re.findall(r"`[^`]+`", b)) >= 5 or len(_BACKTICK_PLAIN_METRIC_PATTERN.findall(b)) >= 3
+            for b in bullet_lines
+        )
+        joined_prose = "\n".join(prose_and_list_lines)
+        all_code_spans = re.findall(r"`([^`]+)`", joined_prose)
+        total_prose_words = len(_ASCII_WORD_RE.findall(joined_prose))
+        code_span_words = sum(len(_ASCII_WORD_RE.findall(sp)) for sp in all_code_spans)
+        density_pct = (code_span_words / total_prose_words * 100.0) if total_prose_words > 0 else 0.0
+        high_doc_density = total_prose_words >= 120 and len(all_code_spans) >= 15 and density_pct >= 12.0
+
+        if heavy_para or heavy_bullet or high_doc_density:
+            advisories.append(
+                f"backtick-heavy: dense inline code spans ({density_pct:.1f}% prose/list density, {len(all_code_spans)} spans)"
+            )
+
+        # Inline formula clutter & broken $ delimiter checks
+        is_formal_math = norm.startswith(("docs/mathematics/", "docs/mesh-engineering/")) or norm in _FORMAL_MATH_DOCS
+        in_display_math = False
+        inline_math_total = 0
+        latex_unit_hits = 0
+        unmatched_dollar_lines = 0
+
+        for line in prose_lines:
+            s = line.strip()
+            if in_display_math:
+                if s.endswith("$$"):
+                    in_display_math = False
+                continue
+            if s.startswith("$$"):
+                if len(s) == 2 or not s.endswith("$$"):
+                    in_display_math = True
+                continue
+            if s.startswith("\\[") and s.endswith("\\]"):
+                continue
+
+            cleaned = re.sub(r"`[^`]+`", " ", line)
+            cleaned = re.sub(r"\$\$[^$\n]+?\$\$", " ", cleaned)
+            cleaned = cleaned.replace(r"\$", " ")
+
+            latex_unit_hits += len(_LATEX_PLAIN_UNIT_RE.findall(cleaned))
+
+            for m in re.finditer(r"\$([^$\n]+?)\$", cleaned):
+                inner = m.group(1).strip()
+                if inner and not _CURRENCY_INNER_RE.fullmatch(inner):
+                    inline_math_total += 1
+
+            # Check unmatched $ delimiters on prose/list lines after removing valid pairs and currency
+            if not s.startswith(("|", "<")):
+                stripped_valid = re.sub(r"\$[^$\n]+?\$", " ", cleaned)
+                stripped_valid = _CURRENCY_TOKEN_RE.sub(" ", stripped_valid)
+                if "$" in stripped_valid:
+                    unmatched_dollar_lines += 1
+
+        formula_reasons: list[str] = []
+        if not is_formal_math and inline_math_total >= 8:
+            formula_reasons.append(f"{inline_math_total} inline formulas (link to Formula Reference)")
+        if latex_unit_hits > 0:
+            formula_reasons.append(f"{latex_unit_hits} LaTeX-wrapped plain units/percentages")
+        if unmatched_dollar_lines > 0:
+            formula_reasons.append(f"{unmatched_dollar_lines} line(s) with unmatched $ delimiters")
+        if formula_reasons:
+            advisories.append("inline-formula-clutter: " + "; ".join(formula_reasons))
 
     return advisories
 
@@ -492,6 +667,7 @@ def build_staleness_report(docs_root: Path, current_version: str | None = None) 
             else:
                 minor_lag = 0
             reader_level = resolve_reader_level(rel, fm)
+            read_time_minutes = compute_read_time_minutes(body, reader_level)
             warnings = evaluate_eyeball_advisories(rel, body)
             for w in warnings:
                 warning_counts[w.split(":", 1)[0]] += 1
@@ -501,6 +677,7 @@ def build_staleness_report(docs_root: Path, current_version: str | None = None) 
                 {
                     "rel_path": rel,
                     "reader_level": reader_level,
+                    "read_time_minutes": read_time_minutes,
                     "verified_version": ver,
                     "minor_lag": max(minor_lag, 0),
                     "last_verified": fm.get("last_verified", ""),
