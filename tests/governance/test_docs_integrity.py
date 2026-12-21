@@ -2239,8 +2239,6 @@ def test_docs_cli_commands_and_flags_validity(docs_root: Path) -> None:
 
     # Common standalone tools / aliases
     valid_subcommands.update({"tui", "serve", "server", "verify-file", "audit-docs"})
-    # Legacy conceptual subcommands present in pre-v2.22.0 docs (strictly disallowed in v2.22.0+ docs)
-    legacy_pre_v222_subcommands = {"consensus", "ignite", "migrate", "notify", "org", "service", "storage"}
 
     # Always enforce strict --flag parity on these subcommands globally, and on ALL commands
     # inside v2.22.0+ docs and core quickstart/MCP/worker guides.
@@ -2315,10 +2313,7 @@ def test_docs_cli_commands_and_flags_validity(docs_root: Path) -> None:
                     subcmd = match.group(1)
                     if subcmd.startswith("-"):
                         continue
-                    allowed_cmds = (
-                        valid_subcommands if is_v222_doc else (valid_subcommands | legacy_pre_v222_subcommands)
-                    )
-                    if subcmd not in allowed_cmds:
+                    if subcmd not in valid_subcommands:
                         violations.append(f"Unknown CLI subcommand 'credence {subcmd}' in {md_file.name}")
                         continue
                     enforce_flags = is_v222_doc or subcmd in strict_global_subcommands
@@ -3337,4 +3332,22 @@ def test_entropy_formula_constants_parity_with_invariants_doc(docs_root: Path) -
     )
     assert re.search(rf"min_articles\s*=\s*{min_articles}(?!\d)", card_text), (
         f"invariants.md inv-topic-entropy-defense missing anchored min_articles = {min_articles}"
+    )
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_zero_zombie_boilerplate_tails_in_docs(docs_root: Path) -> None:
+    """Narrow regression guard: prevent copy-pasted synthetic boilerplate filler from returning."""
+    zombie_needle = "by structuring verification across these four invariant gates"
+    md_files = sorted(list(docs_root.glob("docs/**/*.md")) + list(docs_root.glob("blog/**/*.md")))
+    offenders: list[str] = []
+    for md_file in md_files:
+        text = md_file.read_text(encoding="utf-8", errors="ignore").lower()
+        if zombie_needle in text:
+            offenders.append(str(md_file.relative_to(docs_root)).replace("\\", "/"))
+
+    assert not offenders, (
+        "Synthetic zombie boilerplate tail detected (remove filler instead of padding length):\n"
+        + "\n".join(f"  - {rel}" for rel in offenders)
     )
