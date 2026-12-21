@@ -199,6 +199,13 @@ def dispatch_command(args: argparse.Namespace) -> None:
             files=args.files,
             check_only=args.check,
             update=args.update,
+            verify=args.verify,
+            verify_changed=args.verify_changed,
+            verify_all=args.verify_all,
+            confirm_full_read=args.confirm_full_read,
+            impact=args.impact,
+            staleness=args.staleness,
+            base_ref=args.base,
             lens=args.lens,
         )
         sys.exit(code)

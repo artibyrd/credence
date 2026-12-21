@@ -170,9 +170,52 @@ def build_parser() -> argparse.ArgumentParser:
 
     # audit-docs
     p_ad = subparsers.add_parser("audit-docs", help="Self-audit documentation and blog articles, minting attestations")
-    p_ad.add_argument("--files", nargs="*", help="Specific markdown files to audit differentially")
-    p_ad.add_argument("--check", action="store_true", help="Fail with exit code 1 if any issues detected (CI mode)")
-    p_ad.add_argument("--update", action="store_true", help="Update verified_version and last_verified frontmatter")
+    p_ad.add_argument("--files", nargs="*", help="Specific markdown files to audit or verify differentially")
+    p_ad.add_argument(
+        "--check",
+        action="store_true",
+        help="Read-only CI parity gate (content SHA-256, Ed25519 signature, semver & anti-stub checks)",
+    )
+    p_ad.add_argument(
+        "--verify",
+        action="store_true",
+        help="Explicitly stamp verified_version/last_verified and merge receipts for --files only",
+    )
+    p_ad.add_argument(
+        "--verify-changed",
+        action="store_true",
+        help="Stamp & re-sign only docs/blogs modified relative to --base or drifted from attestations.json",
+    )
+    p_ad.add_argument(
+        "--verify-all",
+        action="store_true",
+        help="Full-corpus stamp across all docs/ and blog/ (requires --confirm-full-read)",
+    )
+    p_ad.add_argument(
+        "--confirm-full-read",
+        action="store_true",
+        help="Explicit safeguard confirming a genuine Full-Read sweep was completed before --verify-all",
+    )
+    p_ad.add_argument(
+        "--impact",
+        action="store_true",
+        help="List docs/blogs impacted by branch code changes with resolved 4-tier fresh-reader persona",
+    )
+    p_ad.add_argument(
+        "--staleness",
+        action="store_true",
+        help="Report doc/blog version lag, resolved reader_level, and non-blocking Mk.1 Eyeball advisories",
+    )
+    p_ad.add_argument(
+        "--base",
+        default="main",
+        help="Git base ref for --impact and --verify-changed diff discovery (default: main)",
+    )
+    p_ad.add_argument(
+        "--update",
+        action="store_true",
+        help="Deprecated (fails loudly); use --verify --files, --verify-changed, or --verify-all --confirm-full-read",
+    )
     p_ad.add_argument(
         "--lens", default="surface", choices=["surface", "focus", "forensic"], help="Information pyramid lens"
     )

@@ -29,6 +29,7 @@
 
 ## 2. Tier 1: Domain Skills (`credence-agent/skills/`) & Overlays (`.agents/overrides/`)
 - ☁️ `cloudrun-ops`: Cloud Run compute, 3-plane topology, and WIF.
+- 📝 `docs-verification`: Branch-scoped doc/blog impact (`just docs-impact`), 4-tier `fresh-reader` cascades, and selective Full-Read sweeps.
 - 📊 `epistemic-benchmark`: Synthetic fixture benchmarks, Gemini 4/3.8 `thinkingLevel`, and `just check-models`.
 - 🔬 `forensic-audit`: DOM grounding ($G=1.00$), cluster swarms, and topic entropy ($H < 0.30$).
 - 🔍 `invariant-audit`: 7-manifest parity, Ed25519 attestations, The Invariant Bible, and RFC standards.

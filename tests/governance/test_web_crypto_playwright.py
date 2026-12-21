@@ -658,6 +658,7 @@ async def test_credence_badge_widget_fail_closed_and_real_webcrypto(
     await browser_page.route("https://inmaricopa.com/**", _serve_routed_badge_page)
     await browser_page.route("https://miracle-pills.example/**", _serve_routed_badge_page)
     await browser_page.route("https://docs.credence.run/**", _serve_routed_badge_page)
+    await browser_page.route("https://dev.credence.run/**", _serve_routed_badge_page)
 
     await browser_page.goto(valid_report["url"], wait_until="networkidle")
     await browser_page.wait_for_function("() => Boolean(customElements.get('credence-badge'))", timeout=10_000)
@@ -742,6 +743,32 @@ async def test_credence_badge_widget_fail_closed_and_real_webcrypto(
         )
         docs_url_match = await browser_page.evaluate("() => document.getElementById('b-docs').state.isUrlMatch")
         assert docs_url_match is True
+
+        # 7b. Dev preview docs host (dev.credence.run/docs/...) MUST verify cleanly while wrong slug stays OTHER_URL
+        await browser_page.goto(f"https://dev.credence.run/docs/agentic/{doc_slug}", wait_until="networkidle")
+        await browser_page.wait_for_function("() => Boolean(customElements.get('credence-badge'))", timeout=10_000)
+        await browser_page.evaluate(
+            "(rep) => document.getElementById('b-docs').setAttribute('receipt', JSON.stringify(rep))",
+            docs_receipt,
+        )
+        await browser_page.wait_for_function(
+            "() => document.getElementById('b-docs').state.status === 'VERIFIED'",
+            timeout=10_000,
+        )
+
+        await browser_page.goto("https://dev.credence.run/docs/agentic/unrelated-slug", wait_until="networkidle")
+        await browser_page.wait_for_function("() => Boolean(customElements.get('credence-badge'))", timeout=10_000)
+        await browser_page.evaluate(
+            "(rep) => document.getElementById('b-docs').setAttribute('receipt', JSON.stringify(rep))",
+            docs_receipt,
+        )
+        await browser_page.wait_for_function(
+            "() => document.getElementById('b-docs').state.status === 'OTHER_URL'",
+            timeout=10_000,
+        )
+
+        await browser_page.goto(f"https://docs.credence.run/agentic/{doc_slug}", wait_until="networkidle")
+        await browser_page.wait_for_function("() => Boolean(customElements.get('credence-badge'))", timeout=10_000)
 
         tampered_docs = {**docs_receipt, "suspicion_score": 1.0}
         await browser_page.evaluate(
