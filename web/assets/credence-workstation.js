@@ -1,4 +1,4 @@
-export const CREDENCE_VERSION = "v2.34.4";
+export const CREDENCE_VERSION = "v2.34.5";
 /**
  * Credence Workstation Engine & Shared Zero-Build Controller (credence-workstation.js)
  * 

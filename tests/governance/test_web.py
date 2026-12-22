@@ -1401,3 +1401,87 @@ async def test_playwright_b1_deep_links_and_h1_history_fail_closed(
     assert "e3b0c442" not in cur_sha_text
     assert page_errors == [], f"Unexpected pageerrors in history.html: {page_errors}"
     assert console_errors == [], f"Unexpected console.error in history.html: {console_errors}"
+
+
+@pytest.mark.governance
+@pytest.mark.asyncio
+async def test_docs_portal_mobile_overflow_launchpad_scroll_toc_and_back_to_top() -> None:
+    """Shift-left Playwright gate for docs portal UI: 0-scroll launchpad, ToC dedup, Back-to-Top, and 390px zero overflow."""
+    import functools
+
+    docs_dir = Path(__file__).resolve().parents[3] / "credence-docs"
+    if not (docs_dir / "index.html").exists():
+        pytest.skip("Sibling credence-docs repository not present")
+
+    class _QuietDocsHandler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    handler = functools.partial(_QuietDocsHandler, directory=str(docs_dir))
+    with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                page_errors: list[str] = []
+
+                # 1. Desktop (1440x900): Launchpad 0-scroll, ToC number dedup, Back-to-Top scroll/click
+                desk = await browser.new_page(viewport={"width": 1440, "height": 900})
+                desk.on("pageerror", lambda err: page_errors.append(f"desktop: {err}"))
+                await desk.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
+                await desk.wait_for_selector(".home-hero-v2", timeout=10_000)
+
+                for role_id in ("vibe", "dev", "ops", "research"):
+                    await desk.click(f'[data-launchpad-role="{role_id}"]')
+                    metrics = await desk.evaluate(
+                        """(rid) => {
+                            const pre = document.querySelector(`[data-launchpad-panel="${rid}"] .launchpad-code-pre`);
+                            return { scrollW: pre ? pre.scrollWidth : 0, clientW: pre ? pre.clientWidth : 0 };
+                        }""",
+                        role_id,
+                    )
+                    assert metrics["scrollW"] <= metrics["clientW"] + 1, (
+                        f"Launchpad '{role_id}' code block overflowed horizontally: {metrics}"
+                    )
+
+                await desk.goto(
+                    f"http://127.0.0.1:{port}/index.html#docs/walkthroughs/01-auditing-webpages-and-text",
+                    wait_until="domcontentloaded",
+                )
+                await desk.wait_for_selector(".page-outline-link", timeout=10_000)
+                dup_numbers = await desk.evaluate(
+                    """() => Array.from(document.querySelectorAll('.page-outline-link'))
+                        .map(el => el.textContent.trim())
+                        .filter(t => /^\\d+(?:\\.\\d+)*[.):]\\s+/.test(t))"""
+                )
+                assert dup_numbers == [], f"Duplicate leading numbers in ToC: {dup_numbers}"
+
+                await desk.evaluate("() => window.scrollTo(0, 900)")
+                await desk.wait_for_function(
+                    "() => document.getElementById('back-to-top-btn')?.classList.contains('visible')",
+                    timeout=5_000,
+                )
+                await desk.click("#back-to-top-btn")
+                await desk.wait_for_function("() => window.scrollY < 20", timeout=5_000)
+                await desk.close()
+
+                # 2. Mobile (390x844): zero horizontal overflow on Homepage, Playgrounds Hub, and article
+                mob = await browser.new_page(viewport={"width": 390, "height": 844})
+                mob.on("pageerror", lambda err: page_errors.append(f"mobile: {err}"))
+                for route, wait_sel in (
+                    ("index.html", ".home-hero-v2"),
+                    ("index.html#docs/playground", "#playground-category-bar"),
+                    ("index.html#docs/walkthroughs/01-auditing-webpages-and-text", ".doc-metadata-bar"),
+                ):
+                    await mob.goto(f"http://127.0.0.1:{port}/{route}", wait_until="domcontentloaded")
+                    await mob.wait_for_selector(wait_sel, timeout=10_000)
+                    overflow = await mob.evaluate("() => document.documentElement.scrollWidth > window.innerWidth + 2")
+                    assert not overflow, f"Mobile 390px horizontal overflow on {route}"
+                await mob.close()
+                await browser.close()
+
+                assert page_errors == [], f"Unexpected pageerrors on docs portal: {page_errors}"
+        finally:
+            httpd.shutdown()
