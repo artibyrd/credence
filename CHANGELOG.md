@@ -11,6 +11,37 @@ last_verified: 2026-12-20
 
 All notable changes to the **Credence** network and documentation are documented here following [Semantic Versioning](https://semver.org/).
 
+## [2.35.0] - 2026-12-31
+
+### Security
+- **Operator-Gated Mesh Ingestion & Quorum Enforcement (`P0-NEW-1`, `credence/server/api/mesh.py`, `credence/models.py`, `credence/cli/commands/mesh.py`, `credence/server/mcp/mesh_tools.py`)**:
+  - Gated `POST /api/mesh/submit`, `/api/mesh/submit-attestation`, and `/api/mesh/submit-batch` behind `_check_admin_auth(request)` (returning `401` with guidance to use `/api/queue/claim` -> `/api/queue/submit` for volunteer nodes), enforced `validate_violation_safety`, score/classification consistency, `audited_at` skew bounds (`+5 min` / `-365 d`), canonical `evaluation_method` allowlisting, and `MAX_MESH_BATCH_SIZE = 50` without headerless `_MockRequest`.
+  - Added `MESH_UNVERIFIED_CONTRIBUTOR_METHOD` to `NON_AUTHORITATIVE_AUDIT_METHODS`, updated CLI/MCP mesh tools to forward `CREDENCE_ADMIN_API_KEY`, and removed the hardcoded `"inmaricopa"` default feed fallback from `cli/commands/mesh.py`.
+- **Fail-Closed Cloud Scheduler OIDC Auth on `/cron/boredom` (`P0-NEW-2`, `credence/server/middleware/security.py`, `credence/server/app.py`, `credence/server/api/system.py`)**:
+  - Added `verify_google_oidc_jwt` (RS256 against Google JWKS with TTL cache, cooldown guard, `iss`/`email_verified`/`email`/`exp`/`iat` checks, and multi-audience `[,|\s]+` allowlist) and `_check_cron_or_admin_auth(request)`.
+  - Restricted `/cron/boredom` to `POST`/`OPTIONS` only and enforced fail-closed auth at handler entry.
+- **REST Route & Database Hardening (`P1-3`, `credence/server/app.py`, `credence/server/api/{database,feeds,audits,domains}.py`)**:
+  - Gated `/api/db/export-pack` behind `_check_admin_auth(request)` and `POST`/`OPTIONS` only; enforced `.resolve().is_relative_to(CREDENCE_BACKUP_DIR.resolve())` containment on `/api/db/restore` (`400` on traversal).
+  - Removed `GET` from state-mutating routes (`/api/cost/budget`, `/api/audit`, `/api/germinate`, `/api/roots/expand`, `/api/boredom/cycle`, `/api/feeds/sentinel`), guarded malformed `int()`/`CostProfile(...)` query params to return `400`, made `GET /api/domain/reputation/{domain}` strictly read-only, and gated `POST /api/domain/appeal/{domain}` behind operator auth with real `AuditJob` enqueuing.
+- **Fail-Closed Publisher SVG Badges (`P0-NEW-3`, `credence/server/api/analytics.py`)**:
+  - Normalized domain lookups via exact publisher SQLite analytics and failed closed to a grey `UNAUDITED` SVG badge whenever zero public audits exist, eliminating the legacy `85% CLEAN` fallback on unaudited and low-DCI domains.
+- **Admin Cockpit Extraction & Docs Defense-in-Depth (`P1-1`, `P1-6`, `credence/web/admin.credence.run/index.html`, `credence/web/assets/pages/admin-init.js`, `credence-docs/modules/{formatters,doc-loader}.js`)**:
+  - Extracted inline script from `admin.credence.run/index.html` into zero-`innerHTML` `web/assets/pages/admin-init.js` (484 LOC), removed hardcoded `InMaricopa.com` and stale `Gemini 3.7` labels, wired dynamic daemon/node/cache telemetry, enforced `if (!res.ok)` error handling, and switched export-pack to `POST`.
+  - Wrapped restored inline HTML tags with `sanitizeHtml(...)` in `credence-docs/modules/formatters.js` and applied `CSS.escape(...)` to anchor selectors in `credence-docs/modules/doc-loader.js`.
+
+### Performance
+- **Bounded Production SQL Queries & Non-Blocking Viewer Hydration (`P0-NEW-4`, `credence/models.py`, `credence/db.py`, `credence/server/api/audits.py`, `credence/mesh/{merit,topology,stats}.py`, `credence/web/assets/pages/{viewer-catalog,viewer-init}.js`)**:
+  - Added `index=True` and idempotent `CREATE INDEX IF NOT EXISTS` in `init_db()` for `feeditem(discovered_at)`, `feeditem(processing_status)`, and `audit(evaluation_method)`.
+  - Replaced unbounded full-table ORM scans with SQL `ROW_NUMBER()` deduplicated `LIMIT`, `COUNT(*)`, `CASE`, and `GROUP BY` aggregations across `audits.py`, `merit.py`, `topology.py`, and `stats.py`.
+  - Updated `viewer.html` to hydrate immediately from `./reports.json` while refreshing `/api/reports?limit=50` asynchronously under a 2.5 s `AbortController` timeout.
+
+### Fixed
+- **Honest Telemetry & Working Autonomous Feed Eviction (`P1-2`, `P1-4`, `credence/subjects/weather.py`, `credence/server/api/system.py`, `credence/mesh/merit.py`, `credence/feeds/sifter.py`)**:
+  - Removed fabricated `"Science & Health"` (`weather_score - 5.0`) weather rows, hardcoded `145.0 ms` / `413.8 evals/min` stats, hardcoded `connected_peers_count` floors, and synthetic `00..00` leaderboard fallbacks.
+  - Hydrated real `AuditReport` inputs inside `feeds/sifter.py:run_sifting_cycle` so feeds scoring below $F_j = 0.40$ actually evict to quarantine.
+- **Follow-Up N3 Edge Origin Secret & Cron OIDC Infra Wiring (`P1-5`, `credence/terraform/{secret_manager,cloud_run}.tf`, `credence/.github/workflows/{deploy-backend,deploy-dev}.yml`)**:
+  - Declared `credence-edge-origin-secret` in Terraform with `secretAccessor` IAM and wired conditional Cloud Run mounting plus pipe-delimited `CREDENCE_CRON_AUDIENCE` and `CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL` in Dev and Prod workflows.
+
 ## [2.33.1] - 2026-12-20
 
 ### Fixed
