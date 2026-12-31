@@ -1266,6 +1266,411 @@ async def test_playwright_report_and_viewer_real_catalog_and_xss_defense(
 @pytest.mark.governance
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_playwright_viewer_nonblocking_hydration_under_stalled_api(
+    offline_browser_page: Page,
+    local_web_server: str,
+    web_dir: Path,
+) -> None:
+    """P0-NEW-4: viewer.html?q=<signed_sha> renders and verifies Ed25519 in <2s even when /api/reports?limit=50 stalls 10s."""
+    import asyncio
+    import time
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    offline_browser_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+    offline_browser_page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    real_reports = json.loads((web_dir / "credence.report" / "reports.json").read_text(encoding="utf-8"))["reports"]
+    signed_sample = next(
+        (r for r in real_reports if r.get("node_signature") and r.get("node_pubkey") and r.get("signable_payload")),
+        None,
+    )
+    assert signed_sample is not None, "reports.json must include at least one signed report"
+    signed_sha = str(signed_sample["content_sha256"])
+
+    release_stalled = asyncio.Event()
+
+    async def _stalled_reports_api(route):
+        url = route.request.url
+        if "/api/reports?" in url or url.endswith("/api/reports"):
+            try:
+                await asyncio.wait_for(release_stalled.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await route.abort()
+            except Exception:
+                pass
+            return
+        if "/api/reports/" in url and "nonstatic-fast-sha" in url:
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "id": "https://fast-fallback.example/article",
+                        "url": "https://fast-fallback.example/article",
+                        "title": "Direct Fast Fallback Report",
+                        "content_sha256": "sha256:nonstatic-fast-sha",
+                        "simhash_64": "0x1234",
+                        "suspicion_score": 8.0,
+                        "classification": "CLEAN",
+                        "audited_at": "2026-12-31T00:00:00Z",
+                        "violations": [],
+                    }
+                ),
+            )
+            return
+        await route.fulfill(status=200, content_type="application/json", body="{}")
+
+    await offline_browser_page.route("**/api/**", _stalled_reports_api)
+
+    try:
+        # 1. Static-catalog signed report must render & pass Ed25519 WebCrypto verification in <2s despite 10s API stall
+        t0 = time.monotonic()
+        await offline_browser_page.goto(
+            f"{local_web_server}/credence.report/viewer.html?q={signed_sha}",
+            wait_until="domcontentloaded",
+        )
+        await offline_browser_page.wait_for_function(
+            "() => (document.getElementById('signature-status')?.textContent || '').includes('ED25519 VERIFIED (RFC 8785)')",
+            timeout=2_500,
+        )
+        elapsed_static = time.monotonic() - t0
+        assert elapsed_static < 2.0, (
+            f"P0-NEW-4 regression: viewer.html took {elapsed_static:.2f}s (expected <2.0s) under stalled /api/reports"
+        )
+        rendered_title = await offline_browser_page.inner_text("#page-title")
+        assert str(signed_sample["title"])[:24] in rendered_title
+
+        # 2. Non-static report must fast-fallback to /api/reports/{id} in <2s without waiting 10s for /api/reports?limit=50
+        t1 = time.monotonic()
+        await offline_browser_page.goto(
+            f"{local_web_server}/credence.report/viewer.html?q=sha256:nonstatic-fast-sha",
+            wait_until="domcontentloaded",
+        )
+        await offline_browser_page.wait_for_function(
+            "() => (document.getElementById('page-title')?.textContent || '').includes('Direct Fast Fallback Report')",
+            timeout=2_500,
+        )
+        elapsed_fallback = time.monotonic() - t1
+        assert elapsed_fallback < 2.0, (
+            f"P0-NEW-4 regression: non-static fast fallback took {elapsed_fallback:.2f}s (expected <2.0s)"
+        )
+
+        assert page_errors == [], f"Unexpected pageerrors during non-blocking hydration: {page_errors}"
+        assert console_errors == [], f"Unexpected console.error during non-blocking hydration: {console_errors}"
+    finally:
+        release_stalled.set()
+        await asyncio.sleep(0.05)
+        await offline_browser_page.unroute("**/api/**", _stalled_reports_api)
+
+
+@pytest.mark.governance
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_playwright_admin_cockpit_hardening_and_error_handling(
+    offline_browser_page: Page,
+    local_web_server: str,
+) -> None:
+    """P1-1: User-driven Playwright verification of admin.credence.run telemetry bindings, error toasts, POST export, and XSS safety."""
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    offline_browser_page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+    offline_browser_page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    api_state = {
+        "offline_telemetry": False,
+        "budget_status": 401,
+        "rescore_status": 500,
+        "brake_status": 500,
+        "export_status": 401,
+        "export_methods": [],
+    }
+    test_pubkey = "a1b2c3d4" * 8
+
+    async def _mock_admin_api(route):
+        req = route.request
+        url = req.url
+        if "/api/auth/verify" in url:
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"authenticated": True, "role": "SOVEREIGN_OPERATOR", "identity": "ops-test"}),
+            )
+            return
+        if "/api/feeds/sentinels" in url:
+            if api_state["offline_telemetry"]:
+                await route.fulfill(status=503, content_type="application/json", body='{"error":"offline"}')
+                return
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "sentinels": [
+                            {
+                                "domain": 'xss.example <img src=x onerror="window.__xss=1">',
+                                "feed_url": 'https://xss.example/rss?q="><img src=x onerror="window.__xss=2">',
+                                "interval_seconds": 300,
+                                "quarantine_status": 'CLEAN<img src=x onerror="window.__xss=3">',
+                                "reputation_score": 88.5,
+                            }
+                        ],
+                        "count": 1,
+                    }
+                ),
+            )
+            return
+        if "/api/mesh/status" in url:
+            if api_state["offline_telemetry"]:
+                await route.fulfill(status=503, content_type="application/json", body='{"error":"offline"}')
+                return
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"status": "online", "node_pubkey": test_pubkey, "connected_peers_count": 2}),
+            )
+            return
+        if "/api/node/stats" in url:
+            if api_state["offline_telemetry"]:
+                await route.fulfill(status=503, content_type="application/json", body='{"error":"offline"}')
+                return
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "article_processing": {"total_audits": 42, "total_snapshots": 42},
+                        "storage_gravity": {
+                            "database_size_mb": 3.75,
+                            "storage_engine": "SQLITE (WAL) + Gzip Level 9",
+                            "retained_backups_count": 4,
+                        },
+                    }
+                ),
+            )
+            return
+        if "/api/sifter/status" in url:
+            if api_state["offline_telemetry"]:
+                await route.fulfill(status=503, content_type="application/json", body='{"error":"offline"}')
+                return
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "status": "online",
+                        "active_feed_subscriptions": 7,
+                        "active_sentinel_sources": 1,
+                        "pending_feed_items": 3,
+                    }
+                ),
+            )
+            return
+        if "/api/boredom/status" in url:
+            if api_state["offline_telemetry"]:
+                await route.fulfill(status=503, content_type="application/json", body='{"error":"offline"}')
+                return
+            await route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "status": "opportunistic_ready",
+                        "queue": {"pending_items": 3, "active_roots_count": 5},
+                        "token_headroom": {"daily_pct": 82.0, "circuit_breaker_tripped": False},
+                        "boredom_trigger_eligible": True,
+                    }
+                ),
+            )
+            return
+        if "/api/cost/budget" in url:
+            st = api_state["budget_status"]
+            await route.fulfill(
+                status=st,
+                content_type="application/json",
+                body=json.dumps({"error": f"Budget rejected ({st})"} if st >= 400 else {"status": "success"}),
+            )
+            return
+        if "/api/admin/node-role" in url:
+            await route.fulfill(status=200, content_type="application/json", body='{"status":"ok"}')
+            return
+        if "/api/admin/rescore" in url:
+            st = api_state["rescore_status"]
+            await route.fulfill(
+                status=st,
+                content_type="application/json",
+                body=json.dumps({"error": f"Rescore failed ({st})"} if st >= 400 else {"rescored_count": 2}),
+            )
+            return
+        if "/api/cost/emergency-stop" in url:
+            st = api_state["brake_status"]
+            await route.fulfill(
+                status=st,
+                content_type="application/json",
+                body=json.dumps({"error": f"Brake failed ({st})"} if st >= 400 else {"status": "tripped"}),
+            )
+            return
+        if "/api/db/export-pack" in url:
+            api_state["export_methods"].append(req.method)
+            st = api_state["export_status"]
+            await route.fulfill(
+                status=st,
+                content_type="application/json",
+                body=json.dumps(
+                    {"error": f"Export unauthorized ({st})"}
+                    if st >= 400
+                    else {"total_attestations": 1, "attestations": []}
+                ),
+            )
+            return
+        await route.fulfill(status=200, content_type="application/json", body="{}")
+
+    await offline_browser_page.route("**/api/**", _mock_admin_api)
+
+    async def _accept_dialog(dialog):
+        await dialog.accept()
+
+    offline_browser_page.on("dialog", _accept_dialog)
+
+    try:
+        # 1. Locked view: XSS-safe sentinel rendering + zero hardcoded tenant / stale model strings
+        await offline_browser_page.goto(f"{local_web_server}/admin.credence.run/index.html", wait_until="networkidle")
+        await offline_browser_page.wait_for_function(
+            "() => (document.getElementById('locked-sentinels-tbody')?.textContent || '').includes('xss.example')",
+            timeout=10_000,
+        )
+        assert await offline_browser_page.locator("#locked-sentinels-tbody img").count() == 0
+        assert await offline_browser_page.evaluate("() => window.__xss === undefined")
+        full_html = await offline_browser_page.content()
+        assert "InMaricopa.com" not in full_html
+        assert "Gemini 3.7" not in full_html
+
+        # 2. Authenticate via real user click & form submission
+        await offline_browser_page.get_by_role("button", name="Authenticate with Operator Key").click()
+        await offline_browser_page.fill("#operator-key-input", "test-operator-key")
+        await offline_browser_page.get_by_role("button", name="Verify & Unlock").click()
+        await offline_browser_page.wait_for_selector("#admin-unlocked-view", state="visible", timeout=10_000)
+
+        # 3. Verify updated model dropdown contains Gemini 3.8 Flash / COST_PROFILES labels and zero Gemini 3.7
+        profile_options_text = await offline_browser_page.inner_text("#adm-profile-select")
+        assert "Gemini 3.7" not in profile_options_text
+        assert "Gemini 3.8 Flash" in profile_options_text or "Gemini 4" in profile_options_text
+
+        # 4. Real error toasts on HTTP 401 & 500 for Save Limits, Rescore, and Emergency Stop (never false-success)
+        api_state["budget_status"] = 401
+        await offline_browser_page.get_by_role("button", name="Save Limits & Role").click()
+        await offline_browser_page.wait_for_function(
+            "() => (document.getElementById('ws-toast')?.textContent || '').includes('401') || (document.getElementById('ws-toast')?.textContent || '').toLowerCase().includes('failed')",
+            timeout=5_000,
+        )
+        toast_401 = await offline_browser_page.inner_text("#ws-toast")
+        assert "saved successfully" not in toast_401.lower()
+        # Close auth modal if 401 interceptor opened it
+        close_btn = offline_browser_page.locator("#operator-modal-backdrop.active button:has-text('Cancel')")
+        if await close_btn.count() > 0:
+            await close_btn.first.click()
+
+        api_state["budget_status"] = 500
+        await offline_browser_page.get_by_role("button", name="Save Limits & Role").click()
+        await offline_browser_page.wait_for_function(
+            "() => (document.getElementById('ws-toast')?.textContent || '').includes('500') || (document.getElementById('ws-toast')?.textContent || '').toLowerCase().includes('failed')",
+            timeout=5_000,
+        )
+        toast_500 = await offline_browser_page.inner_text("#ws-toast")
+        assert "saved successfully" not in toast_500.lower()
+
+        api_state["rescore_status"] = 500
+        await offline_browser_page.get_by_role("button", name="Re-Score Low-Confidence Audits").click()
+        await offline_browser_page.wait_for_function(
+            "() => (document.getElementById('ws-toast')?.textContent || '').toLowerCase().includes('failed') || (document.getElementById('ws-toast')?.textContent || '').includes('500')",
+            timeout=5_000,
+        )
+        toast_rescore = await offline_browser_page.inner_text("#ws-toast")
+        assert "successfully re-scored" not in toast_rescore.lower()
+        assert "no pending heuristic audits" not in toast_rescore.lower()
+
+        api_state["brake_status"] = 500
+        await offline_browser_page.get_by_role("button", name="Emergency Stop").click()
+        await offline_browser_page.wait_for_function(
+            "() => (document.getElementById('ws-toast')?.textContent || '').toLowerCase().includes('failed') || (document.getElementById('ws-toast')?.textContent || '').includes('500')",
+            timeout=5_000,
+        )
+        toast_brake = await offline_browser_page.inner_text("#ws-toast")
+        assert "emergency stop activated" not in toast_brake.lower()
+
+        # 5. Dynamic Cache State & Node Identity bindings via real tab clicks
+        await offline_browser_page.locator('.deck-nav-item[data-tab="seeds"]').click()
+        await offline_browser_page.wait_for_function(
+            "() => (document.getElementById('germination-cache-status')?.textContent || '').includes('42 Root Snapshots')",
+            timeout=5_000,
+        )
+        cache_text = await offline_browser_page.inner_text("#germination-cache-status")
+        assert "42 Root Snapshots" in cache_text
+        assert "3.75 MB" in cache_text
+
+        await offline_browser_page.locator('.deck-nav-item[data-tab="custody"]').click()
+        await offline_browser_page.wait_for_function(
+            "(pk) => (document.getElementById('node-pubkey-display')?.textContent || '').trim() === pk",
+            arg=test_pubkey,
+            timeout=5_000,
+        )
+
+        # 6. Dynamic Ingestion Daemons hydration (online)
+        await offline_browser_page.locator('.deck-nav-item[data-tab="daemons"]').click()
+        daemons_text = await offline_browser_page.inner_text("#tab-daemons")
+        assert "InMaricopa.com" not in daemons_text
+        assert "ONLINE" in daemons_text
+        assert "1 Active Sentinel" in daemons_text
+
+        # 7. Export Attestation Pack must use POST /api/db/export-pack and show error on 401
+        await offline_browser_page.locator('.deck-nav-item[data-tab="backup"]').click()
+        api_state["export_status"] = 401
+        await offline_browser_page.get_by_role("button", name="Export Attestation Pack").click()
+        await offline_browser_page.wait_for_function(
+            "() => (document.getElementById('ws-toast')?.textContent || '').toLowerCase().includes('failed')",
+            timeout=5_000,
+        )
+        assert api_state["export_methods"] == ["POST"], (
+            f"Expected POST /api/db/export-pack, got {api_state['export_methods']}"
+        )
+
+        # 8. Offline daemon states must honestly render Unavailable & 0 Active Sentinels
+        api_state["offline_telemetry"] = True
+        await offline_browser_page.goto(f"{local_web_server}/admin.credence.run/index.html", wait_until="networkidle")
+        await offline_browser_page.wait_for_selector("#admin-unlocked-view", state="visible", timeout=10_000)
+        await offline_browser_page.locator('.deck-nav-item[data-tab="daemons"]').click()
+        await offline_browser_page.wait_for_function(
+            "() => (document.getElementById('daemon-sifter-status')?.textContent || '').trim() === 'Unavailable'",
+            timeout=5_000,
+        )
+        offline_daemons_text = await offline_browser_page.inner_text("#tab-daemons")
+        assert (await offline_browser_page.inner_text("#daemon-sifter-status")).strip() == "Unavailable"
+        assert (await offline_browser_page.inner_text("#daemon-roots-status")).strip() == "Unavailable"
+        assert (await offline_browser_page.inner_text("#daemon-boredom-status")).strip() == "Unavailable"
+        assert (await offline_browser_page.inner_text("#daemon-sentinel-status")).strip() == "0 Active Sentinels"
+        assert "ACTIVE (300s)" not in offline_daemons_text
+
+        assert page_errors == [], f"Unexpected pageerrors in admin.credence.run: {page_errors}"
+        unexpected_console_errors = [
+            err
+            for err in console_errors
+            if not re.match(
+                r"^Failed to load resource: the server responded with a status of (401|500|503)\b",
+                err,
+            )
+        ]
+        assert unexpected_console_errors == [], (
+            f"Unexpected console.error in admin.credence.run: {unexpected_console_errors}"
+        )
+    finally:
+        await offline_browser_page.unroute("**/api/**", _mock_admin_api)
+
+
+@pytest.mark.governance
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_playwright_b1_deep_links_and_h1_history_fail_closed(
     offline_browser_page: Page,
     local_web_server: str,

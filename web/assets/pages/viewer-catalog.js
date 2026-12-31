@@ -77,29 +77,57 @@ function mergeCorpusList(corpusMap, list) {
   });
 }
 
-export async function fetchDynamicCorpus() {
+function mergeIntoDynamicCorpus(list) {
+  if (!Array.isArray(list) || list.length === 0) return dynamicCorpus;
   const corpusMap = new Map();
+  mergeCorpusList(corpusMap, dynamicCorpus);
+  mergeCorpusList(corpusMap, list);
+  dynamicCorpus = Array.from(corpusMap.values());
+  return dynamicCorpus;
+}
 
+export async function fetchStaticCorpus() {
   try {
     const resStatic = await fetch('./reports.json');
     if (resStatic.ok) {
       const dataStatic = await resStatic.json();
       const list = Array.isArray(dataStatic) ? dataStatic : dataStatic.reports || [];
-      mergeCorpusList(corpusMap, list);
+      mergeIntoDynamicCorpus(list);
     }
   } catch (_) {}
+  return dynamicCorpus;
+}
 
+export async function fetchLiveCorpus(timeoutMs = 2500) {
   const apiBase = getApiBaseUrl();
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timerId =
+    controller && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+
   try {
-    const res = await fetch(`${apiBase}/api/reports?limit=50`);
+    const res = await fetch(
+      `${apiBase}/api/reports?limit=50`,
+      controller ? { signal: controller.signal } : undefined,
+    );
     if (res.ok) {
       const data = await res.json();
       const liveList = Array.isArray(data) ? data : data.reports || [];
-      mergeCorpusList(corpusMap, liveList);
+      mergeIntoDynamicCorpus(liveList);
     }
-  } catch (_) {}
+  } catch (_) {
+    // Ignore timeouts (AbortError) or offline API errors; static corpus remains active.
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+  }
 
-  dynamicCorpus = Array.from(corpusMap.values());
+  return dynamicCorpus;
+}
+
+export async function fetchDynamicCorpus(timeoutMs = 2500) {
+  await fetchStaticCorpus();
+  await fetchLiveCorpus(timeoutMs);
   return dynamicCorpus;
 }
 
