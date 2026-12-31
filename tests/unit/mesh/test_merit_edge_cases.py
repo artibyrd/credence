@@ -61,16 +61,18 @@ async def test_solitary_genesis_node_defaults(db_session: AsyncSession) -> None:
 
 @pytest.mark.asyncio
 async def test_empty_database_merit_fallback(db_session: AsyncSession) -> None:
-    """Verify empty database returns a default fallback card with rank 1."""
+    """Verify empty database returns honest zero unmeasured defaults on merit card and empty leaderboard."""
     card = await get_local_node_merit(db_session, local_pubkey="non_existent_key")
     assert card.node_alias.startswith("local-node")
     assert card.tier == "SPROUT"
-    assert card.quality_score > 0.0
+    assert card.quality_score == 0.0
+    assert card.uptime_ratio == 0.0
+    assert card.grounding_ratio == 0.0
+    assert card.concordance_factor == 0.0
     assert card.traffic_class == "STANDARD"
 
     leaderboard = await get_leaderboard(db_session, category="quality")
-    assert len(leaderboard) == 1
-    assert leaderboard[0].rank == 1
+    assert leaderboard == []
 
 
 @pytest.mark.asyncio

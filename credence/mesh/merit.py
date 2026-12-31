@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlmodel import select
+from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from credence.identity import canonical_json_bytes, load_or_create_node_identity
@@ -157,35 +157,16 @@ async def get_leaderboard(
     current_time = now or datetime.now(timezone.utc)
     stmt = select(PeerMetric)
     peers = list((await session.exec(stmt)).all())
+    if not peers:
+        return []
 
     stmt_d = select(DomainMetric)
     domain_records = list((await session.exec(stmt_d)).all())
 
-    stmt_feed = select(FeedItem)
-    feed_count = len(list((await session.exec(stmt_feed)).all()))
+    stmt_feed = select(func.count(col(FeedItem.id)))
+    feed_count = int((await session.exec(stmt_feed)).one() or 0)
 
     entries: List[LeaderboardEntry] = []
-    if not peers:
-        return [
-            LeaderboardEntry(
-                rank=1,
-                node_pubkey="00" * 32,
-                node_alias="local-node",
-                team_tag="independent",
-                tier=EpistemicTier.SPROUT.value,
-                score=0.50,
-                grounding_ratio=1.0,
-                quality_score=0.50,
-                uptime_ratio=1.0,
-                longevity_days=0.0,
-                tokens_seeded=0,
-                usd_saved_estimate=0.0,
-                evaluations_count=0,
-                badges_count=0,
-                traffic_class="STANDARD",
-                is_seed_candidate=False,
-            )
-        ]
 
     for p in peers:
         p_doms = [d for d in domain_records if d.node_pubkey == p.node_pubkey]
@@ -267,8 +248,8 @@ async def get_local_node_merit(
     stmt_d = select(DomainMetric).where(DomainMetric.node_pubkey == local_pubkey)
     dom_records = list((await session.exec(stmt_d)).all())
 
-    stmt_feed = select(FeedItem)
-    feed_count = len(list((await session.exec(stmt_feed)).all()))
+    stmt_feed = select(func.count(col(FeedItem.id)))
+    feed_count = int((await session.exec(stmt_feed)).one() or 0)
 
     leaderboard = await get_leaderboard(session, category="quality", limit=1000, now=current_time)
     rank_overall = 1
@@ -284,18 +265,18 @@ async def get_local_node_merit(
             node_alias="local-node",
             team_tag=None,
             tier=EpistemicTier.SPROUT.value,
-            quality_score=0.85,
-            uptime_ratio=1.0,
-            grounding_ratio=1.0,
-            concordance_factor=0.85,
+            quality_score=0.0,
+            uptime_ratio=0.0,
+            grounding_ratio=0.0,
+            concordance_factor=0.0,
             longevity_days=0.0,
             traffic_class="STANDARD",
             tokens_seeded=0,
             usd_saved_estimate=0.0,
             attestations_seeded=0,
             galileo_discoveries=0,
-            rank_overall=1,
-            total_nodes=max(1, len(leaderboard)),
+            rank_overall=0,
+            total_nodes=len(leaderboard),
             is_seed_candidate=False,
             unlocked_badges=badges,
             next_tier=EpistemicTier.SIFTER.value,

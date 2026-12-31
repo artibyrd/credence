@@ -7,6 +7,7 @@ Architecture: Decoupled Weather & Forensic Profiling Engine (<480 LOC).
 from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
+from sqlalchemy import case
 from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -45,34 +46,105 @@ def determine_trust_band(dci_score: float) -> str:
     return "DECEPTIVE"
 
 
+def _weather_condition_label(score: float) -> str:
+    """Map a [0, 100] epistemic weather health score to a condition label."""
+    if score >= 80.0:
+        return "CLEAR_SKIES"
+    if score >= 60.0:
+        return "PARTLY_CLOUDY"
+    return "STORMY"
+
+
 async def get_global_epistemic_weather(
     session: AsyncSession,
 ) -> EpistemicWeatherReport:
-    """Compute ecosystem-wide macro epistemic weather conditions across news categories."""
-    stmt_audits = select(func.count(col(Audit.id)), func.avg(col(Audit.suspicion_score))).where(public_audit_clause())
-    res = (await session.exec(stmt_audits)).first()
-    total_audits = res[0] if res and res[0] else 0
-    avg_susp = float(res[1]) if res and res[1] is not None else 25.0
+    """Compute ecosystem-wide macro epistemic weather strictly from observed public audits and subjects."""
+    from credence.subjects.registry import get_subject_registry
 
+    clean_case = case((col(Audit.suspicion_score) <= 20.0, 1), else_=0)
+    stmt_audits = select(
+        func.count(col(Audit.id)),
+        func.avg(col(Audit.suspicion_score)),
+        func.coalesce(func.sum(clean_case), 0),
+    ).where(public_audit_clause())
+    res = (await session.exec(stmt_audits)).one()
+    total_audits = int(res[0] or 0)
+
+    if total_audits <= 0:
+        return EpistemicWeatherReport(
+            global_weather_score=0.0,
+            weather_condition="UNMEASURED",
+            total_web_audits=0,
+            categories=[
+                CategoryWeather(
+                    category_name="All Audited Web",
+                    health_score=0.0,
+                    status_label="UNMEASURED",
+                    total_audited=0,
+                    clean_percentage=0.0,
+                )
+            ],
+            generated_at=utc_now().isoformat(),
+        )
+
+    avg_susp = float(res[1] or 0.0)
+    total_clean = int(res[2] or 0)
     weather_score = round(max(0.0, min(100.0, 100.0 - avg_susp)), 1)
-    condition = "CLEAR_SKIES" if weather_score >= 80 else ("PARTLY_CLOUDY" if weather_score >= 60 else "STORMY")
+    condition = _weather_condition_label(weather_score)
+    overall_clean_pct = round((total_clean / total_audits) * 100.0, 1)
 
-    categories = [
-        CategoryWeather(
-            category_name="Journalism & News",
-            health_score=weather_score,
-            status_label=condition,
-            total_audited=total_audits,
-            clean_percentage=round(weather_score, 1),
-        ),
-        CategoryWeather(
-            category_name="Science & Health",
-            health_score=max(0.0, weather_score - 5.0),
-            status_label="MODERATE",
-            total_audited=total_audits,
-            clean_percentage=max(0.0, weather_score - 5.0),
-        ),
-    ]
+    stmt_cats = (
+        select(
+            col(FeedItem.subject_id),
+            func.count(col(Audit.id)),
+            func.avg(col(Audit.suspicion_score)),
+            func.coalesce(func.sum(clean_case), 0),
+        )
+        .select_from(Audit)
+        .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+        .join(FeedItem, col(FeedItem.item_url) == col(Snapshot.url), isouter=True)
+        .where(public_audit_clause())
+        .group_by(col(FeedItem.subject_id))
+    )
+    cat_rows = list((await session.exec(stmt_cats)).all())
+    has_named_subject = any(bool((row[0] or "").strip()) for row in cat_rows)
+
+    categories: List[CategoryWeather] = []
+    if not has_named_subject:
+        categories.append(
+            CategoryWeather(
+                category_name="All Audited Web",
+                health_score=weather_score,
+                status_label=condition,
+                total_audited=total_audits,
+                clean_percentage=overall_clean_pct,
+            )
+        )
+    else:
+        subj_reg = get_subject_registry()
+        for raw_subj, cnt_val, avg_val, cln_val in cat_rows:
+            cnt = int(cnt_val or 0)
+            if cnt <= 0:
+                continue
+            subj_str = (raw_subj or "").strip()
+            if subj_str:
+                subj_obj = subj_reg.get_subject(subj_str)
+                cat_name = subj_obj.title if (subj_obj and subj_obj.title) else subj_str
+            else:
+                cat_name = "Uncategorized Web"
+            cat_avg = float(avg_val or 0.0)
+            cat_health = round(max(0.0, min(100.0, 100.0 - cat_avg)), 1)
+            cat_clean_pct = round((int(cln_val or 0) / cnt) * 100.0, 1)
+            categories.append(
+                CategoryWeather(
+                    category_name=cat_name,
+                    health_score=cat_health,
+                    status_label=_weather_condition_label(cat_health),
+                    total_audited=cnt,
+                    clean_percentage=cat_clean_pct,
+                )
+            )
+        categories.sort(key=lambda c: (-c.total_audited, c.category_name))
 
     return EpistemicWeatherReport(
         global_weather_score=weather_score,
@@ -116,13 +188,25 @@ async def get_community_bounties(
 
 def generate_publisher_svg_badge(
     domain: str,
-    dci_score: float,
+    dci_score: Optional[float] = None,
     status: str = "VERIFIED CLEAN",
     style: str = "pill",
     theme: str = "dark",
+    is_unlocked: Optional[bool] = None,
 ) -> str:
-    """Generate an embeddable SVG trust badge for reputable newsrooms with Cyber Dark styling."""
+    """Generate an embeddable SVG trust badge for newsrooms with Cyber Dark styling (fail-closed on UNAUDITED)."""
     from credence.mesh.badges import generate_svg_badge
+
+    if dci_score is None or status.strip().upper() == "UNAUDITED":
+        return generate_svg_badge(
+            badge_id="publisher_unaudited",
+            node_alias=domain,
+            score_or_val="UNAUDITED",
+            style=style,
+            theme=theme,
+            custom_title=f"Credence • {domain}",
+            is_unlocked=False,
+        )
 
     pct_str = f"{dci_score:.1f}%" if dci_score != int(dci_score) else f"{int(dci_score)}%"
     band_key = "pristine" if dci_score >= 85.0 else ("moderate" if dci_score >= 50.0 else "deceptive")
@@ -133,6 +217,7 @@ def generate_publisher_svg_badge(
         style=style,
         theme=theme,
         custom_title=f"Credence • {domain}",
+        is_unlocked=is_unlocked,
     )
 
 
@@ -141,18 +226,15 @@ async def get_publisher_analytics(
     domain: str,
 ) -> Optional[PublisherAnalyticsProfile]:
     """Calculate deep aggregate public analytics, forensic sourcing metrics, and trend timelines for a news outlet."""
-    clean_domain = domain.lower().replace("https://", "").replace("http://", "").split("/")[0].strip()
-    if clean_domain.startswith("www."):
-        clean_domain = clean_domain[4:]
-
-    if not clean_domain:
+    clean_domain = extract_root_domain(domain)
+    if not clean_domain or clean_domain == "unknown-domain":
         return None
 
     stmt = (
         select(Audit, Snapshot)
-        .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
-        .where(public_audit_clause())
-        .order_by(col(Audit.audited_at).asc())
+        .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
+        .where(public_audit_clause(), col(Snapshot.url).ilike(f"%{clean_domain}%"))
+        .order_by(col(Audit.audited_at).asc(), col(Audit.id).asc())
     )
     rows = list((await session.exec(stmt)).all())
 
