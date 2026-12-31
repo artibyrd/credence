@@ -11,6 +11,12 @@ from credence.mesh.relay import MeshGossipRelay
 console = Console()
 
 
+def _build_mesh_auth_headers(admin_api_key: str | None) -> dict[str, str]:
+    """Build Authorization header when CREDENCE_ADMIN_API_KEY is configured."""
+    token = (admin_api_key or "").strip()
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 async def run_mesh_serve_command(port: int = 8765) -> int:
     """Launch local P2P Mesh Gossip Relay server."""
     console.print(f"[bold cyan]Starting Credence P2P Mesh Relay on port {port}...[/bold cyan]")
@@ -79,9 +85,10 @@ async def run_mesh_submit_command(
 
     console.print(f"[cyan]Submitting {len(reports_to_send)} report(s) to mesh node: {submit_url}...[/cyan]")
 
+    headers = _build_mesh_auth_headers(settings.CREDENCE_ADMIN_API_KEY)
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(submit_url, json=payload)
+            resp = await client.post(submit_url, json=payload, headers=headers or None)
             if resp.status_code in (200, 207):
                 res_data = resp.json()
                 if json_output:
@@ -120,11 +127,12 @@ async def run_mesh_audit_feed_command(
     from credence.feeds.parser import fetch_and_parse_feed
     from credence.pipeline.evaluator import audit_url
 
-    # 1. Normalize feed target
+    # 1. Normalize feed target (fail closed if empty — zero hardcoded tenant defaults)
     target = (feed_or_domain or "").strip()
-    if not target or target in ("inmaricopa", "inmaricopa.com"):
-        feed_url = "https://inmaricopa.com/feed/"
-    elif target.startswith("http://") or target.startswith("https://"):
+    if not target:
+        console.print("[bold red]Missing required feed URL or domain target.[/bold red]")
+        return 1
+    if target.startswith("http://") or target.startswith("https://"):
         feed_url = target
     else:
         feed_url = f"https://{target.rstrip('/')}/feed/"
@@ -186,9 +194,10 @@ async def run_mesh_audit_feed_command(
         console.print(
             f"\n[cyan]Submitting {len(audited_reports)} signed attestation(s) to mesh node: {submit_url}...[/cyan]"
         )
+        headers = _build_mesh_auth_headers(settings.CREDENCE_ADMIN_API_KEY)
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(submit_url, json={"attestations": audited_reports})
+                resp = await client.post(submit_url, json={"attestations": audited_reports}, headers=headers or None)
                 if resp.status_code in (200, 207):
                     res_data = resp.json()
                     console.print(

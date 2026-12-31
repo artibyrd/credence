@@ -15,7 +15,10 @@ from sqlalchemy import or_
 from sqlmodel import Field, Relationship, SQLModel, col
 
 REMOTE_WORKER_ANCHOR_METHOD = "fastmcp_remote_worker_anchor"
-NON_AUTHORITATIVE_AUDIT_METHODS: frozenset[str] = frozenset({"fastmcp_remote_worker_anchor"})
+MESH_UNVERIFIED_CONTRIBUTOR_METHOD = "mesh_unverified_contributor"
+NON_AUTHORITATIVE_AUDIT_METHODS: frozenset[str] = frozenset(
+    {REMOTE_WORKER_ANCHOR_METHOD, MESH_UNVERIFIED_CONTRIBUTOR_METHOD}
+)
 
 
 def utc_now() -> datetime:
@@ -112,6 +115,7 @@ class Audit(SQLModel, table=True):
     )
     evaluation_method: str = Field(
         default="llm_multi_agent",
+        index=True,
         description="Method used for evaluation (llm_multi_agent or offline_structural_heuristic)",
     )
     evaluation_model: Optional[str] = Field(
@@ -284,7 +288,7 @@ class FeedItem(SQLModel, table=True):
     title: str = Field(default="", description="Article headline title")
     subject_id: str = Field(default="journalism.news", index=True, description="Classified subject namespace")
     published_at: Optional[datetime] = Field(default=None, description="Article published timestamp")
-    discovered_at: datetime = Field(default_factory=utc_now, description="Feed item discovery timestamp")
+    discovered_at: datetime = Field(default_factory=utc_now, index=True, description="Feed item discovery timestamp")
     processing_status: str = Field(
         default="pending",
         index=True,

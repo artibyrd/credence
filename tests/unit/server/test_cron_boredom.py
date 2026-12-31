@@ -1,40 +1,56 @@
-from typing import Any
-from unittest.mock import AsyncMock, patch
+from pathlib import Path
 
 import httpx
 import pytest
 from httpx import ASGITransport
 
-from credence.feeds.boredom import BoredomCycleSummary
-from credence.feeds.worker import FeedSyncSummary
+from credence.config import settings
+from credence.db import close_db, init_db
 from credence.server.app import create_server_app
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_cron_boredom_endpoint_and_stats_parity(db_session: Any) -> None:
-    """Verify /cron/boredom executes adaptive heartbeat and updates stats in-memory."""
-    app = create_server_app()
+async def test_cron_boredom_endpoint_and_stats_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify /cron/boredom enforces auth, drops GET, and executes real adaptive heartbeat offline (zero internal mocks)."""
+    db_path = tmp_path / "cron_boredom.db"
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "ENV", "production")
+    monkeypatch.setattr(settings, "CREDENCE_ADMIN_API_KEY", "cron-operator-secret-999")
+    monkeypatch.setattr(settings, "CREDENCE_TRUST_LOOPBACK", False)
+    monkeypatch.setattr(settings, "CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL", None)
+    monkeypatch.setattr(settings, "CREDENCE_CRON_AUDIENCE", None)
+    monkeypatch.setattr(settings, "STORAGE_BACKEND", "local")
+    monkeypatch.setattr(settings, "CREDENCE_BACKUP_BUCKET", None)
+    monkeypatch.setattr(settings, "DB_PATH", db_path)
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "CREDENCE_BACKUP_DIR", backup_dir)
+
+    await close_db()
+    await init_db()
+
+    app = create_server_app(enable_sifter=False, enable_boredom=False)
     transport = ASGITransport(app=app)
 
-    mock_sifter_res = FeedSyncSummary(new_items_discovered=2)
-    mock_boredom_res = BoredomCycleSummary(
-        boredom_ratio=0.6,
-        pending_items_audited=3,
-        mesh_attestations_adopted=0,
-        headroom_daily_pct=95.0,
-    )
-
-    with (
-        patch("credence.feeds.sifter.run_sifting_cycle", new_callable=AsyncMock) as mock_sifter,
-        patch("credence.feeds.boredom.run_boredom_cycle", new_callable=AsyncMock) as mock_boredom,
-    ):
-        mock_sifter.return_value = mock_sifter_res
-        mock_boredom.return_value = mock_boredom_res
-
+    try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # 1. Trigger /cron/boredom
-            resp = await client.post("/cron/boredom")
+            # 0. GET /cron/boredom is rejected (405) and unauthenticated POST returns 401
+            get_resp = await client.get("/cron/boredom")
+            assert get_resp.status_code == 405
+
+            unauth_resp = await client.post("/cron/boredom")
+            assert unauth_resp.status_code == 401
+
+            # 1. Trigger /cron/boredom with verified operator Bearer token (exercises real sifter/boredom/backup path)
+            resp = await client.post(
+                "/cron/boredom",
+                headers={"Authorization": "Bearer cron-operator-secret-999"},
+            )
             assert resp.status_code == 200
             data = resp.json()
             assert data["status"] in ("completed", "skipped")
@@ -58,3 +74,5 @@ async def test_cron_boredom_endpoint_and_stats_parity(db_session: Any) -> None:
                 "IDLE",
                 "QUOTA_PRESERVED",
             )
+    finally:
+        await close_db()

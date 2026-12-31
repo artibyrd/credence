@@ -98,12 +98,29 @@ resource "google_cloud_run_v2_service" "credence" {
         }
       }
       env {
+        name = "CREDENCE_EDGE_ORIGIN_SECRET"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.edge_origin_secret.secret_id
+            version = "latest"
+          }
+        }
+      }
+      env {
         name  = "CREDENCE_ADMIN_EMAILS"
         value = var.admin_emails
       }
       env {
         name  = "CREDENCE_OAUTH_GOOGLE_CLIENT_ID"
         value = var.oauth_google_client_id
+      }
+      env {
+        name  = "CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL"
+        value = google_service_account.boredom_cron_sa.email
+      }
+      env {
+        name  = "CREDENCE_CRON_AUDIENCE"
+        value = "https://${var.environment == "dev" ? "dev." : ""}${var.domain_credence_run}/cron/boredom"
       }
       env {
         name  = "CREDENCE_BACKUP_BUCKET"

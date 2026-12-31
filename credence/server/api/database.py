@@ -59,7 +59,24 @@ async def api_db_restore(request: Any) -> Any:
             except Exception:
                 body = {}
         archive_str = body.get("archive_path")
-        source_path = Path(archive_str) if archive_str else (settings.CREDENCE_BACKUP_DIR / "credence_latest.db.gz")
+        backup_root = settings.CREDENCE_BACKUP_DIR.resolve()
+        if archive_str is not None:
+            if not isinstance(archive_str, str) or not archive_str.strip() or "\x00" in archive_str:
+                return JSONResponse({"error": "Invalid archive_path"}, status_code=400)
+            cleaned_archive = archive_str.strip()
+            candidate = Path(cleaned_archive)
+            resolved_source = candidate.resolve()
+            if not resolved_source.is_relative_to(backup_root):
+                if not candidate.is_absolute() and candidate.name == cleaned_archive:
+                    resolved_source = (backup_root / candidate.name).resolve()
+            if not resolved_source.is_relative_to(backup_root) or resolved_source == backup_root:
+                return JSONResponse(
+                    {"error": "Invalid archive_path: path traversal outside backup directory is forbidden"},
+                    status_code=400,
+                )
+            source_path = resolved_source
+        else:
+            source_path = (backup_root / "credence_latest.db.gz").resolve()
         force = bool(body.get("force", False))
         res = restore_database_backup(source_path=source_path, force=force)
         return JSONResponse({"status": "success", "restored": res.model_dump(mode="json")})
@@ -77,7 +94,13 @@ async def api_db_status(request: Any) -> Any:
 
 
 async def api_db_export_pack(request: Any) -> Any:
-    """REST API: Export cryptographic attestation pack for P2P sharing and portability."""
+    """REST API: Export cryptographic attestation pack for P2P sharing and portability (Admin Gated)."""
+    if not bool(_check_admin_auth(request)):
+        return JSONResponse(
+            {"error": "Unauthorized: Administrator authentication required to export attestation packs"},
+            status_code=401,
+        )
+
     await init_db()
     try:
         async with get_async_session() as s:

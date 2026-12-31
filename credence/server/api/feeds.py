@@ -3,16 +3,83 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from sqlmodel import col, func, select
 from starlette.responses import JSONResponse
 
+from credence.config import CostProfile
 from credence.db import get_async_session, init_db
 from credence.models import FeedItem, FeedSubscription
 from credence.server.middleware.security import _check_admin_auth
 
 logger = logging.getLogger("credence.server.api")
+
+
+def _parse_int_param(
+    raw: Any,
+    name: str,
+    *,
+    default: int,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    """Parse an integer request parameter strictly (rejecting booleans and non-numeric values)."""
+    if raw is None or raw == "":
+        val = default
+    elif isinstance(raw, bool):
+        raise ValueError(f"Invalid '{name}': expected integer, got boolean")
+    else:
+        try:
+            val = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid '{name}': expected integer") from exc
+    if min_value is not None and val < min_value:
+        raise ValueError(f"Invalid '{name}': must be >= {min_value}")
+    if max_value is not None:
+        val = min(val, max_value)
+    return val
+
+
+def _parse_float_param(
+    raw: Any,
+    name: str,
+    *,
+    default: float,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    """Parse a finite floating-point request parameter strictly."""
+    if raw is None or raw == "":
+        val = default
+    elif isinstance(raw, bool):
+        raise ValueError(f"Invalid '{name}': expected float, got boolean")
+    else:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid '{name}': expected number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Invalid '{name}': must be a finite number")
+    if min_value is not None and val < min_value:
+        raise ValueError(f"Invalid '{name}': must be >= {min_value}")
+    if max_value is not None and val > max_value:
+        raise ValueError(f"Invalid '{name}': must be <= {max_value}")
+    return val
+
+
+def _parse_optional_cost_profile(raw: Any) -> CostProfile | None:
+    """Parse an optional CostProfile enum value strictly."""
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("Invalid 'profile': expected profile name string")
+    try:
+        return CostProfile(raw.strip().lower())
+    except ValueError as exc:
+        valid = ", ".join(p.value for p in CostProfile)
+        raise ValueError(f"Invalid 'profile' '{raw}'. Valid profiles: {valid}") from exc
 
 
 async def api_sifter_status(request: Any) -> Any:
@@ -58,8 +125,10 @@ async def api_sifter_cycle(request: Any) -> Any:
 
 async def api_feeds_stream(request: Any) -> Any:
     """REST API: Stream recent feed items."""
-
-    limit = min(int(request.query_params.get("limit", 30)), 100)
+    try:
+        limit = _parse_int_param(request.query_params.get("limit"), "limit", default=30, min_value=1, max_value=100)
+    except ValueError as err:
+        return JSONResponse({"error": str(err)}, status_code=400)
     await init_db()
     async with get_async_session() as session:
         stmt = (
@@ -107,7 +176,18 @@ async def api_roots_expand(request: Any) -> Any:
             body = await request.json()
         except Exception:
             body = {}
-    max_sources = int(body.get("max_sources", request.query_params.get("max_sources", 5)))
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    try:
+        max_sources = _parse_int_param(
+            body.get("max_sources", request.query_params.get("max_sources")),
+            "max_sources",
+            default=5,
+            min_value=1,
+            max_value=50,
+        )
+    except ValueError as err:
+        return JSONResponse({"error": str(err)}, status_code=400)
     dry_run = bool(body.get("dry_run", request.query_params.get("dry_run", False)))
 
     await init_db()
@@ -135,7 +215,10 @@ async def api_roots_candidates(request: Any) -> Any:
 
     from credence.feeds.roots import extract_root_candidates
 
-    limit = min(int(request.query_params.get("limit", 20)), 50)
+    try:
+        limit = _parse_int_param(request.query_params.get("limit"), "limit", default=20, min_value=1, max_value=50)
+    except ValueError as err:
+        return JSONResponse({"error": str(err)}, status_code=400)
     await init_db()
     async with get_async_session() as s:
         cands = await extract_root_candidates(s, limit=limit)
@@ -161,8 +244,26 @@ async def api_boredom_cycle(request: Any) -> Any:
             body = await request.json()
         except Exception:
             body = {}
-    burst = int(body.get("burst", request.query_params.get("burst", 3)))
-    ratio = float(body.get("ratio", body.get("boredom_ratio", request.query_params.get("ratio", 0.60))))
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    try:
+        burst = _parse_int_param(
+            body.get("burst", request.query_params.get("burst")),
+            "burst",
+            default=3,
+            min_value=0,
+            max_value=50,
+        )
+        ratio = _parse_float_param(
+            body.get("ratio", body.get("boredom_ratio", request.query_params.get("ratio"))),
+            "ratio",
+            default=0.60,
+            min_value=0.0,
+            max_value=1.0,
+        )
+        _parse_optional_cost_profile(body.get("profile", request.query_params.get("profile")))
+    except ValueError as err:
+        return JSONResponse({"error": str(err)}, status_code=400)
     expand_roots_enabled = bool(body.get("expand_roots", request.query_params.get("expand_roots", True)))
 
     await init_db()
@@ -255,7 +356,7 @@ async def api_feeds_sentinel_toggle(request: Any) -> Any:
         if isinstance(enabled, str):
             enabled = enabled.lower() in ("true", "1", "yes")
 
-        interval = int(data.get("interval_seconds", 300))
+        interval = _parse_int_param(data.get("interval_seconds"), "interval_seconds", default=300, min_value=60)
 
         await init_db()
         async with get_async_session() as session:

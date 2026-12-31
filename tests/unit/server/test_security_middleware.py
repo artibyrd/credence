@@ -1171,3 +1171,196 @@ async def test_n3_http_rate_limit_middleware_dual_ingress_isolation(monkeypatch:
             },
         )
         assert blocked_direct.status_code == 429
+
+
+def _google_oidc_payload(
+    email: str = "credence-boredom-cron-sa@credence-prod-505902.iam.gserviceaccount.com",
+    aud: str = "https://credence-server-xyz-uc.a.run.app/cron/boredom",
+    **overrides: Any,
+) -> dict[str, Any]:
+    now = int(time.time())
+    base: dict[str, Any] = {
+        "iss": "https://accounts.google.com",
+        "aud": aud,
+        "email": email,
+        "email_verified": True,
+        "iat": now - 10,
+        "exp": now + 300,
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("issuer", ["https://accounts.google.com", "accounts.google.com"])
+def test_google_oidc_jwt_valid_claims_and_signature_accepted(
+    cf_rsa_keys: dict[str, tuple[rsa.RSAPrivateKey, dict[str, Any]]],
+    issuer: str,
+) -> None:
+    """P0-NEW-2: Valid RS256 Google OIDC JWT matching email, audience, issuer, and email_verified succeeds."""
+    from credence.server.middleware.security import verify_google_oidc_jwt
+
+    priv1, jwk1 = cf_rsa_keys["k1"]
+    sa_email = "credence-boredom-cron-sa@credence-prod-505902.iam.gserviceaccount.com"
+    expected_aud = "https://credence-server-xyz-uc.a.run.app/cron/boredom"
+    token = _sign_rs256_jwt(
+        priv1,
+        {"alg": "RS256", "kid": "cf-kid-1", "typ": "JWT"},
+        _google_oidc_payload(email=sa_email.upper(), aud=expected_aud, iss=issuer),
+    )
+
+    verified = verify_google_oidc_jwt(token, sa_email, expected_aud, jwks_keys=[jwk1])
+    assert verified == sa_email
+
+
+@pytest.mark.unit
+def test_google_oidc_jwt_rejects_forged_claims_alg_and_config(
+    cf_rsa_keys: dict[str, tuple[rsa.RSAPrivateKey, dict[str, Any]]],
+) -> None:
+    """P0-NEW-2: Forged alg, signature, issuer, audience, unverified/wrong email, or expired/future iat fail closed."""
+    from credence.server.middleware.security import verify_google_oidc_jwt
+
+    priv1, jwk1 = cf_rsa_keys["k1"]
+    priv2, _ = cf_rsa_keys["k2"]
+    sa_email = "credence-boredom-cron-sa@credence-prod-505902.iam.gserviceaccount.com"
+    expected_aud = "https://credence-server-xyz-uc.a.run.app/cron/boredom"
+    now = int(time.time())
+    good = _google_oidc_payload(email=sa_email, aud=expected_aud)
+
+    # Unset expected email or audience -> fail closed
+    valid_tok = _sign_rs256_jwt(priv1, {"alg": "RS256", "kid": "cf-kid-1"}, good)
+    assert verify_google_oidc_jwt(valid_tok, None, expected_aud, jwks_keys=[jwk1]) is None
+    assert verify_google_oidc_jwt(valid_tok, sa_email, None, jwks_keys=[jwk1]) is None
+    assert verify_google_oidc_jwt(valid_tok, "", expected_aud, jwks_keys=[jwk1]) is None
+
+    # Wrong alg / wrong key / missing kid
+    none_tok = (
+        f"{_b64url(json.dumps({'alg': 'none', 'kid': 'cf-kid-1'}).encode())}.{_b64url(json.dumps(good).encode())}."
+    )
+    rs512_tok = _sign_rs256_jwt(priv1, {"alg": "RS512", "kid": "cf-kid-1"}, good, hash_alg=hashes.SHA512())
+    wrong_key_tok = _sign_rs256_jwt(priv2, {"alg": "RS256", "kid": "cf-kid-1"}, good)
+    no_kid_tok = _sign_rs256_jwt(priv1, {"alg": "RS256"}, good)
+    for bad_tok in (none_tok, rs512_tok, wrong_key_tok, no_kid_tok):
+        assert verify_google_oidc_jwt(bad_tok, sa_email, expected_aud, jwks_keys=[jwk1]) is None
+
+    # Invalid claim mutations
+    bad_payloads: list[dict[str, Any]] = [
+        {**good, "iss": "https://evil.example.com"},
+        {**good, "aud": "https://other-service.a.run.app/cron/boredom"},
+        {**good, "email": "other-sa@credence-prod-505902.iam.gserviceaccount.com"},
+        {**good, "email_verified": False},
+        {**good, "email_verified": "true"},
+        {k: v for k, v in good.items() if k != "email_verified"},
+        {**good, "exp": now - 120},
+        {k: v for k, v in good.items() if k != "exp"},
+        {**good, "iat": now + 120},
+        {k: v for k, v in good.items() if k != "iat"},
+        {**good, "iat": now + 400, "exp": now + 300},
+    ]
+    for bad in bad_payloads:
+        tok = _sign_rs256_jwt(priv1, {"alg": "RS256", "kid": "cf-kid-1"}, bad)
+        assert verify_google_oidc_jwt(tok, sa_email, expected_aud, jwks_keys=[jwk1]) is None, f"Should reject {bad}"
+
+
+@pytest.mark.unit
+def test_google_oidc_jwks_cache_and_cron_or_admin_auth_seam(
+    monkeypatch: pytest.MonkeyPatch,
+    cf_rsa_keys: dict[str, tuple[rsa.RSAPrivateKey, dict[str, Any]]],
+) -> None:
+    """P0-NEW-2: _check_cron_or_admin_auth accepts admin key OR verified Google OIDC JWT and enforces JWKS cooldown."""
+    from credence.server.middleware.security import _check_cron_or_admin_auth, clear_cf_access_jwks_cache
+
+    priv1, jwk1 = cf_rsa_keys["k1"]
+    sa_email = "credence-boredom-cron-sa@credence-dev-495173.iam.gserviceaccount.com"
+    expected_aud = "https://credence-dev-xyz-uc.a.run.app/cron/boredom"
+
+    monkeypatch.setattr(settings, "ENV", "production")
+    monkeypatch.setattr(settings, "CREDENCE_ADMIN_API_KEY", "admin-cron-key-123")
+    monkeypatch.setattr(settings, "CREDENCE_TRUST_LOOPBACK", False)
+    monkeypatch.setattr(settings, "CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL", sa_email)
+    monkeypatch.setattr(settings, "CREDENCE_CRON_AUDIENCE", expected_aud)
+    clear_cf_access_jwks_cache()
+
+    fetch_count = 0
+
+    def _fake_google_jwks() -> list[dict[str, Any]]:
+        nonlocal fetch_count
+        fetch_count += 1
+        return [jwk1]
+
+    monkeypatch.setattr(security_mod, "_fetch_google_oidc_jwks", _fake_google_jwks)
+
+    # 1. Anonymous request rejected
+    assert _check_cron_or_admin_auth(_make_request(path="/cron/boredom")) is False
+
+    # 2. Admin API key accepted
+    admin_req = _make_request(path="/cron/boredom", headers=[("Authorization", "Bearer admin-cron-key-123")])
+    assert _check_cron_or_admin_auth(admin_req) is True
+
+    # 3. Valid Google OIDC Bearer JWT accepted & cached (single JWKS fetch across repeated calls)
+    oidc_tok = _sign_rs256_jwt(
+        priv1,
+        {"alg": "RS256", "kid": "cf-kid-1"},
+        _google_oidc_payload(email=sa_email, aud=expected_aud),
+    )
+    oidc_req = _make_request(path="/cron/boredom", headers=[("Authorization", f"Bearer {oidc_tok}")])
+    assert _check_cron_or_admin_auth(oidc_req) is True
+    assert _check_cron_or_admin_auth(oidc_req) is True
+    assert fetch_count == 1
+
+    # 4. Unknown kid spray respects cooldown window (zero extra fetches)
+    for idx in range(5):
+        unk_tok = _sign_rs256_jwt(
+            priv1,
+            {"alg": "RS256", "kid": f"unknown-google-kid-{idx}"},
+            _google_oidc_payload(email=sa_email, aud=expected_aud),
+        )
+        assert (
+            _check_cron_or_admin_auth(
+                _make_request(path="/cron/boredom", headers=[("Authorization", f"Bearer {unk_tok}")])
+            )
+            is False
+        )
+    assert fetch_count == 1
+
+    # 5. Google OIDC token MUST NOT authenticate non-cron admin endpoints via _check_admin_auth
+    assert _check_admin_auth(oidc_req) is False
+
+
+@pytest.mark.unit
+def test_google_oidc_jwt_multi_audience_allowlist_pipe_and_comma(
+    cf_rsa_keys: dict[str, tuple[rsa.RSAPrivateKey, dict[str, Any]]],
+) -> None:
+    """P0-NEW-2: Pipe/comma/whitespace-delimited expected_audience supports Cloud Run dual URLs and fails closed."""
+    from credence.server.middleware.security import verify_google_oidc_jwt
+
+    priv1, jwk1 = cf_rsa_keys["k1"]
+    sa_email = "credence-boredom-cron-sa@credence-prod-505902.iam.gserviceaccount.com"
+    aud_legacy = "https://credence-server-abc123-uc.a.run.app/cron/boredom"
+    aud_regional = "https://credence-server-123456789.us-central1.run.app/cron/boredom"
+    aud_custom = "https://credence.run/cron/boredom"
+    allowlist_pipe = f"{aud_regional}|{aud_legacy}|{aud_custom}"
+
+    for allowed_aud in (aud_regional, aud_legacy, aud_custom):
+        tok = _sign_rs256_jwt(
+            priv1,
+            {"alg": "RS256", "kid": "cf-kid-1"},
+            _google_oidc_payload(email=sa_email, aud=allowed_aud),
+        )
+        assert verify_google_oidc_jwt(tok, sa_email, allowlist_pipe, jwks_keys=[jwk1]) == sa_email
+
+    # Unlisted audience is still rejected even when allowlist has multiple entries
+    unlisted_tok = _sign_rs256_jwt(
+        priv1,
+        {"alg": "RS256", "kid": "cf-kid-1"},
+        _google_oidc_payload(email=sa_email, aud="https://evil-service.a.run.app/cron/boredom"),
+    )
+    assert verify_google_oidc_jwt(unlisted_tok, sa_email, allowlist_pipe, jwks_keys=[jwk1]) is None
+
+    # Delimiter-only / blank allowlist fails closed
+    valid_tok = _sign_rs256_jwt(
+        priv1,
+        {"alg": "RS256", "kid": "cf-kid-1"},
+        _google_oidc_payload(email=sa_email, aud=aud_regional),
+    )
+    assert verify_google_oidc_jwt(valid_tok, sa_email, " | ,  ", jwks_keys=[jwk1]) is None

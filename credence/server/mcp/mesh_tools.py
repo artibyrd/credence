@@ -62,10 +62,14 @@ async def _post_mesh_payload(
     allow_local: bool,
 ) -> str:
     """POST a JSON payload to a pre-validated endpoint through the DNS-pinned SSRF-safe AsyncClient."""
+    from credence.config import settings
+
     submit_url = f"{clean_endpoint.rstrip('/')}{path_suffix}"
+    api_key = (settings.CREDENCE_ADMIN_API_KEY or "").strip()
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
     try:
         async with ingestion_security.create_safe_async_client(timeout=timeout, allow_local=allow_local) as client:
-            resp = await client.post(submit_url, json=payload)
+            resp = await client.post(submit_url, json=payload, headers=headers)
     except ValueError as exc:
         return json.dumps({"status": "rejected", "error": str(exc)}, indent=2)
 
