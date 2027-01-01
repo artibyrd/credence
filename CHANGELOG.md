@@ -11,6 +11,17 @@ last_verified: 2026-12-20
 
 All notable changes to the **Credence** network and documentation are documented here following [Semantic Versioning](https://semver.org/).
 
+## [2.35.1] - 2027-01-01
+
+### Fixed
+- **Hermetic Static Web Catalog Test Isolation & Cron OIDC Env Scrubbing (`credence/germinate.py`, `credence/tests/conftest.py`, `credence/tests/unit/test_conftest_isolation.py`)**:
+  - Extracted `DEFAULT_WEB_REPORT_DIR` in `credence/germinate.py` and added an `autouse` fixture in `tests/conftest.py` redirecting `export_catalog_to_disk(output_dir=None)` into an isolated temporary directory so parallel test runs and multi-agent swarms can never dirty tracked `web/credence.report/reports.json` or `web/credence.nexus/genesis_attestations.json`.
+  - Added `CREDENCE_CRON_AUDIENCE` and `CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL` to `_AMBIENT_SECURITY_VARS` in `tests/conftest.py`, verified by `tests/unit/test_conftest_isolation.py`.
+
+### Changed
+- **Cloud Run Ops Skill Alignment (`credence-agent/skills/cloudrun-ops/SKILL.md`)**:
+  - Removed stale `145ms -> 413.8 audits/min` synthetic capacity velocity guidance contradicted by `v2.35.0` `P1-2`, aligned hermetic ASGI testing notes with zero-internal-mocking, fixed duplicate section numbering, and documented Cloudflare multi-env `wrangler versions secret put --env=""`, Cloud Run Gen2 pipe-delimited `CREDENCE_CRON_AUDIENCE`, and live probe pacing.
+
 ## [2.35.0] - 2026-12-31
 
 ### Security

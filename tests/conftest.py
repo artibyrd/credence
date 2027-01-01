@@ -41,7 +41,22 @@ _AMBIENT_LLM_SETTINGS_ATTRS = (
 )
 
 
-_AMBIENT_SECURITY_VARS = ("CREDENCE_EDGE_ORIGIN_SECRET",)
+_AMBIENT_SECURITY_VARS = (
+    "CREDENCE_CRON_AUDIENCE",
+    "CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL",
+    "CREDENCE_EDGE_ORIGIN_SECRET",
+)
+
+
+@pytest.fixture(autouse=True)
+def isolate_static_web_catalog_exports(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Redirect default export_catalog_to_disk(output_dir=None) away from tracked web/*.json files."""
+    import credence.germinate as germinate_mod
+
+    isolated_report_dir = tmp_path_factory.mktemp("web_catalog_export") / "credence.report"
+    monkeypatch.setattr(germinate_mod, "DEFAULT_WEB_REPORT_DIR", isolated_report_dir)
 
 
 @pytest.fixture(autouse=True)
