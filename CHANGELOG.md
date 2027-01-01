@@ -11,6 +11,19 @@ last_verified: 2026-12-20
 
 All notable changes to the **Credence** network and documentation are documented here following [Semantic Versioning](https://semver.org/).
 
+## [2.35.3] - 2027-01-01
+
+### Changed
+- **Semver Normalization & Sandbox-Split Release Tooling (`credence/just/{release,vcs,quality}.just`, `credence-agent/overrides/release-lifecycle.md`)**:
+  - Normalized optional leading `v` prefixes (`vX.Y.Z` → `X.Y.Z`) with strict semver validation across `just sync-version`, `just git-tag`, `just tag-push`, and `just release`, corrected the `just/quality.just` next-step hint, and demoted the manual bare-semver warning out of `release-lifecycle.md` into Tier 2 governance tests.
+  - Extracted `just tag-push <version>` to push annotated tags in topological order (`credence-docs` → `credence-agent` → `credence`), allowing local QA and tagging to run strictly inside a terminal sandbox while isolating remote tag pushes.
+- **PR Staging `--body-file` & Tempfile Hygiene (`credence-agent/scripts/manage_pr.py`, `credence/just/vcs.just`)**:
+  - Added optional `--body-file` support to `manage_pr.py` (`create`/`update`) and `just pr-create`/`pr-update`, replaced tracked-repo `.pr_body_tmp.md` writes with `tempfile.NamedTemporaryFile` outside git repos, and updated the stale `FastAPI` description to `Starlette`.
+
+### Fixed
+- **Offline Test Tier Security Scrubbing & Heuristic Version Alignment (`credence/tests/conftest.py`, `credence/tests/unit/test_conftest_isolation.py`, `credence/tests/integration/test_zero_key_ux.py`)**:
+  - Extended `_AMBIENT_SECURITY_VARS` and `CREDENCE_TRUSTED_WORKER_PUBKEYS` scrubbing in `tests/conftest.py` to all non-`e2e` test tiers (`unit` and offline `integration`), and updated `tests/integration/test_zero_key_ux.py` with `pytestmark = pytest.mark.integration` and canonical `HEURISTIC_ENGINE_VERSION` assertions.
+
 ## [2.35.2] - 2027-01-01
 
 ### Security

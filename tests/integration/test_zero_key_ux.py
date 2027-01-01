@@ -11,12 +11,14 @@ from typing import Any
 import pytest
 
 from credence.cli.main import cli_db_clean, cli_identity, cli_profile
-from credence.config import settings
+from credence.config import HEURISTIC_ENGINE_VERSION, settings
 from credence.identity import NodeIdentity, load_or_create_node_identity
 from credence.ingestion.extractor import ExtractedContent
 from credence.ingestion.hasher import compute_content_sha256, compute_simhash
 from credence.ingestion.snapshot import DualCaptureResult
 from credence.pipeline.evaluator import evaluate_snapshot
+
+pytestmark = pytest.mark.integration
 
 
 @pytest.mark.asyncio
@@ -43,7 +45,7 @@ async def test_zero_key_offline_heuristic_evaluation_fallback(monkeypatch: Any) 
     report = await evaluate_snapshot(snapshot, sign_result=True)
 
     assert report is not None
-    assert report.evaluation_method == "offline_structural_heuristic"
+    assert report.evaluation_method == f"offline_structural_heuristic@{HEURISTIC_ENGINE_VERSION}"
     assert report.confidence_score <= 0.50
     assert report.classification in ("CLEAN", "LOW_SUSPICION")
     assert report.node_pubkey != ""

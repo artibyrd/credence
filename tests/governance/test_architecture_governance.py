@@ -536,6 +536,8 @@ def test_just_release_respects_protected_main_and_topological_tag_order() -> Non
     text = release_just.read_text(encoding="utf-8")
 
     release_idx = text.index("release version message:")
+    tag_push_idx = text.index("tag-push version:")
+    tag_push_body = text[tag_push_idx:release_idx]
     release_body = text[release_idx:]
     executed_lines = [
         line.strip()
@@ -551,18 +553,21 @@ def test_just_release_respects_protected_main_and_topological_tag_order() -> Non
         "just/release.just 'release' recipe must verify main is already synced rather than mutating "
         "last_verified / manifests post-merge on protected main."
     )
-    assert 'git push origin "v{{version}}"' in release_body, (
-        "just/release.just 'release' recipe must push release tags explicitly."
+    assert 'just tag-push "$VER"' in release_body, (
+        "just/release.just 'release' recipe must delegate topological tag push to 'just tag-push'."
+    )
+    assert 'git push origin "v${VER}"' in tag_push_body, (
+        "just/release.just 'tag-push' recipe must push normalized release tags explicitly."
     )
 
-    docs_pos = release_body.index('{{_ecosystem_root}}/credence-docs" "{{_ecosystem_root}}/credence-agent"')
-    agent_pos = release_body.index('{{_ecosystem_root}}/credence-agent" "{{_ecosystem_root}}/credence"')
+    docs_pos = tag_push_body.index('{{_ecosystem_root}}/credence-docs" "{{_ecosystem_root}}/credence-agent"')
+    agent_pos = tag_push_body.index('{{_ecosystem_root}}/credence-agent" "{{_ecosystem_root}}/credence"')
     assert docs_pos < agent_pos, (
         "just/release.just must push release tags in topological order: credence-docs -> credence-agent -> credence."
     )
 
     sync_idx = text.index("sync-version version:")
-    sync_body = text[sync_idx:release_idx]
+    sync_body = text[sync_idx:tag_push_idx]
     assert "credence audit-docs --verify-changed" in sync_body, (
         "just/release.just 'sync-version' must invoke 'credence audit-docs --verify-changed' rather than blanket mass-stamping."
     )

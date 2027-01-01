@@ -70,7 +70,7 @@ format: (preflight "poetry")
 check: lint test-unit test-docs test-web-crypto tf-validate agent-check
     @echo ""
     @echo -e "\033[1;32m🎉 Complete Multi-Plane QA Verification Passed Cleanly in Parallel!\033[0m"
-    @echo -e "\033[1;36m💡 NEXT STEP: If on a feature branch, run 'just sync-version <vX.Y.Z>' and 'just pr-create <title>'.\033[0m"
+    @echo -e "\033[1;36m💡 NEXT STEP: If on a feature branch, run 'just sync-version <X.Y.Z>' and 'just pr-create <title>'.\033[0m"
 
 # Verify declarative workspace configuration, skills, overlays, and prompt economy
 [group('core: quality')]

@@ -127,12 +127,18 @@ commit message:
 git-tag version:
     #!/usr/bin/env bash
     set -euo pipefail
+    RAW="{{version}}"
+    VER="${RAW#v}"
+    if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo -e "\033[1;31m❌ Invalid semver '${RAW}'. Expected X.Y.Z (or vX.Y.Z).\033[0m"
+        exit 1
+    fi
     for r in "{{_ecosystem_root}}/credence" "{{_ecosystem_root}}/credence-docs" "{{_ecosystem_root}}/credence-agent"; do
         [ -d "$r" ] || continue
-        echo "=== Tagging $(basename "$r") (v{{version}}) ==="
-        (cd "$r" && git tag -f -a "v{{version}}" -m "Release v{{version}}")
+        echo "=== Tagging $(basename "$r") (v${VER}) ==="
+        (cd "$r" && git tag -f -a "v${VER}" -m "Release v${VER}")
     done
-    echo -e "\033[1;32m✅ Tagged v{{version}} across all ecosystem repositories.\033[0m"
+    echo -e "\033[1;32m✅ Tagged v${VER} across all ecosystem repositories.\033[0m"
 
 # Push current branches and tags to GitHub origin
 [group('vcs: gated')]
@@ -151,19 +157,27 @@ alias git-sync := git-push
 
 # Create staged Pull Request triad with cross-repo links and automated Dev deployment trigger
 [group('vcs: gated')]
-pr-create title: (preflight "gh") (auth-check "gh")
+pr-create title body_file="": (preflight "gh") (auth-check "gh")
     #!/usr/bin/env bash
     set -euo pipefail
-    python3 "{{_ecosystem_root}}/credence-agent/scripts/manage_pr.py" "create" "{{title}}"
+    if [ -n "{{body_file}}" ]; then
+        python3 "{{_ecosystem_root}}/credence-agent/scripts/manage_pr.py" "create" "{{title}}" --body-file "{{body_file}}"
+    else
+        python3 "{{_ecosystem_root}}/credence-agent/scripts/manage_pr.py" "create" "{{title}}"
+    fi
     echo -e "\033[1;33m⚠️ GUARDRAIL: Pre-staging version sync invariant requires all 7 manifests to match target version.\033[0m"
     echo -e "\033[1;36m💡 NEXT STEP: 1. Monitor CI/CD ('just ci-watch' / 'gh run watch') -> 2. Verify live Dev deployment -> 3. Update walkthrough.md (Museum Invariant: do NOT wipe earlier phases!) -> 4. Request Mk1 review.\033[0m"
 
 # Update description and companion links across open PR triad
 [group('vcs: gated')]
-pr-update title: (preflight "gh") (auth-check "gh")
+pr-update title body_file="": (preflight "gh") (auth-check "gh")
     #!/usr/bin/env bash
     set -euo pipefail
-    python3 "{{_ecosystem_root}}/credence-agent/scripts/manage_pr.py" "update" "{{title}}"
+    if [ -n "{{body_file}}" ]; then
+        python3 "{{_ecosystem_root}}/credence-agent/scripts/manage_pr.py" "update" "{{title}}" --body-file "{{body_file}}"
+    else
+        python3 "{{_ecosystem_root}}/credence-agent/scripts/manage_pr.py" "update" "{{title}}"
+    fi
 
 # Merge Pull Request triad into main following human Mk1 Eyeball sign-off
 [group('vcs: gated')]
