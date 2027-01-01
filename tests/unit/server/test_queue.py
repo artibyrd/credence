@@ -888,3 +888,164 @@ def test_trust_anchor_resolution_graduation_and_rate_limit_primitives(
     reset_public_anchor_rate_limit()
     assert check_public_claim_rate_limit(req_a) is True
     assert check_public_anchor_rate_limit(req_a) is True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_verify_and_anchor_enforces_max_100_violations_and_20_per_min_rate_limit(
+    worker_identities: dict[str, NodeIdentity],
+):
+    """Slice 3 (Claude P1): credence_verify_and_anchor rejects >100 violations and rate-limits unauth HTTP callers at 20/min/IP."""
+    import json
+    from types import SimpleNamespace
+
+    from mcp.server.mcpserver import MCPServer
+    from starlette.requests import Request
+
+    from credence.server.api.queue_trust import PUBLIC_ANCHOR_LIMIT_PER_MIN, reset_public_anchor_rate_limit
+    from credence.server.mcp.eval_tools import _register_eval_tools
+
+    reset_public_anchor_rate_limit()
+    w1 = worker_identities["w1"]
+    url = "https://example.com/anchor-caps-target"
+    prose = "Municipal report with clean factual baseline text."
+    sha = compute_content_sha256(prose)
+    simhash = compute_simhash(prose)
+
+    async with get_async_session() as s:
+        s.add(
+            Snapshot(
+                url=url,
+                content_sha256=sha,
+                simhash_64=simhash,
+                clean_text_length=len(prose),
+                word_count=len(prose.split()),
+            )
+        )
+        await s.commit()
+
+    mcp_http = MCPServer(name="test_anchor_caps")
+    _register_eval_tools(mcp_http, transport_mode="http", include_privileged=False)
+    verify_fn = mcp_http._tool_manager._tools["credence_verify_and_anchor"].fn
+
+    req_ip_a = Request(
+        {"type": "http", "method": "POST", "path": "/mcp", "headers": [], "client": ("198.51.100.71", 5555)}
+    )
+    req_ip_b = Request(
+        {"type": "http", "method": "POST", "path": "/mcp", "headers": [], "client": ("198.51.100.72", 5555)}
+    )
+    req_op = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "headers": [(b"x-credence-admin-key", TEST_OPERATOR_KEY.encode("latin-1"))],
+            "client": ("198.51.100.71", 5555),
+        }
+    )
+    ctx_a = SimpleNamespace(_request_context=SimpleNamespace(request=req_ip_a))
+    ctx_b = SimpleNamespace(_request_context=SimpleNamespace(request=req_ip_b))
+    ctx_op = SimpleNamespace(_request_context=SimpleNamespace(request=req_op))
+
+    # 1. >100 violations rejected immediately (even for authenticated operator)
+    oversized_violations = [
+        {
+            "rule_id": "SPJ-1.1",
+            "quote_or_element": "Municipal report",
+            "severity": 2,
+            "reasoning": f"Flood item #{idx}",
+        }
+        for idx in range(101)
+    ]
+    res_oversized = json.loads(
+        await verify_fn(
+            url=url,
+            normalized_text=prose,
+            suspicion_score=90.0,
+            classification="DECEPTIVE",
+            violations=oversized_violations,
+            ctx=ctx_op,
+        )
+    )
+    assert res_oversized["status"] == "rejected"
+    assert "100" in res_oversized["error"]
+
+    # 2. Unauthenticated remote callers hit rate_limited on 21st call/min from same IP
+    signed_clean = sign_audit_report(
+        AuditReport(
+            url=url,
+            content_sha256=sha,
+            simhash_64=simhash,
+            suspicion_score=0.0,
+            suspicion_density=0.0,
+            confidence_score=0.95,
+            classification="CLEAN",
+            is_satire=False,
+            content_type="NEWS_ARTICLE",
+            violations=[],
+            evaluation_method="fastmcp_remote_worker_anchor",
+            evaluation_model="anthropic/claude-3-7-sonnet",
+        ),
+        w1,
+    )
+    for i in range(PUBLIC_ANCHOR_LIMIT_PER_MIN):
+        res_ok = json.loads(
+            await verify_fn(
+                url=url,
+                normalized_text=prose,
+                suspicion_score=0.0,
+                classification="CLEAN",
+                violations=[],
+                model_name="anthropic/claude-3-7-sonnet",
+                worker_pubkey=signed_clean.node_pubkey,
+                worker_signature=signed_clean.node_signature,
+                audited_at=signed_clean.audited_at.isoformat(),
+                ctx=ctx_a,
+            )
+        )
+        assert res_ok["status"] == "anchored", f"Call #{i + 1} failed unexpectedly: {res_ok}"
+
+    res_21 = json.loads(
+        await verify_fn(
+            url=url,
+            normalized_text=prose,
+            suspicion_score=0.0,
+            classification="CLEAN",
+            violations=[],
+            model_name="anthropic/claude-3-7-sonnet",
+            worker_pubkey=signed_clean.node_pubkey,
+            worker_signature=signed_clean.node_signature,
+            audited_at=signed_clean.audited_at.isoformat(),
+            ctx=ctx_a,
+        )
+    )
+    assert res_21["status"] == "rate_limited"
+
+    # Distinct IP and authenticated operator on the same IP are NOT blocked
+    res_b = json.loads(
+        await verify_fn(
+            url=url,
+            normalized_text=prose,
+            suspicion_score=0.0,
+            classification="CLEAN",
+            violations=[],
+            model_name="anthropic/claude-3-7-sonnet",
+            worker_pubkey=signed_clean.node_pubkey,
+            worker_signature=signed_clean.node_signature,
+            audited_at=signed_clean.audited_at.isoformat(),
+            ctx=ctx_b,
+        )
+    )
+    assert res_b["status"] == "anchored"
+
+    res_op = json.loads(
+        await verify_fn(
+            url=url,
+            normalized_text=prose,
+            suspicion_score=0.0,
+            classification="CLEAN",
+            violations=[],
+            ctx=ctx_op,
+        )
+    )
+    assert res_op["status"] == "anchored"

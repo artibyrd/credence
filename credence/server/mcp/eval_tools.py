@@ -297,6 +297,7 @@ def _register_eval_tools(
             worker_pubkey=worker_pubkey,
             worker_signature=worker_signature,
             audited_at=audited_at,
+            http_request=_extract_http_request(ctx),
         )
 
     @server.tool(
