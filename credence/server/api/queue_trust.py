@@ -9,15 +9,19 @@ Cohesive companion module to queue_guards.py / queue.py / queue_persistence.py e
 
 from __future__ import annotations
 
+import json
 import os
 import re
+from collections.abc import Callable
 from typing import Any, Dict, List, Optional, Tuple
 
+from sqlmodel import col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.requests import Request
 
 from credence.config import settings
 from credence.identity import GENESIS_NODE_PUBLIC_KEY_HEX, load_or_create_node_identity
-from credence.models import WorkerRecord
+from credence.models import AuditJob, WorkerRecord
 from credence.server.middleware.rate_limit import (
     ServerRateLimiter,
     compute_rate_limit_key,
@@ -110,6 +114,19 @@ def is_trusted_consensus_anchor(
     if norm_pk in active_trusted:
         return True
     return is_graduated_volunteer_anchor(worker_record)
+
+
+def parse_staged_by_pubkey(raw_json: Optional[str]) -> Dict[str, Dict[str, Any]]:
+    """Decode AuditJob.staged_submissions_json into a pubkey-keyed mapping safely."""
+    if not raw_json:
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, list):
+        return {}
+    return {str(entry["worker_pubkey"]): entry for entry in parsed if isinstance(entry, dict) and entry.get("worker_pubkey")}
 
 
 def classify_trusted_participants(
@@ -235,6 +252,103 @@ def has_submit_family_conflict(
         trusted_pubkeys=trusted_pubkeys,
     )
     return model_family in trusted_completed_models
+
+
+async def select_claimable_job(
+    session: AsyncSession,
+    *,
+    worker_pubkey: str,
+    model_family: str,
+    client_affinity: Optional[str],
+    caller_is_trusted: bool,
+    trusted_pubkeys: frozenset[str],
+    effective_quorum_fn: Callable[[AuditJob], int],
+    quorum_met_fn: Callable[[AuditJob, List[str], List[str]], bool],
+) -> Optional[AuditJob]:
+    """Select the highest-priority claimable job for a worker, applying anti-lockout trust rules."""
+    candidates = (await session.exec(select(AuditJob).where(col(AuditJob.status).in_(["pending", "claimed"])))).all()
+    referenced_pubkeys: set[str] = set()
+    parsed_candidates: List[Tuple[AuditJob, List[Dict[str, Any]], List[str], List[str]]] = []
+    for job in candidates:
+        if client_affinity and job.client_affinity != client_affinity:
+            continue
+        leases = json.loads(job.active_leases_json or "[]")
+        completed_models = json.loads(job.completed_models_json or "[]")
+        completed_workers = json.loads(job.completed_workers_json or "[]")
+        referenced_pubkeys.update(completed_workers)
+        referenced_pubkeys.update(str(e["worker_pubkey"]) for e in leases if e.get("worker_pubkey"))
+        parsed_candidates.append((job, leases, completed_models, completed_workers))
+
+    worker_by_pubkey: Dict[str, WorkerRecord] = {}
+    if referenced_pubkeys:
+        ref_rows = (
+            await session.exec(select(WorkerRecord).where(col(WorkerRecord.worker_pubkey).in_(referenced_pubkeys)))
+        ).all()
+        worker_by_pubkey = {w.worker_pubkey: w for w in ref_rows}
+
+    eligible: List[Tuple[int, int, Any, AuditJob]] = []
+    for job, leases, completed_models, completed_workers in parsed_candidates:
+        if not is_job_claimable_by_worker(
+            is_consensus_ready=job.is_consensus_ready,
+            worker_pubkey=worker_pubkey,
+            model_family=model_family,
+            caller_is_trusted=caller_is_trusted,
+            effective_quorum=effective_quorum_fn(job),
+            quorum_met=quorum_met_fn(job, completed_workers, completed_models),
+            leases=leases,
+            completed_workers=completed_workers,
+            completed_models=completed_models,
+            staged_by_pubkey=parse_staged_by_pubkey(job.staged_submissions_json),
+            worker_by_pubkey=worker_by_pubkey,
+            trusted_pubkeys=trusted_pubkeys,
+        ):
+            continue
+        affinity_match = 1 if (client_affinity and job.client_affinity == client_affinity) else 0
+        eligible.append((affinity_match, -job.priority, job.created_at, job))
+
+    if not eligible:
+        return None
+    eligible.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    return eligible[0][3]
+
+
+async def check_submit_conflict_for_job(
+    session: AsyncSession,
+    *,
+    job: AuditJob,
+    worker_pubkey: str,
+    model_family: str,
+    completed_workers: List[str],
+    completed_models: List[str],
+    is_operator_submission: bool,
+    trusted_pubkeys: frozenset[str],
+) -> Tuple[Optional[WorkerRecord], bool]:
+    """Load submitting worker and check duplicate worker/family conflicts with trust-anchor rescue."""
+    existing_worker = (
+        await session.exec(select(WorkerRecord).where(WorkerRecord.worker_pubkey == worker_pubkey))
+    ).first()
+    caller_is_trusted = is_trusted_consensus_anchor(
+        worker_pubkey,
+        existing_worker,
+        is_operator_submission=is_operator_submission,
+        trusted_pubkeys=trusted_pubkeys,
+    )
+    peer_records = (
+        (await session.exec(select(WorkerRecord).where(col(WorkerRecord.worker_pubkey).in_(completed_workers)))).all()
+        if completed_workers
+        else []
+    )
+    conflict = has_submit_family_conflict(
+        worker_pubkey=worker_pubkey,
+        model_family=model_family,
+        caller_is_trusted=caller_is_trusted,
+        completed_workers=completed_workers,
+        completed_models=completed_models,
+        staged_by_pubkey=parse_staged_by_pubkey(job.staged_submissions_json),
+        worker_by_pubkey={w.worker_pubkey: w for w in peer_records},
+        trusted_pubkeys=trusted_pubkeys,
+    )
+    return existing_worker, conflict
 
 
 def reset_public_claim_rate_limit() -> None:

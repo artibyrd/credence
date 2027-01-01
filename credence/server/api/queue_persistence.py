@@ -18,6 +18,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from credence.config import settings
 from credence.mesh.models import BadgeAward
 from credence.models import (
+    MEMPOOL_UNANCHORED_PROVISIONAL_METHOD,
     Audit,
     AuditJob,
     DomainMetric,
@@ -33,6 +34,10 @@ from credence.server.api.queue_guards import (
     compute_consensus_verdict,
     compute_effective_quorum,
     has_met_consensus_quorum,
+)
+from credence.server.api.queue_trust import (
+    classify_trusted_participants,
+    resolve_trusted_worker_pubkeys,
 )
 from credence.server.api.worker_telemetry import credit_finalized_worker_telemetry
 from credence.server.api.workers import compute_worker_quality_score
@@ -69,8 +74,9 @@ async def _materialize_finalized_audits(
     completed_workers: List[str],
     staged_by_pubkey: Dict[str, Dict[str, Any]],
     legacy_audit_by_pubkey: Dict[str, Audit],
+    trusted_participant_pubkeys: set[str],
 ) -> None:
-    """Persist Snapshot, Audit, and Violation rows strictly once consensus has finalized."""
+    """Persist Snapshot, Audit, and Violation rows strictly once trust-anchored consensus has finalized."""
     snapshot = (await session.exec(select(Snapshot).where(Snapshot.url == job.url))).first()
     if not snapshot:
         first_rep_dict: Dict[str, Any] = next(
@@ -94,6 +100,11 @@ async def _materialize_finalized_audits(
         if not entry:
             continue
         rep = AuditReport.model_validate(entry["report"])
+        eval_method = (
+            "worker_volunteer_mempool"
+            if pubkey in trusted_participant_pubkeys
+            else MEMPOOL_UNANCHORED_PROVISIONAL_METHOD
+        )
         audit_record = Audit(
             snapshot_id=snapshot.id,
             content_sha256=snapshot.content_sha256,
@@ -105,7 +116,7 @@ async def _materialize_finalized_audits(
             content_type=rep.content_type,
             node_pubkey=rep.node_pubkey,
             node_signature=rep.node_signature,
-            evaluation_method="worker_volunteer_mempool",
+            evaluation_method=eval_method,
             evaluation_model=str(entry.get("model_slug") or rep.evaluation_model or ""),
         )
         session.add(audit_record)
@@ -167,8 +178,9 @@ async def persist_verified_submission(
     completed_workers: List[str],
     raw_tokens: Any,
     now: datetime,
-) -> Tuple[List[BadgeAward], bool]:
-    """Stage verified worker submission and materialize Audits, telemetry, and expertise only on consensus."""
+    is_operator_submission: bool = False,
+) -> Tuple[List[BadgeAward], bool, bool]:
+    """Stage verified worker submission and materialize Audits, telemetry, and expertise only on trust-anchored consensus."""
     try:
         clamped_tokens = max(0, min(int(raw_tokens), MAX_TOKENS_DONATED_PER_SUBMIT))
     except (TypeError, ValueError):
@@ -199,6 +211,7 @@ async def persist_verified_submission(
             "tokens_donated": clamped_tokens,
             "elapsed_sec": elapsed_sec,
             "submitted_at": now.isoformat(),
+            "is_operator_submission": bool(is_operator_submission),
             "report": report_obj.model_dump(mode="json"),
         }
     )
@@ -217,9 +230,35 @@ async def persist_verified_submission(
     session.add(worker)
 
     awards: List[BadgeAward] = []
+    awaiting_trust_anchor = False
 
     if quorum_met:
         await session.flush()
+
+        staged_by_pubkey = {str(entry["worker_pubkey"]): entry for entry in staged_submissions}
+        participating_workers = (
+            await session.exec(select(WorkerRecord).where(col(WorkerRecord.worker_pubkey).in_(completed_workers)))
+        ).all()
+        worker_by_pubkey = {w.worker_pubkey: w for w in participating_workers}
+        trusted_pubkeys = resolve_trusted_worker_pubkeys()
+        trusted_participant_pubkeys, _ = classify_trusted_participants(
+            completed_workers=completed_workers,
+            completed_models=completed_models,
+            staged_by_pubkey=staged_by_pubkey,
+            worker_by_pubkey=worker_by_pubkey,
+            trusted_pubkeys=trusted_pubkeys,
+        )
+
+        # P0-S2-1 Trust-Anchored Finalization Gate: never finalize without >=1 trust anchor
+        if not trusted_participant_pubkeys:
+            awaiting_trust_anchor = True
+            if not remaining_leases:
+                job.status = "pending"
+            job.is_consensus_ready = False
+            job.consensus_verdict_json = None
+            session.add(job)
+            await session.commit()
+            return [], False, True
 
         subject_id: Optional[str] = getattr(job, "subject_id", None) or getattr(job, "subject_tag", None)
         if not subject_id:
@@ -227,7 +266,6 @@ async def persist_verified_submission(
             if feed_item and feed_item.subject_id:
                 subject_id = feed_item.subject_id
 
-        staged_by_pubkey = {str(entry["worker_pubkey"]): entry for entry in staged_submissions}
         missing_pubkeys = [pk for pk in completed_workers if pk not in staged_by_pubkey]
         legacy_audit_by_pubkey: Dict[str, Audit] = {}
         if missing_pubkeys:
@@ -248,10 +286,6 @@ async def persist_verified_submission(
                     if row.node_pubkey:
                         legacy_audit_by_pubkey[row.node_pubkey] = row
 
-        participating_workers = (
-            await session.exec(select(WorkerRecord).where(col(WorkerRecord.worker_pubkey).in_(completed_workers)))
-        ).all()
-        worker_by_pubkey = {w.worker_pubkey: w for w in participating_workers}
         worker_qualities = {w.worker_pubkey: w.quality_score for w in participating_workers}
         peer_recent_deviations: Dict[str, List[float]] = {}
         peer_baseline_deviations: Dict[str, Optional[float]] = {}
@@ -352,8 +386,10 @@ async def persist_verified_submission(
                     }
                 )
 
+        # Authoritative consensus runs strictly over trust-anchored/graduated participants (anti-pre-stuffing defense)
+        authoritative_audits = [a for a in audits_list if a["node_pubkey"] in trusted_participant_pubkeys]
         verdict_dict = compute_consensus_verdict(
-            audits_list,
+            authoritative_audits,
             worker_qualities,
             peer_recent_deviations=peer_recent_deviations,
             subject_id=subject_id,
@@ -366,11 +402,15 @@ async def persist_verified_submission(
 
         # Single-Lineage Galileo Auto-Escalation: expand quorum +1 (up to cap 4) before materializing Audits
         grounded_families = {
-            a["model_family"] for a in audits_list if any(v.get("is_grounded", True) for v in a.get("violations", []))
+            a["model_family"]
+            for a in authoritative_audits
+            if any(v.get("is_grounded", True) for v in a.get("violations", []))
         }
-        other_families = {a["model_family"] for a in audits_list} - grounded_families
+        other_families = {a["model_family"] for a in authoritative_audits} - grounded_families
         all_other_clean = bool(other_families) and all(
-            float(a.get("suspicion_score", 0.0)) <= 15.0 for a in audits_list if a["model_family"] in other_families
+            float(a.get("suspicion_score", 0.0)) <= 15.0
+            for a in authoritative_audits
+            if a["model_family"] in other_families
         )
 
         effective_quorum = compute_effective_quorum(job)
@@ -389,8 +429,9 @@ async def persist_verified_submission(
             job.consensus_verdict_json = json.dumps(verdict_dict)
             session.add(job)
             await session.commit()
-            return [], False
+            return [], False, False
 
+        verdict_dict["trust_anchored"] = True
         job.status = "completed"
         job.is_consensus_ready = True
         job.completed_at = now
@@ -405,6 +446,7 @@ async def persist_verified_submission(
                 completed_workers=completed_workers,
                 staged_by_pubkey=staged_by_pubkey,
                 legacy_audit_by_pubkey=legacy_audit_by_pubkey,
+                trusted_participant_pubkeys=trusted_participant_pubkeys,
             )
             awards = await credit_finalized_worker_telemetry(
                 session=session,
@@ -419,8 +461,9 @@ async def persist_verified_submission(
                 median_score=float(verdict_dict["median_score"]),
                 subject_id=subject_id,
                 now=now,
+                trusted_participant_pubkeys=trusted_participant_pubkeys,
             )
 
     session.add(job)
     await session.commit()
-    return awards, job.is_consensus_ready
+    return awards, job.is_consensus_ready, awaiting_trust_anchor

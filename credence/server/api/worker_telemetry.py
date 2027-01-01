@@ -23,6 +23,7 @@ from credence.server.api.queue_guards import (
     PUBLIC_MIN_MODEL_FAMILIES,
     PUBLIC_MIN_QUORUM,
 )
+from credence.server.api.queue_trust import UNANCHORED_SEVERE_DEVIATION_SLASH_THRESHOLD
 from credence.server.api.workers import compute_worker_quality_score
 from credence.subjects.expertise import (
     RECENT_WINDOW_SIZE,
@@ -68,6 +69,7 @@ async def credit_finalized_worker_telemetry(
     median_score: float,
     subject_id: Optional[str],
     now: datetime,
+    trusted_participant_pubkeys: Optional[set[str]] = None,
 ) -> List[BadgeAward]:
     """Credit finalized consensus telemetry, deviation slashing, badges, and eligible DomainMetric rows."""
     existing_workers = (await session.exec(select(WorkerRecord))).all()
@@ -159,6 +161,13 @@ async def credit_finalized_worker_telemetry(
         if w_rec.consecutive_zero_dampening >= SLASH_STREAK_THRESHOLD:
             w_rec.divergence_slashes_count += 1
             w_rec.consecutive_zero_dampening = 0
+        elif (
+            trusted_participant_pubkeys is not None
+            and pubkey not in trusted_participant_pubkeys
+            and deviation >= UNANCHORED_SEVERE_DEVIATION_SLASH_THRESHOLD
+        ):
+            # Immediately slash unanchored newcomers submitting severe smear/whitewash outliers
+            w_rec.divergence_slashes_count += 1
 
         w_rec.quality_score = compute_worker_quality_score(
             w_rec.total_completed,

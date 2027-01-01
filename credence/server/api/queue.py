@@ -44,6 +44,13 @@ from credence.server.api.queue_persistence import (
     persist_verified_submission,
     record_grounding_rejection,
 )
+from credence.server.api.queue_trust import (
+    check_public_claim_rate_limit,
+    check_submit_conflict_for_job,
+    is_trusted_consensus_anchor,
+    resolve_trusted_worker_pubkeys,
+    select_claimable_job,
+)
 from credence.worker.leases import resolve_model_family
 
 __all__ = [
@@ -200,9 +207,24 @@ async def api_queue_claim(request: Request) -> JSONResponse:
     if proof_err:
         return JSONResponse({"error": proof_err}, status_code=401)
 
+    is_operator = is_authenticated_operator(request)
+    trusted_pubkeys = resolve_trusted_worker_pubkeys()
+
     async with _CLAIM_LOCK:
         async with get_async_session() as session:
             now = utc_now()
+            caller_worker = (
+                await session.exec(select(WorkerRecord).where(WorkerRecord.worker_pubkey == worker_pubkey))
+            ).first()
+            caller_is_trusted = is_trusted_consensus_anchor(
+                worker_pubkey,
+                caller_worker,
+                is_operator_submission=is_operator,
+                trusted_pubkeys=trusted_pubkeys,
+            )
+            if not caller_is_trusted and not check_public_claim_rate_limit(request):
+                return JSONResponse({"error": "Public claim rate limit exceeded; retry shortly"}, status_code=429)
+
             all_claimed = (await session.exec(select(AuditJob).where(AuditJob.status == "claimed"))).all()
 
             # Reclaim expired leases first so stale leases never falsely rate-limit workers
@@ -228,34 +250,18 @@ async def api_queue_claim(request: Request) -> JSONResponse:
             if worker_active_count >= 3:
                 return JSONResponse({"error": "Too many active unfulfilled leases (max 3)"}, status_code=429)
 
-            candidates = (
-                await session.exec(select(AuditJob).where(col(AuditJob.status).in_(["pending", "claimed"])))
-            ).all()
-            eligible = []
-            for job in candidates:
-                leases = json.loads(job.active_leases_json or "[]")
-                completed_models = json.loads(job.completed_models_json or "[]")
-                completed_workers = json.loads(job.completed_workers_json or "[]")
-
-                if model_family in completed_models or worker_pubkey in completed_workers:
-                    continue
-                if any(entry.get("model_family") == model_family for entry in leases):
-                    continue
-                if any(entry.get("worker_pubkey") == worker_pubkey for entry in leases):
-                    continue
-                if has_met_consensus_quorum(job, completed_workers, completed_models):
-                    continue
-                if client_affinity and job.client_affinity != client_affinity:
-                    continue
-
-                affinity_match = 1 if (client_affinity and job.client_affinity == client_affinity) else 0
-                eligible.append((affinity_match, -job.priority, job.created_at, job))
-
-            if not eligible:
+            selected_job = await select_claimable_job(
+                session,
+                worker_pubkey=worker_pubkey,
+                model_family=model_family,
+                client_affinity=client_affinity,
+                caller_is_trusted=caller_is_trusted,
+                trusted_pubkeys=trusted_pubkeys,
+                effective_quorum_fn=compute_effective_quorum,
+                quorum_met_fn=has_met_consensus_quorum,
+            )
+            if selected_job is None:
                 return JSONResponse({"job": None})
-
-            eligible.sort(key=lambda x: (-x[0], -x[1], x[2]))
-            selected_job = eligible[0][3]
 
             lease_seconds = 15 if selected_job.priority == 1 else 180
             expires_at = now + timedelta(seconds=lease_seconds)
@@ -368,14 +374,24 @@ async def api_queue_submit(request: Request) -> JSONResponse:
             if model_bind_err:
                 return JSONResponse({"error": model_bind_err}, status_code=422)
 
+            is_operator_submission = is_authenticated_operator(request)
+            trusted_pubkeys = resolve_trusted_worker_pubkeys()
             completed_models = json.loads(job.completed_models_json or "[]")
             completed_workers = json.loads(job.completed_workers_json or "[]")
-            if worker_pubkey in completed_workers or model_family in completed_models:
+            existing_worker, has_conflict = await check_submit_conflict_for_job(
+                session,
+                job=job,
+                worker_pubkey=worker_pubkey,
+                model_family=model_family,
+                completed_workers=completed_workers,
+                completed_models=completed_models,
+                is_operator_submission=is_operator_submission,
+                trusted_pubkeys=trusted_pubkeys,
+            )
+            if has_conflict:
                 return JSONResponse({"error": "Worker or model family already submitted for this job"}, status_code=409)
 
-            worker = (
-                await session.exec(select(WorkerRecord).where(WorkerRecord.worker_pubkey == worker_pubkey))
-            ).first()
+            worker = existing_worker
             sanitized_alias = sanitize_worker_alias(body.get("worker_alias"), worker_pubkey)
             if not worker:
                 worker = WorkerRecord(
@@ -412,7 +428,7 @@ async def api_queue_submit(request: Request) -> JSONResponse:
             if score_err:
                 return JSONResponse({"error": score_err}, status_code=422)
 
-            awards, is_consensus_ready = await persist_verified_submission(
+            awards, is_consensus_ready, awaiting_trust_anchor = await persist_verified_submission(
                 session=session,
                 job=job,
                 worker=worker,
@@ -426,25 +442,29 @@ async def api_queue_submit(request: Request) -> JSONResponse:
                 completed_workers=completed_workers,
                 raw_tokens=body.get("tokens_donated", 0),
                 now=now,
+                is_operator_submission=is_operator_submission,
             )
 
             is_anon_text = (not job.is_operator_enqueued) and job.url.lower().startswith("text://")
             if not is_anon_text and is_consensus_ready and job.consensus_verdict_json:
-                _COMPLETED_REPORTS[job.url] = {
-                    "url": job.url,
-                    "status": "completed",
-                    "consensus": json.loads(job.consensus_verdict_json),
-                }
-                _COMPLETED_REPORTS.move_to_end(job.url)
-                _evict_if_over_cap(_COMPLETED_REPORTS)
-                if job.url in _COMPLETION_EVENTS:
-                    _COMPLETION_EVENTS[job.url].set()
+                verdict_payload = json.loads(job.consensus_verdict_json)
+                if isinstance(verdict_payload, dict) and verdict_payload.get("trust_anchored") is True:
+                    _COMPLETED_REPORTS[job.url] = {
+                        "url": job.url,
+                        "status": "completed",
+                        "consensus": verdict_payload,
+                    }
+                    _COMPLETED_REPORTS.move_to_end(job.url)
+                    _evict_if_over_cap(_COMPLETED_REPORTS)
+                    if job.url in _COMPLETION_EVENTS:
+                        _COMPLETION_EVENTS[job.url].set()
 
             return JSONResponse(
                 {
                     "status": "accepted",
                     "job_id": job.job_id,
                     "is_consensus_ready": is_consensus_ready,
+                    "awaiting_trust_anchor": awaiting_trust_anchor,
                     "bounties_cleared": worker.bounties_cleared,
                     "quality_score": worker.quality_score,
                     "badges_awarded": [a.badge_id for a in awards],

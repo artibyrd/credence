@@ -107,6 +107,7 @@ def _register_eval_tools(
                 existing_job = (await s.exec(job_stmt)).first()
                 if (
                     existing_job
+                    and existing_job.is_consensus_ready
                     and existing_job.consensus_verdict_json
                     and not (not existing_job.is_operator_enqueued and existing_job.url.lower().startswith("text://"))
                     and has_met_consensus_quorum(
@@ -115,14 +116,19 @@ def _register_eval_tools(
                         json.loads(existing_job.completed_models_json or "[]"),
                     )
                 ):
-                    return json.dumps(
-                        {
-                            "url": url,
-                            "status": "completed",
-                            "consensus": json.loads(existing_job.consensus_verdict_json),
-                        },
-                        indent=2,
-                    )
+                    try:
+                        parsed_verdict = json.loads(existing_job.consensus_verdict_json)
+                    except (TypeError, ValueError):
+                        parsed_verdict = None
+                    if isinstance(parsed_verdict, dict) and parsed_verdict.get("trust_anchored") is True:
+                        return json.dumps(
+                            {
+                                "url": url,
+                                "status": "completed",
+                                "consensus": parsed_verdict,
+                            },
+                            indent=2,
+                        )
 
                 snap = (
                     await s.exec(
