@@ -11,6 +11,20 @@ last_verified: 2026-12-20
 
 All notable changes to the **Credence** network and documentation are documented here following [Semantic Versioning](https://semver.org/).
 
+## [2.35.2] - 2027-01-01
+
+### Security
+- **Trust-Anchored Mempool Quorum & Anti-Pre-Stuffing Defense (`P0-S2-1`, `credence/config.py`, `credence/models.py`, `credence/server/api/{queue,queue_guards,queue_trust,queue_persistence,worker_telemetry}.py`, `credence/server/mcp/eval_tools.py`)**:
+  - Added `CREDENCE_TRUSTED_WORKER_PUBKEYS` configuration and cohesive `queue_trust.py` companion module resolving sovereign trust anchors (verified operator submission, `CREDENCE_TRUSTED_WORKER_PUBKEYS`, node Ed25519 identity, Genesis key, or graduated veteran volunteers with `consensus_evaluations_count >= 5`, `quality_score >= 0.75`, concordant mean deviation `<= 15.0`, and zero slashes/grounding rejections).
+  - Gated mempool consensus finalization so jobs finalize only when both model-family quorum and at least one trust-anchored participant are present; unanchored 3-key Sybil rounds remain `pending` (`is_consensus_ready=False`, `awaiting_trust_anchor=True`, zero materialized `Audit` rows, zero telemetry/graduation credit) and `credence_check_url` requires `verdict.get("trust_anchored") is True`.
+  - Isolated authoritative consensus computation strictly to trust-anchored participants (`"trust_anchored": True`), added `MEMPOOL_UNANCHORED_PROVISIONAL_METHOD` (`worker_unanchored_provisional`) to `NON_AUTHORITATIVE_AUDIT_METHODS` for unanchored newcomer materialization, and immediately slashed unanchored severe outliers (`deviation >= 40.0`) so pre-stuffed Sybils can neither outvote trusted anchors nor leak smears to `/api/reports` or graduate.
+  - Added anti-lockout claim/submit rescue allowing trust-anchored workers to claim awaiting-anchor jobs even after unanchored workers fill quorum or claim their model family, capped unanchored staged/leased slots per job at `compute_effective_quorum(job)`, and enforced a per-IP sliding-window claim rate limit (`PUBLIC_CLAIM_LIMIT_PER_MIN = 60`) for unanchored callers.
+- **Bounded `credence_verify_and_anchor` Violations & Rate Limit (`P1`, `credence/server/mcp/{anchor_service,eval_tools}.py`)**:
+  - Enforced `MAX_ANCHOR_VIOLATIONS = 100` (returning `status="rejected"` on oversized lists) and a `20/min` per-IP sliding-window rate limit (`PUBLIC_ANCHOR_LIMIT_PER_MIN = 20`, returning `status="rate_limited"`) for unauthenticated remote HTTP callers.
+
+### Tests
+- Added end-to-end ASGI/MCP regression tests covering the 3-key Sybil quorum attack, pre-stuffing smear + lockout rescue + Sybil slashing, zero Sybil graduation loop, honest volunteer graduation, per-IP claim rate limiting, and `credence_verify_and_anchor` violation/rate caps; scrubbed `CREDENCE_TRUSTED_WORKER_PUBKEYS` and reset claim/anchor limiters in `tests/conftest.py`; aligned existing mempool consensus tests to provide trusted anchors.
+
 ## [2.35.1] - 2027-01-01
 
 ### Fixed

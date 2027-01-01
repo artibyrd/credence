@@ -184,6 +184,7 @@ async def test_worker_daemon_single_job_lifecycle(tmp_path: Path, monkeypatch: p
 
     key_file = str(tmp_path / "worker.key")
     ident = load_or_create_node_identity(key_file)
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", ident.public_key_hex)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
