@@ -225,6 +225,14 @@ async def init_db(engine: AsyncEngine | None = None) -> None:
 
     async with target_engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
+        # Ensure performance indexes exist on pre-existing DBs restored from backups
+        await conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_feeditem_discovered_at ON feeditem (discovered_at);")
+        await conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_feeditem_processing_status ON feeditem (processing_status);"
+        )
+        await conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_audit_evaluation_method ON audit (evaluation_method);"
+        )
 
 
 @asynccontextmanager

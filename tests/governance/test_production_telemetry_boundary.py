@@ -373,9 +373,11 @@ def test_zero_fake_webcrypto_verification_flows(web_dir: Path) -> None:
 @pytest.mark.governance
 def test_zero_fake_success_on_network_catch(web_dir: Path) -> None:
     """Assert catch blocks on admin and foundation surfaces do not simulate success."""
-    admin_index = web_dir / "admin.credence.run" / "index.html"
-    if admin_index.exists():
-        content = admin_index.read_text(encoding="utf-8")
+    admin_files = [
+        p for p in [web_dir / "admin.credence.run" / "index.html", *_page_js_files(web_dir, "admin-")] if p.exists()
+    ]
+    for p in admin_files:
+        content = p.read_text(encoding="utf-8")
         assert "saved locally" not in content.lower(), (
             "Catch blocks must not display fake 'saved locally' success toasts on backend failure"
         )
@@ -778,3 +780,172 @@ def test_zero_dev_cloudrun_leak_or_mock_workers_in_web_assets(web_dir: Path) -> 
             if token in content:
                 violations.append((str(asset_path.relative_to(web_dir.parent)), token))
     assert not violations, f"Environment isolation / zero-mock boundary violation detected in web assets: {violations}"
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_docs_formatters_inline_html_sanitization_and_doc_loader_css_escape(tmp_path: Path) -> None:
+    """P1-6: Node ES-module tests for credence-docs formatters.js inline HTML sanitization and doc-loader.js CSS.escape."""
+    docs_root = REPO_ROOT.parent / "credence-docs"
+    formatters_js = docs_root / "modules" / "formatters.js"
+    doc_loader_js = docs_root / "modules" / "doc-loader.js"
+    if not formatters_js.is_file() or not doc_loader_js.is_file():
+        pytest.skip("Sibling credence-docs repository not present in workspace")
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node binary must be available on PATH"
+
+    runner = tmp_path / "test_docs_p1_6.mjs"
+    runner.write_text(
+        f"""
+import assert from 'node:assert/strict';
+
+const cssEscapeCalls = [];
+const querySelectorCalls = [];
+
+function cssEscapeSpec(val) {{
+  cssEscapeCalls.push(val);
+  return String(val).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
+}}
+
+function validateQuotedAttrSelector(selector) {{
+  // Mirrors browser CSSOM behavior: unescaped quotes inside [attr="..."] throw SyntaxError.
+  const quoted = selector.match(/^[^\\[]*\\[[a-zA-Z0-9_-]+="(.*)"\\]$/);
+  if (!quoted) {{
+    throw new SyntaxError(`Invalid selector syntax: ${{selector}}`);
+  }}
+  const inner = quoted[1];
+  for (let i = 0; i < inner.length; i += 1) {{
+    if (inner[i] === '\\\\') {{
+      i += 1;
+      continue;
+    }}
+    if (inner[i] === '"') {{
+      throw new SyntaxError(`Unescaped quote in CSS selector: ${{selector}}`);
+    }}
+  }}
+}}
+
+globalThis.window = {{
+  location: {{ hostname: 'docs.credence.run', pathname: '/', href: 'https://docs.credence.run/' }},
+  pageYOffset: 0,
+  addEventListener() {{}},
+  scrollTo() {{}},
+}};
+globalThis.requestAnimationFrame = (cb) => cb();
+globalThis.document = {{
+  addEventListener() {{}},
+  getElementById() {{
+    return null;
+  }},
+  querySelector(selector) {{
+    querySelectorCalls.push(selector);
+    validateQuotedAttrSelector(selector);
+    return null;
+  }},
+}};
+globalThis.CSS = {{ escape: cssEscapeSpec }};
+
+const {{ formatInline }} = await import({json.dumps(formatters_js.as_uri())});
+const {{ scrollToAnchor }} = await import({json.dumps(doc_loader_js.as_uri())});
+
+// 1. formatInline must sanitize dangerous inline HTML tags, event handlers, and javascript: URIs
+const scriptRes = formatInline('Hello <script>window.__xss=1</script> world');
+assert.ok(!/<script/i.test(scriptRes), `Expected <script> stripped, got: ${{scriptRes}}`);
+assert.ok(!scriptRes.includes('window.__xss'), `Expected script body stripped, got: ${{scriptRes}}`);
+assert.ok(!/<\\/script/i.test(scriptRes), `Expected </script> stripped, got: ${{scriptRes}}`);
+
+const imgRes = formatInline('Bad <img src=x onerror="window.__xss=1"> img');
+assert.ok(!/onerror\\s*=/i.test(imgRes), `Expected onerror stripped, got: ${{imgRes}}`);
+
+const jsHrefRes = formatInline('Click <a href="javascript:alert(1)">here</a>');
+assert.ok(!/javascript:/i.test(jsHrefRes), `Expected javascript: URI neutralized, got: ${{jsHrefRes}}`);
+assert.ok(jsHrefRes.includes('href="#"'), `Expected href="#" fallback, got: ${{jsHrefRes}}`);
+
+const iframeRes = formatInline('Frame <iframe src="https://evil.example"></iframe> end');
+assert.ok(!/<iframe/i.test(iframeRes), `Expected <iframe> stripped, got: ${{iframeRes}}`);
+
+const safeRes = formatInline('Safe <span class="pill">OK</span> <mark>key</mark> online=true `<script>alert(1)</script>`');
+assert.ok(safeRes.includes('<span class="pill">OK</span>'), `Expected safe <span> preserved, got: ${{safeRes}}`);
+assert.ok(safeRes.includes('<mark>key</mark>'), `Expected safe <mark> preserved, got: ${{safeRes}}`);
+assert.ok(safeRes.includes('online=true'), `Expected prose online=true preserved, got: ${{safeRes}}`);
+assert.ok(safeRes.includes('<code>&lt;script&gt;alert(1)&lt;/script&gt;</code>'), `Expected code span escaped, got: ${{safeRes}}`);
+
+// 2. scrollToAnchor must escape special characters with CSS.escape(cleanId)
+const originalSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = () => 0;
+try {{
+  const payload1 = 'section"] , body[data-x="1';
+  scrollToAnchor(`#${{payload1}}`);
+  assert.ok(cssEscapeCalls.includes(payload1), `Expected CSS.escape called with ${{payload1}}`);
+  assert.ok(querySelectorCalls.length >= 2, 'Expected document.querySelector to be invoked with escaped selectors');
+
+  const payload2 = 'inv:1.2[beta]"quote';
+  scrollToAnchor(payload2);
+  assert.ok(cssEscapeCalls.includes(payload2), `Expected CSS.escape called with ${{payload2}}`);
+
+  // Also verify graceful Node fallback when globalThis.CSS is absent
+  delete globalThis.CSS;
+  scrollToAnchor('#fallback"quote[1]:test');
+}} finally {{
+  globalThis.setTimeout = originalSetTimeout;
+}}
+
+process.stdout.write(JSON.stringify({{ ok: true, cssEscapeCalls: cssEscapeCalls.length, querySelectorCalls: querySelectorCalls.length }}));
+""".strip(),
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run([node_bin, str(runner)], capture_output=True, text=True, check=False, timeout=20)
+    assert proc.returncode == 0, f"Node P1-6 docs test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    result = json.loads(proc.stdout)
+    assert result["ok"] is True
+
+
+@pytest.mark.governance
+@pytest.mark.unit
+def test_admin_cockpit_extraction_zero_hardcoded_tenant_and_zero_innerhtml(web_dir: Path) -> None:
+    """P1-1: admin.credence.run extracts JS to <500-LOC admin-init.js with zero innerHTML, zero InMaricopa, zero Gemini 3.7."""
+    admin_html = web_dir / "admin.credence.run" / "index.html"
+    admin_js = web_dir / "assets" / "pages" / "admin-init.js"
+    assert admin_html.is_file(), "web/admin.credence.run/index.html must exist"
+    assert admin_js.is_file(), "web/assets/pages/admin-init.js must exist"
+
+    html_text = admin_html.read_text(encoding="utf-8")
+    js_text = admin_js.read_text(encoding="utf-8")
+
+    # 1. Extracted ES module script tag & zero inline JS blocks in admin.credence.run/index.html
+    assert "/assets/pages/admin-init.js" in html_text, (
+        "admin.credence.run/index.html must load /assets/pages/admin-init.js"
+    )
+    inline_scripts = [
+        m.group(2).strip()
+        for m in re.finditer(r"<script([^>]*)>(.*?)</script>", html_text, re.DOTALL)
+        if "src=" not in m.group(1) and "application/ld+json" not in m.group(1) and m.group(2).strip()
+    ]
+    assert inline_scripts == [], "admin.credence.run/index.html must contain zero inline JS script blocks"
+
+    # 2. Cohesive <500 LOC module, zero innerHTML sinks, uses dom-safety.js
+    js_lines = js_text.splitlines()
+    assert len(js_lines) < 500, f"admin-init.js must be <500 LOC, got {len(js_lines)}"
+    assert ".innerHTML" not in js_text, (
+        "admin-init.js must use safe DOM builders from dom-safety.js, zero innerHTML sinks"
+    )
+    assert "./dom-safety.js" in js_text, "admin-init.js must import safe DOM helpers from ./dom-safety.js"
+
+    # 3. Zero hardcoded tenant sentinel strings, zero stale Gemini 3.7, zero static fake ACTIVE (300s)
+    combined = html_text + "\n" + js_text
+    assert "InMaricopa.com" not in combined, "admin cockpit must not hardcode tenant 'InMaricopa.com'"
+    assert "Gemini 3.7" not in combined, "admin cockpit must not contain stale 'Gemini 3.7' model labels"
+    assert "ACTIVE (300s)" not in html_text, "admin cockpit must not hardcode static 'ACTIVE (300s)' badge"
+
+    # 4. Dynamic endpoints & POST export-pack contract
+    for required_endpoint in (
+        "/api/sifter/status",
+        "/api/boredom/status",
+        "/api/feeds/sentinels",
+        "/api/mesh/status",
+        "/api/node/stats",
+        "/api/db/export-pack",
+    ):
+        assert required_endpoint in js_text, f"admin-init.js must hydrate/invoke {required_endpoint}"

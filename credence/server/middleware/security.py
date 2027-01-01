@@ -8,6 +8,7 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeGuard
 
@@ -35,8 +36,11 @@ _PROXY_FORWARDING_HEADERS: tuple[str, ...] = (
     "x-real-ip",
 )
 
-# Cloudflare Access RS256 JWKS verification constants
+# Cloudflare Access & Google OIDC RS256 JWKS verification constants
 _CF_TEAM_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$")
+_GOOGLE_OIDC_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+_GOOGLE_OIDC_ISSUERS: frozenset[str] = frozenset({"accounts.google.com", "https://accounts.google.com"})
+_AUDIENCE_SPLIT_RE = re.compile(r"[,|\s]+")
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CF_JWT_MAX_BYTES = 16_384
 _CF_JWT_CLOCK_LEEWAY_SECONDS = 30.0
@@ -62,9 +66,15 @@ _JWKS_CACHE: dict[str, _JwksCacheEntry] = {}
 
 
 def clear_cf_access_jwks_cache() -> None:
-    """Clear the cached Cloudflare Access JWKS entries (primarily for tests/key rotation)."""
+    """Clear the cached Cloudflare Access / Google OIDC JWKS entries (primarily for tests/key rotation)."""
     with _JWKS_LOCK:
         _JWKS_CACHE.clear()
+
+
+def clear_google_oidc_jwks_cache() -> None:
+    """Clear the cached Google OIDC JWKS entry."""
+    with _JWKS_LOCK:
+        _JWKS_CACHE.pop(_GOOGLE_OIDC_JWKS_URL, None)
 
 
 def _get_header(headers: Any, name: str) -> str:
@@ -130,12 +140,8 @@ def _validate_cf_team_domain(raw_domain: str | None) -> str | None:
     return normalized
 
 
-def _fetch_cf_access_jwks(team_domain: str) -> list[dict[str, Any]]:
-    """Fetch Cloudflare Access RSA JWKS from the validated team domain (bounded, no redirects)."""
-    valid_domain = _validate_cf_team_domain(team_domain)
-    if not valid_domain:
-        return []
-    url = f"https://{valid_domain}/cdn-cgi/access/certs"
+def _fetch_jwks_url(url: str) -> list[dict[str, Any]]:
+    """Fetch RSA JWKS JSON from a trusted HTTPS URL (bounded timeout/size, redirects disabled)."""
     try:
         resp = httpx.get(url, timeout=_JWKS_FETCH_TIMEOUT_SECONDS, follow_redirects=False)
         if resp.status_code != 200 or len(resp.content) > _JWKS_MAX_RESPONSE_BYTES:
@@ -146,6 +152,19 @@ def _fetch_cf_access_jwks(team_domain: str) -> list[dict[str, Any]]:
         return [k for k in data["keys"] if isinstance(k, dict)]
     except Exception:
         return []
+
+
+def _fetch_cf_access_jwks(team_domain: str) -> list[dict[str, Any]]:
+    """Fetch Cloudflare Access RSA JWKS from the validated team domain (bounded, no redirects)."""
+    valid_domain = _validate_cf_team_domain(team_domain)
+    if not valid_domain:
+        return []
+    return _fetch_jwks_url(f"https://{valid_domain}/cdn-cgi/access/certs")
+
+
+def _fetch_google_oidc_jwks() -> list[dict[str, Any]]:
+    """Fetch Google OAuth2 v3 RSA JWKS certs (bounded, no redirects)."""
+    return _fetch_jwks_url(_GOOGLE_OIDC_JWKS_URL)
 
 
 def _find_rsa_jwk(keys: list[dict[str, Any]], kid: str) -> dict[str, Any] | None:
@@ -165,13 +184,17 @@ def _find_rsa_jwk(keys: list[dict[str, Any]], kid: str) -> dict[str, Any] | None
     return None
 
 
-def _get_cf_access_jwk(team_domain: str, kid: str) -> dict[str, Any] | None:
+def _get_cached_rsa_jwk(
+    cache_key: str,
+    kid: str,
+    fetcher: Callable[[], list[dict[str, Any]]],
+) -> dict[str, Any] | None:
     """Resolve an RSA JWK from bounded TTL cache with unknown-kid refresh rate limiting."""
     mono_now = time.monotonic()
     should_fetch = False
 
     with _JWKS_LOCK:
-        entry = _JWKS_CACHE.get(team_domain)
+        entry = _JWKS_CACHE.get(cache_key)
         if entry is not None:
             within_ttl = entry.fetched_at is not None and (mono_now - entry.fetched_at) < _JWKS_CACHE_TTL_SECONDS
             if within_ttl and entry.keys:
@@ -184,18 +207,18 @@ def _get_cf_access_jwk(team_domain: str, kid: str) -> dict[str, Any] | None:
             entry.last_attempt_at = mono_now
             should_fetch = True
         else:
-            _JWKS_CACHE[team_domain] = _JwksCacheEntry(keys=[], fetched_at=None, last_attempt_at=mono_now)
+            _JWKS_CACHE[cache_key] = _JwksCacheEntry(keys=[], fetched_at=None, last_attempt_at=mono_now)
             should_fetch = True
 
     if not should_fetch:
         return None
 
-    fetched_keys = _fetch_cf_access_jwks(team_domain)
+    fetched_keys = fetcher()
     finish_now = time.monotonic()
     with _JWKS_LOCK:
-        existing = _JWKS_CACHE.get(team_domain)
+        existing = _JWKS_CACHE.get(cache_key)
         if fetched_keys:
-            _JWKS_CACHE[team_domain] = _JwksCacheEntry(
+            _JWKS_CACHE[cache_key] = _JwksCacheEntry(
                 keys=fetched_keys,
                 fetched_at=finish_now,
                 last_attempt_at=finish_now,
@@ -204,6 +227,16 @@ def _get_cf_access_jwk(team_domain: str, kid: str) -> dict[str, Any] | None:
         if existing is not None:
             existing.last_attempt_at = finish_now
         return None
+
+
+def _get_cf_access_jwk(team_domain: str, kid: str) -> dict[str, Any] | None:
+    """Resolve a Cloudflare Access RSA JWK from bounded TTL cache."""
+    return _get_cached_rsa_jwk(team_domain, kid, lambda: _fetch_cf_access_jwks(team_domain))
+
+
+def _get_google_oidc_jwk(kid: str) -> dict[str, Any] | None:
+    """Resolve a Google OIDC RSA JWK from bounded TTL cache."""
+    return _get_cached_rsa_jwk(_GOOGLE_OIDC_JWKS_URL, kid, _fetch_google_oidc_jwks)
 
 
 def _rsa_public_key_from_jwk(jwk: dict[str, Any]) -> rsa.RSAPublicKey:
@@ -304,6 +337,100 @@ def _verify_cf_access_jwt(token: str, allowed_emails: set[str]) -> str | None:
     verified_email = raw_email.strip().lower()
     if not verified_email or verified_email not in allowed_emails:
         return None
+    return verified_email
+
+
+def verify_google_oidc_jwt(
+    token: str,
+    expected_email: str | None,
+    expected_audience: str | None,
+    *,
+    jwks_keys: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Cryptographically verify a Google OIDC RS256 Bearer JWT (e.g. Cloud Scheduler).
+
+    Returns the verified lowercased service account email when all cryptographic and claim
+    checks succeed, or None (fail-closed) on any mismatch or missing configuration.
+    """
+    clean_email = (expected_email or "").strip().lower()
+    allowed_audiences = [aud for aud in _AUDIENCE_SPLIT_RE.split((expected_audience or "").strip()) if aud]
+    if not clean_email or not allowed_audiences:
+        return None
+    if not token or len(token) > _CF_JWT_MAX_BYTES:
+        return None
+
+    parts = token.split(".")
+    if len(parts) != 3 or not all(parts):
+        return None
+
+    try:
+        header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+        payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+        signature = _b64url_decode(parts[2])
+    except Exception:
+        return None
+
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        return None
+
+    alg = header.get("alg")
+    kid = header.get("kid")
+    if not isinstance(alg, str) or alg != "RS256":
+        return None
+    if not isinstance(kid, str) or not kid.strip():
+        return None
+
+    jwk = _find_rsa_jwk(jwks_keys, kid) if jwks_keys is not None else _get_google_oidc_jwk(kid)
+    if jwk is None:
+        return None
+
+    try:
+        public_key = _rsa_public_key_from_jwk(jwk)
+        signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+        public_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+    except (InvalidSignature, ValueError, TypeError):
+        return None
+
+    iss = payload.get("iss")
+    if not isinstance(iss, str) or iss not in _GOOGLE_OIDC_ISSUERS:
+        return None
+
+    raw_aud = payload.get("aud")
+    if isinstance(raw_aud, str):
+        aud_ok = any(_const_time_eq(raw_aud, allowed) for allowed in allowed_audiences)
+    elif isinstance(raw_aud, list):
+        aud_ok = any(
+            isinstance(a, str) and any(_const_time_eq(a, allowed) for allowed in allowed_audiences) for a in raw_aud
+        )
+    else:
+        aud_ok = False
+    if not aud_ok:
+        return None
+
+    if payload.get("email_verified") is not True:
+        return None
+
+    raw_email = payload.get("email")
+    if not isinstance(raw_email, str):
+        return None
+    verified_email = raw_email.strip().lower()
+    if not verified_email or not _const_time_eq(verified_email, clean_email):
+        return None
+
+    now = time.time()
+    exp = payload.get("exp")
+    if not _is_finite_number(exp) or now > float(exp) + _CF_JWT_CLOCK_LEEWAY_SECONDS:
+        return None
+
+    iat = payload.get("iat")
+    if not _is_finite_number(iat) or float(iat) > now + _CF_JWT_CLOCK_LEEWAY_SECONDS or float(iat) > float(exp):
+        return None
+
+    if "nbf" in payload:
+        nbf = payload.get("nbf")
+        if not _is_finite_number(nbf) or float(nbf) > now + _CF_JWT_CLOCK_LEEWAY_SECONDS or float(nbf) > float(exp):
+            return None
+
     return verified_email
 
 
@@ -440,11 +567,36 @@ def _check_admin_auth(request: Any) -> bool:
     return bool(info.get("authenticated", False) and info.get("role") == "OPERATOR")
 
 
+def _check_cron_or_admin_auth(request: Any) -> bool:
+    """Verify either operator admin credentials OR a verified Google Cloud Scheduler OIDC Bearer JWT."""
+    if _check_admin_auth(request):
+        return True
+
+    headers = getattr(request, "headers", {})
+    auth_header = _get_header(headers, "authorization")
+    if not auth_header.lower().startswith("bearer "):
+        return False
+
+    token = auth_header[7:].strip()
+    if not token:
+        return False
+
+    verified_email = verify_google_oidc_jwt(
+        token,
+        expected_email=settings.CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL,
+        expected_audience=settings.CREDENCE_CRON_AUDIENCE,
+    )
+    return verified_email is not None
+
+
 __all__ = [
     "OperatorAuthError",
     "SecurityHeadersMiddleware",
     "_check_admin_auth",
+    "_check_cron_or_admin_auth",
     "clear_cf_access_jwks_cache",
+    "clear_google_oidc_jwks_cache",
     "get_auth_identity",
     "require_operator",
+    "verify_google_oidc_jwt",
 ]

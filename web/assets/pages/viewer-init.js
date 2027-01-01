@@ -10,7 +10,9 @@ import { escapeHtml, escapeAttr } from './dom-safety.js';
 import {
   decodeBase64UrlUtf8,
   fetchDynamicCorpus,
+  fetchLiveCorpus,
   fetchReportByHashOrUrl,
+  fetchStaticCorpus,
   findCorpusReport,
   getApiBaseUrl,
   getDynamicCorpus,
@@ -178,12 +180,18 @@ export function loadRandomReport() {
   showToast(`Loaded random audit: ${chosen.title || sha}`);
 }
 
+let pendingLiveCorpusPromise = null;
+
 export async function loadReportByHash(hash) {
   closeDiscoveryDrawer();
   const hashStr = String(hash || '').trim();
   if (!hashStr) return;
 
-  const matched = await fetchReportByHashOrUrl(hashStr);
+  let matched = await fetchReportByHashOrUrl(hashStr);
+  if (!matched && pendingLiveCorpusPromise) {
+    await pendingLiveCorpusPromise;
+    matched = findCorpusReport(hashStr);
+  }
   if (matched) {
     const queryId = matched.content_sha256 || matched.url || matched.id || hashStr;
     const hq = document.getElementById('header-query');
@@ -380,8 +388,20 @@ async function initViewer() {
     setViewMode(viewParam);
   }
 
-  await fetchDynamicCorpus();
+  // Load static ./reports.json first so requested reports route & verify immediately
+  await fetchStaticCorpus();
   renderPublisherQuickPills();
+
+  // Merge live /api/reports?limit=50 in the background with a 2.5s AbortController timeout
+  pendingLiveCorpusPromise = fetchLiveCorpus(2500)
+    .then((corpus) => {
+      renderPublisherQuickPills();
+      return corpus;
+    })
+    .finally(() => {
+      pendingLiveCorpusPromise = null;
+    });
+
   await handleLocationRouting();
   window.addEventListener('hashchange', () => {
     void handleLocationRouting();

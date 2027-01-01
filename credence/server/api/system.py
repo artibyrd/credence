@@ -6,7 +6,11 @@ from typing import Any
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from credence.db import get_async_session, init_db
-from credence.server.middleware.security import _check_admin_auth, get_auth_identity
+from credence.server.middleware.security import (
+    _check_admin_auth,
+    _check_cron_or_admin_auth,
+    get_auth_identity,
+)
 from credence.server.middleware.telemetry import global_telemetry
 
 logger = logging.getLogger("credence.server.api")
@@ -104,9 +108,13 @@ async def api_root_index(request: Any) -> Any:
 
 async def api_get_mesh_status(request: Any) -> Any:
     """REST API: Get live P2P mesh status, Peer Hunger mode, target degree, and connected peers."""
+    from sqlalchemy import or_
+    from sqlmodel import col, func, select
+
     from credence.config import settings
     from credence.identity import load_or_create_node_identity
     from credence.mesh.hardware_guard import compute_max_mesh_peers
+    from credence.models import PeerMetric
 
     identity = load_or_create_node_identity()
     max_peers, target_degree, hunger_mode = compute_max_mesh_peers()
@@ -115,6 +123,16 @@ async def api_get_mesh_status(request: Any) -> Any:
         [s.strip() for s in settings.PEER_SEEDS.split(",") if s.strip()] if getattr(settings, "PEER_SEEDS", "") else []
     )
 
+    await init_db()
+    async with get_async_session() as session:
+        stmt_peers = select(func.count(col(PeerMetric.id))).where(
+            or_(
+                col(PeerMetric.traffic_class).in_(["FAST_LANE", "STANDARD"]),
+                col(PeerMetric.successful_heartbeats) > 0,
+            )
+        )
+        connected_peers_count = int((await session.exec(stmt_peers)).one() or 0)
+
     return JSONResponse(
         {
             "status": "online",
@@ -122,7 +140,7 @@ async def api_get_mesh_status(request: Any) -> Any:
             "peer_hunger": hunger_mode.upper(),
             "target_peer_degree": target_degree,
             "dynamic_max_peers": max_peers,
-            "connected_peers_count": max(len(seed_urls), 4 if seed_urls else 1),
+            "connected_peers_count": connected_peers_count,
             "profile": settings.CREDENCE_PROFILE.value if hasattr(settings, "CREDENCE_PROFILE") else "balanced",
             "seeds_count": len(seed_urls),
         }
@@ -255,6 +273,7 @@ async def api_germinate(request: Any) -> Any:
             status_code=401,
         )
 
+    from credence.config import CostProfile
     from credence.germinate import germinate_node
 
     body = {}
@@ -263,10 +282,30 @@ async def api_germinate(request: Any) -> Any:
             body = await request.json()
         except Exception:
             body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
 
-    burst = int(body.get("burst", request.query_params.get("burst", 3)))
+    raw_burst = body.get("burst", request.query_params.get("burst", 3))
+    if isinstance(raw_burst, bool):
+        return JSONResponse({"error": "Invalid 'burst': expected integer"}, status_code=400)
+    try:
+        burst = int(raw_burst)
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "Invalid 'burst': expected integer"}, status_code=400)
+    if burst < 0:
+        return JSONResponse({"error": "Invalid 'burst': must be >= 0"}, status_code=400)
+
     sync_mesh = bool(body.get("sync_mesh", request.query_params.get("sync_mesh", True)))
-    profile = body.get("profile", request.query_params.get("profile", None))
+    raw_profile = body.get("profile", request.query_params.get("profile", None))
+    profile: str | None = None
+    if raw_profile is not None and raw_profile != "":
+        if not isinstance(raw_profile, str):
+            return JSONResponse({"error": "Invalid 'profile': expected string"}, status_code=400)
+        try:
+            profile = CostProfile(raw_profile.strip().lower()).value
+        except ValueError:
+            valid = ", ".join(p.value for p in CostProfile)
+            return JSONResponse({"error": f"Unknown profile '{raw_profile}'. Valid: {valid}"}, status_code=400)
 
     await init_db()
     async with get_async_session() as session:
@@ -282,6 +321,12 @@ async def api_germinate(request: Any) -> Any:
 
 async def api_cron_boredom(request: Any) -> Any:
     """REST API: Cloud Scheduler autonomous periodic heartbeat execution with adaptive excitement."""
+    if not bool(_check_cron_or_admin_auth(request)):
+        return JSONResponse(
+            {"error": "Unauthorized: Verified Cloud Scheduler OIDC token or Administrator credentials required"},
+            status_code=401,
+        )
+
     from sqlmodel import col, func, select
 
     from credence.db import get_async_session, init_db
@@ -420,30 +465,25 @@ async def api_node_stats(request: Any) -> Any:
     db_size_bytes = db_path.stat().st_size if db_path.exists() else 0
     db_size_mb = round(db_size_bytes / (1024 * 1024), 2)
 
-    # Profile-anchored evaluation duration & throughput capacity across all deployment topologies
-    profile_name = getattr(settings, "CREDENCE_PROFILE", "BALANCED")
-    profile_str = profile_name.value if hasattr(profile_name, "value") else str(profile_name)
-    profile_key = profile_str.upper()
+    # Honest measured latency & observed throughput (zero hardcoded profile capacity floors)
+    raw_p50 = telemetry.get("latencies_ms", {}).get("p50")
+    req_total = int(telemetry.get("request_counts", {}).get("total", 0) or 0)
+    eval_duration_ms: float | None = (
+        round(float(raw_p50), 1)
+        if (
+            req_total > 0
+            and isinstance(raw_p50, (int, float))
+            and not isinstance(raw_p50, bool)
+            and float(raw_p50) > 0.0
+        )
+        else None
+    )
 
-    profile_eval_durations = {
-        "FREE": 120.0,
-        "BALANCED": 145.0,
-        "ULTRA": 850.0,
-    }
-    eval_duration_ms = profile_eval_durations.get(profile_key, 145.0)
-
-    # Rated pipeline capacity (audits/min = 60,000ms / eval_duration_ms)
-    rated_capacity_per_min = round(60000.0 / max(10.0, eval_duration_ms), 1)
-
-    # Rolling throughput velocity:
-    # On serverless/cold-boot container instances, uptime_seconds can be small.
-    # We strictly bound observed throughput by rated capacity and require steady runtime before computing rolling rate.
     uptime_seconds = float(telemetry.get("uptime_seconds", 0))
-    if uptime_seconds >= 600.0 and audits_today > 0:
-        uptime_mins = uptime_seconds / 60.0
-        eval_rate_per_min = round(min(rated_capacity_per_min, float(audits_today) / uptime_mins), 1)
+    if uptime_seconds >= 60.0 and audits_today > 0:
+        eval_rate_per_min = round(float(audits_today) / (uptime_seconds / 60.0), 1)
     else:
-        eval_rate_per_min = rated_capacity_per_min
+        eval_rate_per_min = 0.0
 
     return JSONResponse(
         {

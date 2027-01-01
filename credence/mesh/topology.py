@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import case
 from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -116,24 +117,40 @@ async def compute_epistemic_consensus_metrics(
             "galileo_convergence_pct": galileo_convergence_pct,
         }
 
-    public_audits: List[Audit] = []
-    public_violations: List[Violation] = []
+    public_viol_count = 0
+    viol_grounded = 0
     worker_rejections = 0
-    consensus_jobs: List[AuditJob] = []
+    explicit_deltas: List[float] = []
+    raw_verdicts: List[Optional[str]] = []
 
     try:
-        stmt_audits = select(Audit).where(public_audit_clause())
-        public_audits = list((await session.exec(stmt_audits)).all())
-    except Exception:
-        public_audits = []
-
-    try:
-        stmt_violations = (
-            select(Violation).join(Audit, col(Violation.audit_id) == col(Audit.id)).where(public_audit_clause())
+        stripped_quote = func.trim(
+            func.replace(
+                func.replace(
+                    func.replace(func.coalesce(col(Violation.quote_or_element), ""), "\n", ""),
+                    "\r",
+                    "",
+                ),
+                "\t",
+                "",
+            )
         )
-        public_violations = list((await session.exec(stmt_violations)).all())
+        grounded_case = case((func.length(stripped_quote) > 0, 1), else_=0)
+        stmt_violations = (
+            select(
+                func.count(col(Violation.id)),
+                func.coalesce(func.sum(grounded_case), 0),
+            )
+            .select_from(Violation)
+            .join(Audit, col(Violation.audit_id) == col(Audit.id))
+            .where(public_audit_clause())
+        )
+        viol_row = (await session.exec(stmt_violations)).one()
+        public_viol_count = max(0, int(viol_row[0] or 0))
+        viol_grounded = max(0, int(viol_row[1] or 0))
     except Exception:
-        public_violations = []
+        public_viol_count = 0
+        viol_grounded = 0
 
     try:
         stmt_rejections = select(func.coalesce(func.sum(col(WorkerRecord.grounding_rejections_count)), 0))
@@ -142,47 +159,98 @@ async def compute_epistemic_consensus_metrics(
         worker_rejections = 0
 
     try:
-        stmt_jobs = select(AuditJob).where(col(AuditJob.is_consensus_ready).is_(True))
-        consensus_jobs = list((await session.exec(stmt_jobs)).all())
+        stmt_deltas = (
+            select(col(Audit.score_delta))
+            .where(public_audit_clause(), col(Audit.score_delta).is_not(None))
+            .order_by(col(Audit.audited_at).desc(), col(Audit.id).desc())
+            .limit(500)
+        )
+        explicit_deltas = [float(d) for d in (await session.exec(stmt_deltas)).all() if d is not None]
     except Exception:
-        consensus_jobs = []
+        explicit_deltas = []
+
+    try:
+        stmt_jobs = (
+            select(col(AuditJob.consensus_verdict_json))
+            .where(
+                col(AuditJob.is_consensus_ready).is_(True),
+                col(AuditJob.consensus_verdict_json).is_not(None),
+            )
+            .order_by(col(AuditJob.created_at).desc(), col(AuditJob.id).desc())
+            .limit(500)
+        )
+        raw_verdicts = list((await session.exec(stmt_jobs)).all())
+    except Exception:
+        raw_verdicts = []
 
     # 1. Verbatim grounding quotient (measured strictly from observed citations/violations, else None)
-    viol_grounded = sum(1 for v in public_violations if (v.quote_or_element or "").strip())
-    total_citations = peer_total + len(public_violations) + worker_rejections
+    total_citations = peer_total + public_viol_count + worker_rejections
     if total_citations > 0:
         grounding_quotient = round(max(0.0, min(1.0, (peer_grounded + viol_grounded) / total_citations)), 4)
 
-    # 2. Score delta standard deviation (explicit revision score_delta or multi-audit content residuals)
-    explicit_deltas = [float(a.score_delta) for a in public_audits if a.score_delta is not None]
-    by_sha: Dict[str, List[Audit]] = {}
-    for audit in public_audits:
-        if audit.content_sha256:
-            by_sha.setdefault(audit.content_sha256, []).append(audit)
-    multi_groups = [grp for grp in by_sha.values() if len(grp) >= 2]
-
-    if len(explicit_deltas) >= 2:
-        score_delta_stdev = round(statistics.stdev(explicit_deltas), 3)
-    elif multi_groups:
-        residuals: List[float] = []
-        for grp in multi_groups:
-            mean_score = statistics.fmean(float(a.suspicion_score) for a in grp)
-            residuals.extend(float(a.suspicion_score) - mean_score for a in grp)
-        if len(residuals) >= 2:
-            score_delta_stdev = round(statistics.pstdev(residuals), 3)
-
-    # 3. Galileo convergence percentage (finalized consensus verdicts or multi-audit score band agreement)
     parsed_verdicts: List[Dict[str, Any]] = []
-    for job in consensus_jobs:
-        if not job.consensus_verdict_json:
+    for raw_verdict in raw_verdicts:
+        if not raw_verdict:
             continue
         try:
-            verdict_obj = json.loads(job.consensus_verdict_json)
+            verdict_obj = json.loads(raw_verdict)
             if isinstance(verdict_obj, dict):
                 parsed_verdicts.append(verdict_obj)
         except (TypeError, ValueError):
             continue
 
+    multi_group_rows: List[Any] = []
+    if len(explicit_deltas) < 2 or not parsed_verdicts:
+        try:
+            stmt_multi = (
+                select(
+                    col(Audit.content_sha256),
+                    func.count(col(Audit.id)),
+                    func.min(col(Audit.suspicion_score)),
+                    func.max(col(Audit.suspicion_score)),
+                )
+                .where(
+                    public_audit_clause(),
+                    col(Audit.content_sha256).is_not(None),
+                    col(Audit.content_sha256) != "",
+                )
+                .group_by(col(Audit.content_sha256))
+                .having(func.count(col(Audit.id)) >= 2)
+                .order_by(func.max(col(Audit.audited_at)).desc())
+                .limit(500)
+            )
+            multi_group_rows = list((await session.exec(stmt_multi)).all())
+        except Exception:
+            multi_group_rows = []
+
+    # 2. Score delta standard deviation (explicit revision score_delta or multi-audit content residuals)
+    if len(explicit_deltas) >= 2:
+        score_delta_stdev = round(statistics.stdev(explicit_deltas), 3)
+    elif multi_group_rows:
+        multi_shas = [str(row[0]) for row in multi_group_rows if row[0]]
+        scores_by_sha: Dict[str, List[float]] = {}
+        try:
+            stmt_group_scores = (
+                select(col(Audit.content_sha256), col(Audit.suspicion_score))
+                .where(public_audit_clause(), col(Audit.content_sha256).in_(multi_shas))
+                .order_by(col(Audit.audited_at).desc(), col(Audit.id).desc())
+                .limit(2500)
+            )
+            for sha_val, score_val in (await session.exec(stmt_group_scores)).all():
+                if sha_val:
+                    scores_by_sha.setdefault(str(sha_val), []).append(float(score_val))
+        except Exception:
+            scores_by_sha = {}
+
+        residuals: List[float] = []
+        for grp_scores in scores_by_sha.values():
+            if len(grp_scores) >= 2:
+                mean_score = statistics.fmean(grp_scores)
+                residuals.extend(s - mean_score for s in grp_scores)
+        if len(residuals) >= 2:
+            score_delta_stdev = round(statistics.pstdev(residuals), 3)
+
+    # 3. Galileo convergence percentage (finalized consensus verdicts or multi-audit score band agreement)
     if parsed_verdicts:
         converged_jobs = sum(
             1
@@ -190,13 +258,11 @@ async def compute_epistemic_consensus_metrics(
             if not v.get("provisional_galileo", False) and not v.get("galileo_escalated_nodes")
         )
         galileo_convergence_pct = round((converged_jobs / len(parsed_verdicts)) * 100.0, 2)
-    elif multi_groups:
+    elif multi_group_rows:
         converged_groups = sum(
-            1
-            for grp in multi_groups
-            if (max(float(a.suspicion_score) for a in grp) - min(float(a.suspicion_score) for a in grp)) <= 15.0
+            1 for _sha, _cnt, min_s, max_s in multi_group_rows if (float(max_s) - float(min_s)) <= 15.0
         )
-        galileo_convergence_pct = round((converged_groups / len(multi_groups)) * 100.0, 2)
+        galileo_convergence_pct = round((converged_groups / len(multi_group_rows)) * 100.0, 2)
 
     return {
         "grounding_quotient": grounding_quotient,

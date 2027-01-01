@@ -108,31 +108,44 @@ async def api_get_badge_svg(request: Any) -> Any:
 
 
 async def api_get_publisher_badge(request: Any) -> Any:
-    """REST API: Dynamic Publisher SVG badge endpoint."""
-    from credence.subjects.analytics import generate_publisher_svg_badge, get_domain_leaderboard
+    """REST API: Dynamic Publisher SVG badge endpoint (fails closed to grey UNAUDITED when 0 public audits exist)."""
+    import re
 
-    domain = request.path_params.get("domain", "reuters.com").replace(".svg", "")
+    from credence.ingestion.extractor import extract_root_domain
+    from credence.mesh.badges import generate_svg_badge
+    from credence.subjects.analytics import generate_publisher_svg_badge, get_publisher_analytics
+
+    raw_domain = re.sub(r"\.svg$", "", request.path_params.get("domain", ""), flags=re.IGNORECASE).strip()
     style = request.query_params.get("style", "pill")
     theme = request.query_params.get("theme", "dark")
 
-    dci_val = 85.0
-    status = "CLEAN"
-    await init_db()
-    async with get_async_session() as s:
-        ranks = await get_domain_leaderboard(s, category="best", limit=100)
-        for r in ranks:
-            if r.domain == domain:
-                dci_val = r.dci_score
-                status = r.trust_band
-                break
+    norm_domain = extract_root_domain(raw_domain)
+    display_domain = norm_domain if norm_domain != "unknown-domain" else (raw_domain or "unknown-domain")
 
-    svg = generate_publisher_svg_badge(
-        domain=domain,
-        dci_score=dci_val,
-        status=status,
-        style=style,
-        theme=theme,
-    )
+    profile = None
+    if norm_domain != "unknown-domain":
+        await init_db()
+        async with get_async_session() as s:
+            profile = await get_publisher_analytics(s, domain=norm_domain)
+
+    if profile is None or profile.total_audits <= 0:
+        svg = generate_svg_badge(
+            badge_id="publisher_unaudited",
+            node_alias=display_domain,
+            score_or_val="UNAUDITED",
+            style=style,
+            theme=theme,
+            custom_title=f"Credence • {display_domain}",
+            is_unlocked=False,
+        )
+    else:
+        svg = generate_publisher_svg_badge(
+            domain=profile.domain,
+            dci_score=profile.dci_score,
+            status=profile.trust_band,
+            style=style,
+            theme=theme,
+        )
     return Response(
         content=svg,
         media_type="image/svg+xml",

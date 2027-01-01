@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from sqlmodel import col, select
+from sqlmodel import col, func, select
 from starlette.responses import JSONResponse
 
 from credence.config import COST_PROFILES, CostProfile
@@ -146,17 +146,30 @@ async def api_audit_url(request: Any) -> Any:
     if not bool(_check_admin_auth(request)):
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
 
+    target_url: Optional[str] = None
     try:
         data = await request.json()
-        target_url = data.get("url")
+        if isinstance(data, dict):
+            target_url = data.get("url")
     except Exception:
+        pass
+    if not target_url:
         target_url = request.query_params.get("url")
 
     if not target_url:
         return JSONResponse({"error": "Missing 'url' parameter."}, status_code=400)
 
     prof_str = request.query_params.get("profile")
-    prof_cfg = COST_PROFILES.get(CostProfile(prof_str.lower())) if prof_str else None
+    prof_cfg = None
+    if prof_str is not None:
+        cleaned_prof = prof_str.strip().lower()
+        if not cleaned_prof:
+            return JSONResponse({"error": "Invalid 'profile' parameter: empty string."}, status_code=400)
+        try:
+            prof_enum = CostProfile(cleaned_prof)
+        except ValueError:
+            return JSONResponse({"error": f"Invalid 'profile' parameter: '{prof_str}'."}, status_code=400)
+        prof_cfg = COST_PROFILES.get(prof_enum)
 
     async with get_async_session() as s:
         report = await audit_url(target_url, session=s, profile_override=prof_cfg)
@@ -167,31 +180,57 @@ async def api_audit_url(request: Any) -> Any:
 
 async def api_reports(request: Any) -> Any:
     """REST API: Query recent audit reports with pagination."""
-    limit = int(request.query_params.get("limit", "20"))
+    raw_limit = request.query_params.get("limit", "20")
+    try:
+        limit = int(raw_limit)
+    except (TypeError, ValueError):
+        return JSONResponse({"error": f"Invalid 'limit' parameter: '{raw_limit}'."}, status_code=400)
     limit = max(1, min(100, limit))
 
     domain = request.query_params.get("domain", "").strip()
 
     await init_db()
     async with get_async_session() as s:
-        stmt = (
-            select(Audit, Snapshot)
+        dedup_key = func.coalesce(func.nullif(col(Snapshot.url), ""), col(Audit.content_sha256))
+        ranked_stmt: Any = (
+            select(
+                col(Audit.id).label("audit_id"),
+                col(Audit.audited_at).label("audited_at"),
+                func.row_number()
+                .over(
+                    partition_by=dedup_key,
+                    order_by=(col(Audit.audited_at).desc(), col(Audit.id).desc()),
+                )
+                .label("rn"),
+            )
+            .select_from(Audit)
             .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
             .where(public_audit_clause())
         )
         if domain:
-            stmt = stmt.where(col(Snapshot.url).like(f"%{domain}%"))
-        stmt = stmt.order_by(col(Audit.audited_at).desc())
+            ranked_stmt = ranked_stmt.where(col(Snapshot.url).like(f"%{domain}%"))
+        ranked_subq = ranked_stmt.subquery()
+
+        top_ids_subq = (
+            select(ranked_subq.c.audit_id)
+            .where(ranked_subq.c.rn == 1)
+            .order_by(ranked_subq.c.audited_at.desc(), ranked_subq.c.audit_id.desc())
+            .limit(limit)
+            .subquery()
+        )
+
+        stmt = (
+            select(Audit, Snapshot)
+            .join(top_ids_subq, col(Audit.id) == top_ids_subq.c.audit_id)
+            .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id), isouter=True)
+            .where(public_audit_clause())
+            .order_by(col(Audit.audited_at).desc(), col(Audit.id).desc())
+            .limit(limit)
+        )
         res = (await s.exec(stmt)).all()
 
-        seen_urls = set()
         reports = []
         for audit, snap in res:
-            target_url = snap.url if snap and snap.url else audit.content_sha256
-            if target_url in seen_urls:
-                continue
-            seen_urls.add(target_url)
-
             raw_title = snap.title if snap else ""
             clean_title = _format_clean_title(raw_title, snap.url if snap else "")
             source_type = _derive_source_type(audit.evaluation_method, audit.node_pubkey)
@@ -215,8 +254,6 @@ async def api_reports(request: Any) -> Any:
                     "evaluation_method": audit.evaluation_method,
                 }
             )
-            if len(reports) >= limit:
-                break
 
         return JSONResponse(
             {

@@ -1,7 +1,7 @@
 """Real-Time Epistemic Feed Sifter Background Daemon for Credence.
 
 Continuously monitors subscribed feeds, calculates dynamic quality scores (F_j),
-evicts compromised feeds, executes Gemini 3.7 Flash audits with 4k thinking,
+evicts compromised feeds, executes multi-agent epistemic audits,
 and gossips signed attestations across the P2P mesh.
 """
 
@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import signal
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
 
 from rich.console import Console
 from rich.table import Table
@@ -20,8 +21,10 @@ from credence.config import COST_PROFILES, CostProfile
 from credence.db import get_async_session
 from credence.feeds.health import compute_feed_quality_score
 from credence.feeds.worker import FeedSyncSummary, sync_subscribed_feeds
+from credence.ingestion.extractor import extract_root_domain
 from credence.mesh.relay import MeshGossipRelay
-from credence.models import Audit, FeedItem, FeedSubscription, Snapshot, public_audit_clause
+from credence.models import Audit, FeedItem, FeedSubscription, Snapshot, Violation, public_audit_clause
+from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
 
 console = Console()
 
@@ -44,16 +47,86 @@ async def run_sifting_cycle(
     subscriptions = (await session.exec(stmt)).all()
 
     for sub in subscriptions:
-        domain_pattern = sub.feed_url.split("/")[2] if len(sub.feed_url.split("/")) > 2 else sub.feed_url
-        stmt_audits = (
-            select(Audit)
-            .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
-            .where(public_audit_clause(), col(Snapshot.url).like(f"%{domain_pattern}%"))
-            .limit(10)
+        root_dom = extract_root_domain(sub.feed_url)
+        domain_pattern = (
+            root_dom
+            if root_dom != "unknown-domain"
+            else (sub.feed_url.split("/")[2] if len(sub.feed_url.split("/")) > 2 else sub.feed_url)
         )
-        recent_audits = (await session.exec(stmt_audits)).all()
-        if recent_audits:
-            metrics = compute_feed_quality_score([], None)
+        stmt_audits = (
+            select(Audit, Snapshot)
+            .join(Snapshot, col(Audit.snapshot_id) == col(Snapshot.id))
+            .where(public_audit_clause(), col(Snapshot.url).ilike(f"%{domain_pattern}%"))
+            .order_by(col(Audit.audited_at).desc(), col(Audit.id).desc())
+            .limit(25)
+        )
+        candidate_rows = list((await session.exec(stmt_audits)).all())
+        matched_rows: List[Tuple[Audit, Snapshot]] = []
+        for audit_row, snap_row in candidate_rows:
+            if root_dom != "unknown-domain" and extract_root_domain(snap_row.url) != root_dom:
+                continue
+            matched_rows.append((audit_row, snap_row))
+            if len(matched_rows) >= 10:
+                break
+
+        if matched_rows:
+            audit_ids = [a.id for a, _ in matched_rows if a.id is not None]
+            viols_by_audit: Dict[int, List[SpecialistViolationFinding]] = {}
+            if audit_ids:
+                stmt_viols = select(Violation).where(col(Violation.audit_id).in_(audit_ids))
+                for v in (await session.exec(stmt_viols)).all():
+                    quote_text = v.quote_or_element or ""
+                    viols_by_audit.setdefault(v.audit_id, []).append(
+                        SpecialistViolationFinding(
+                            rule_id=v.rule_id,
+                            rule_uri=v.rule_uri,
+                            domain=v.domain,
+                            cluster_id=v.cluster_id,
+                            severity=max(1, min(5, int(v.severity))),
+                            confidence=max(0.0, min(1.0, float(v.confidence))),
+                            quote_or_element=quote_text,
+                            reasoning=v.reasoning or "",
+                            line_or_selector=v.line_or_selector,
+                            is_grounded=bool(quote_text.strip()),
+                        )
+                    )
+
+            hydrated_reports: List[AuditReport] = []
+            audited_dates: List[datetime] = []
+            article_titles: List[str] = []
+            for audit_row, snap_row in matched_rows:
+                raw_dt = audit_row.audited_at
+                norm_dt = (
+                    (raw_dt.replace(tzinfo=timezone.utc) if raw_dt.tzinfo is None else raw_dt.astimezone(timezone.utc))
+                    if raw_dt is not None
+                    else None
+                )
+                hydrated_reports.append(
+                    AuditReport(
+                        url=snap_row.url,
+                        content_sha256=audit_row.content_sha256,
+                        simhash_64=snap_row.simhash_64,
+                        audited_at=norm_dt or datetime.now(timezone.utc),
+                        suspicion_score=max(0.0, min(100.0, float(audit_row.suspicion_score))),
+                        suspicion_density=max(0.0, float(audit_row.suspicion_density)),
+                        confidence_score=max(0.0, min(1.0, float(audit_row.confidence_score))),
+                        classification=audit_row.classification,
+                        is_satire=audit_row.is_satire,
+                        content_type=audit_row.content_type,
+                        satire_notes=audit_row.satire_notes,
+                        violations=viols_by_audit.get(audit_row.id or -1, []),
+                    )
+                )
+                if norm_dt is not None:
+                    audited_dates.append(norm_dt)
+                if snap_row.title and snap_row.title.strip():
+                    article_titles.append(snap_row.title.strip())
+
+            metrics = compute_feed_quality_score(
+                hydrated_reports,
+                published_dates=audited_dates or None,
+                article_texts=article_titles or None,
+            )
             if metrics.composite_score_fj < 0.40 and sub.is_active:
                 sub.is_active = False
                 session.add(sub)
