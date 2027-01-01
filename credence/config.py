@@ -345,6 +345,7 @@ class Settings(BaseSettings):
     # Administrative Security & Alert Webhooks
     CREDENCE_ADMIN_API_KEY: Optional[str] = None
     CREDENCE_ADMIN_EMAILS: str = ""
+    CREDENCE_TRUSTED_WORKER_PUBKEYS: str = ""  # Comma-separated 64-hex Ed25519 pubkeys trusted as consensus anchors
     CREDENCE_TRUST_LOOPBACK: bool = False
     CREDENCE_EDGE_ORIGIN_SECRET: Optional[str] = None
     CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL: Optional[str] = None

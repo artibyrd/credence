@@ -376,9 +376,15 @@ async def test_vector_20_verify_and_anchor_timestamp_score_model_and_cache_isola
 @pytest.mark.asyncio
 async def test_p1_3_pre_quorum_isolation_and_untrusted_text_wrapping(
     slice3_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """P1-3 (N8): No pre-quorum completion wakeups (even for operator jobs), consensus-only reports, and <untrusted_source_text> wrapping."""
     w1, w2, w3 = slice3_identities["w1"], slice3_identities["w2"], slice3_identities["w3"]
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        f"{w1.public_key_hex},{w2.public_key_hex},{w3.public_key_hex}",
+    )
     url = "https://example.com/p1-3-isolation"
     prose = "The witness stated the contract was altered after signature without review."
     sha = compute_content_sha256(prose)

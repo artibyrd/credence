@@ -62,9 +62,13 @@ def isolate_static_web_catalog_exports(
 @pytest.fixture(autouse=True)
 def auto_hermetic_unit_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Scrub ambient LLM env vars and pre-loaded settings singleton fields during unit tests ($0.00, offline)."""
-    if request.node.get_closest_marker("unit") is not None:
-        from credence.config import settings
+    from credence.config import settings
 
+    # Scrub trust-anchor allowlist across all test tiers so local .env never leaks into mempool tests
+    monkeypatch.delenv("CREDENCE_TRUSTED_WORKER_PUBKEYS", raising=False)
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", "")
+
+    if request.node.get_closest_marker("unit") is not None:
         for var in (*_AMBIENT_LLM_KEY_VARS, *_AMBIENT_SECURITY_VARS):
             monkeypatch.delenv(var, raising=False)
         for attr in (*_AMBIENT_LLM_SETTINGS_ATTRS, *_AMBIENT_SECURITY_VARS):
@@ -75,14 +79,22 @@ def auto_hermetic_unit_env(request: pytest.FixtureRequest, monkeypatch: pytest.M
 def reset_governor_state():
     """Reset distributed state store and in-memory rate limiters before and after each test."""
     from credence.server.api.queue_guards import reset_public_enqueue_rate_limit
+    from credence.server.api.queue_trust import (
+        reset_public_anchor_rate_limit,
+        reset_public_claim_rate_limit,
+    )
     from credence.server.middleware.rate_limit import reset_rate_limiters
 
     reset_state_store()
     reset_rate_limiters()
     reset_public_enqueue_rate_limit()
+    reset_public_claim_rate_limit()
+    reset_public_anchor_rate_limit()
     yield
     reset_rate_limiters()
     reset_public_enqueue_rate_limit()
+    reset_public_claim_rate_limit()
+    reset_public_anchor_rate_limit()
 
 
 @pytest.fixture

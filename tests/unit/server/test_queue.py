@@ -72,11 +72,15 @@ def worker_identities(tmp_path: Path) -> dict[str, NodeIdentity]:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_enqueue_claim_and_submit_lifecycle(worker_identities: dict[str, NodeIdentity]):
+async def test_enqueue_claim_and_submit_lifecycle(
+    worker_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Verify complete end-to-end mempool lifecycle with signed claim proofs."""
     prose = "The article begins here. Secret sources said something outrageous. And here it concludes."
     sha = compute_content_sha256(prose)
     w1, w2, w3 = worker_identities["w1"], worker_identities["w2"], worker_identities["w3"]
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", f"{w1.public_key_hex},{w3.public_key_hex}")
 
     violation = SpecialistViolationFinding(
         rule_id="SPJ-1.1",
@@ -415,6 +419,7 @@ async def test_additive_db_migrations_add_mempool_and_domain_columns(tmp_path: P
 @pytest.mark.asyncio
 async def test_public_quorum_floor_and_pre_consensus_cache_isolation(
     worker_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """Public enqueues clamp quorum >= 3 across >= 2 families, never wedge legacy quorum-1 rows, and never leak pre-consensus Audit rows."""
     import json
@@ -422,6 +427,11 @@ async def test_public_quorum_floor_and_pre_consensus_cache_isolation(
     from sqlmodel import select
 
     w1, w2, w3 = worker_identities["w1"], worker_identities["w2"], worker_identities["w3"]
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        f"{w1.public_key_hex},{w2.public_key_hex},{w3.public_key_hex}",
+    )
     prose = "Verified municipal budget report with clean factual reporting throughout."
     sha = compute_content_sha256(prose)
     url = "https://example.com/public-quorum-floor"
@@ -540,11 +550,17 @@ async def test_public_quorum_floor_and_pre_consensus_cache_isolation(
 @pytest.mark.asyncio
 async def test_legacy_non_operator_quorum_1_row_never_wedges_and_requires_diversity(
     worker_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """A legacy non-operator job with target_quorum=1 remains claimable for 3 workers across >= 2 families."""
     from sqlmodel import select
 
     w1, w2, w3 = worker_identities["w1"], worker_identities["w2"], worker_identities["w3"]
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        f"{w1.public_key_hex},{w2.public_key_hex},{w3.public_key_hex}",
+    )
     prose = "Legacy mempool article prose for quorum floor verification."
     sha = compute_content_sha256(prose)
     url = "https://example.com/legacy-quorum-1"
@@ -793,3 +809,263 @@ def test_extract_client_ip_rightmost_hop_and_rate_limiter_bounds(monkeypatch: py
         ok, _ = limiter.check_and_record(client_id=f"198.51.100.{idx}")
         assert ok is True
     assert len(limiter._buckets) <= 4
+
+
+@pytest.mark.unit
+def test_trust_anchor_resolution_graduation_and_rate_limit_primitives(
+    worker_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Slice 1: Trust-anchor resolution, graduation gates, NON_AUTHORITATIVE_AUDIT_METHODS, and claim/anchor rate limits."""
+    from starlette.requests import Request
+
+    from credence.identity import GENESIS_NODE_PUBLIC_KEY_HEX
+    from credence.models import MEMPOOL_UNANCHORED_PROVISIONAL_METHOD, NON_AUTHORITATIVE_AUDIT_METHODS
+    from credence.server.api.queue_trust import (
+        PUBLIC_ANCHOR_LIMIT_PER_MIN,
+        PUBLIC_CLAIM_LIMIT_PER_MIN,
+        check_public_anchor_rate_limit,
+        check_public_claim_rate_limit,
+        is_trusted_consensus_anchor,
+        reset_public_anchor_rate_limit,
+        reset_public_claim_rate_limit,
+        resolve_trusted_worker_pubkeys,
+    )
+
+    assert MEMPOOL_UNANCHORED_PROVISIONAL_METHOD == "worker_unanchored_provisional"
+    assert MEMPOOL_UNANCHORED_PROVISIONAL_METHOD in NON_AUTHORITATIVE_AUDIT_METHODS
+    assert settings.CREDENCE_TRUSTED_WORKER_PUBKEYS == ""
+
+    w1, w2, w3 = worker_identities["w1"], worker_identities["w2"], worker_identities["w3"]
+    assert GENESIS_NODE_PUBLIC_KEY_HEX.lower() in resolve_trusted_worker_pubkeys()
+    assert load_or_create_node_identity().public_key_hex.lower() in resolve_trusted_worker_pubkeys()
+
+    # Fresh unknown worker is NOT trusted unless allowlisted or operator-submitted
+    assert is_trusted_consensus_anchor(w1.public_key_hex, None) is False
+    assert is_trusted_consensus_anchor(w1.public_key_hex, None, is_operator_submission=True) is True
+
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", f" {w1.public_key_hex.upper()} , invalid-key ")
+    assert w1.public_key_hex in resolve_trusted_worker_pubkeys()
+    assert is_trusted_consensus_anchor(w1.public_key_hex, None) is True
+    assert is_trusted_consensus_anchor(w2.public_key_hex, None) is False
+
+    # Graduation bar: >= 5 evals, quality >= 0.75, 0 slashes, 0 grounding rejections, concordant mean deviation
+    graduated = WorkerRecord(
+        worker_pubkey=w2.public_key_hex,
+        consensus_evaluations_count=5,
+        quality_score=0.75,
+        median_deviations_sum=10.0,
+        divergence_slashes_count=0,
+        grounding_rejections_count=0,
+    )
+    assert is_trusted_consensus_anchor(w2.public_key_hex, graduated) is True
+
+    for blocked_rec in (
+        WorkerRecord(worker_pubkey=w3.public_key_hex, consensus_evaluations_count=4, quality_score=0.90),
+        WorkerRecord(worker_pubkey=w3.public_key_hex, consensus_evaluations_count=5, quality_score=0.74),
+        WorkerRecord(
+            worker_pubkey=w3.public_key_hex,
+            consensus_evaluations_count=5,
+            quality_score=0.80,
+            divergence_slashes_count=1,
+        ),
+        WorkerRecord(
+            worker_pubkey=w3.public_key_hex,
+            consensus_evaluations_count=5,
+            quality_score=0.80,
+            grounding_rejections_count=1,
+        ),
+        WorkerRecord(
+            worker_pubkey=w3.public_key_hex,
+            consensus_evaluations_count=5,
+            quality_score=0.80,
+            median_deviations_sum=200.0,
+        ),
+    ):
+        assert is_trusted_consensus_anchor(w3.public_key_hex, blocked_rec) is False
+
+    # Per-IP claim (60/min) and anchor (20/min) sliding-window rate limits
+    reset_public_claim_rate_limit()
+    reset_public_anchor_rate_limit()
+    req_a = Request(
+        {"type": "http", "method": "POST", "path": "/api/queue/claim", "headers": [], "client": ("198.51.100.11", 1234)}
+    )
+    req_b = Request(
+        {"type": "http", "method": "POST", "path": "/api/queue/claim", "headers": [], "client": ("198.51.100.12", 1234)}
+    )
+
+    for _ in range(PUBLIC_CLAIM_LIMIT_PER_MIN):
+        assert check_public_claim_rate_limit(req_a) is True
+    assert check_public_claim_rate_limit(req_a) is False
+    assert check_public_claim_rate_limit(req_b) is True
+
+    for _ in range(PUBLIC_ANCHOR_LIMIT_PER_MIN):
+        assert check_public_anchor_rate_limit(req_a) is True
+    assert check_public_anchor_rate_limit(req_a) is False
+    assert check_public_anchor_rate_limit(req_b) is True
+
+    reset_public_claim_rate_limit()
+    reset_public_anchor_rate_limit()
+    assert check_public_claim_rate_limit(req_a) is True
+    assert check_public_anchor_rate_limit(req_a) is True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_verify_and_anchor_enforces_max_100_violations_and_20_per_min_rate_limit(
+    worker_identities: dict[str, NodeIdentity],
+):
+    """Slice 3 (Claude P1): credence_verify_and_anchor rejects >100 violations and rate-limits unauth HTTP callers at 20/min/IP."""
+    import json
+    from types import SimpleNamespace
+
+    from mcp.server.mcpserver import MCPServer
+    from starlette.requests import Request
+
+    from credence.server.api.queue_trust import PUBLIC_ANCHOR_LIMIT_PER_MIN, reset_public_anchor_rate_limit
+    from credence.server.mcp.eval_tools import _register_eval_tools
+
+    reset_public_anchor_rate_limit()
+    w1 = worker_identities["w1"]
+    url = "https://example.com/anchor-caps-target"
+    prose = "Municipal report with clean factual baseline text."
+    sha = compute_content_sha256(prose)
+    simhash = compute_simhash(prose)
+
+    async with get_async_session() as s:
+        s.add(
+            Snapshot(
+                url=url,
+                content_sha256=sha,
+                simhash_64=simhash,
+                clean_text_length=len(prose),
+                word_count=len(prose.split()),
+            )
+        )
+        await s.commit()
+
+    mcp_http = MCPServer(name="test_anchor_caps")
+    _register_eval_tools(mcp_http, transport_mode="http", include_privileged=False)
+    verify_fn = mcp_http._tool_manager._tools["credence_verify_and_anchor"].fn
+
+    req_ip_a = Request(
+        {"type": "http", "method": "POST", "path": "/mcp", "headers": [], "client": ("198.51.100.71", 5555)}
+    )
+    req_ip_b = Request(
+        {"type": "http", "method": "POST", "path": "/mcp", "headers": [], "client": ("198.51.100.72", 5555)}
+    )
+    req_op = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "headers": [(b"x-credence-admin-key", TEST_OPERATOR_KEY.encode("latin-1"))],
+            "client": ("198.51.100.71", 5555),
+        }
+    )
+    ctx_a = SimpleNamespace(_request_context=SimpleNamespace(request=req_ip_a))
+    ctx_b = SimpleNamespace(_request_context=SimpleNamespace(request=req_ip_b))
+    ctx_op = SimpleNamespace(_request_context=SimpleNamespace(request=req_op))
+
+    # 1. >100 violations rejected immediately (even for authenticated operator)
+    oversized_violations = [
+        {
+            "rule_id": "SPJ-1.1",
+            "quote_or_element": "Municipal report",
+            "severity": 2,
+            "reasoning": f"Flood item #{idx}",
+        }
+        for idx in range(101)
+    ]
+    res_oversized = json.loads(
+        await verify_fn(
+            url=url,
+            normalized_text=prose,
+            suspicion_score=90.0,
+            classification="DECEPTIVE",
+            violations=oversized_violations,
+            ctx=ctx_op,
+        )
+    )
+    assert res_oversized["status"] == "rejected"
+    assert "100" in res_oversized["error"]
+
+    # 2. Unauthenticated remote callers hit rate_limited on 21st call/min from same IP
+    signed_clean = sign_audit_report(
+        AuditReport(
+            url=url,
+            content_sha256=sha,
+            simhash_64=simhash,
+            suspicion_score=0.0,
+            suspicion_density=0.0,
+            confidence_score=0.95,
+            classification="CLEAN",
+            is_satire=False,
+            content_type="NEWS_ARTICLE",
+            violations=[],
+            evaluation_method="fastmcp_remote_worker_anchor",
+            evaluation_model="anthropic/claude-3-7-sonnet",
+        ),
+        w1,
+    )
+    for i in range(PUBLIC_ANCHOR_LIMIT_PER_MIN):
+        res_ok = json.loads(
+            await verify_fn(
+                url=url,
+                normalized_text=prose,
+                suspicion_score=0.0,
+                classification="CLEAN",
+                violations=[],
+                model_name="anthropic/claude-3-7-sonnet",
+                worker_pubkey=signed_clean.node_pubkey,
+                worker_signature=signed_clean.node_signature,
+                audited_at=signed_clean.audited_at.isoformat(),
+                ctx=ctx_a,
+            )
+        )
+        assert res_ok["status"] == "anchored", f"Call #{i + 1} failed unexpectedly: {res_ok}"
+
+    res_21 = json.loads(
+        await verify_fn(
+            url=url,
+            normalized_text=prose,
+            suspicion_score=0.0,
+            classification="CLEAN",
+            violations=[],
+            model_name="anthropic/claude-3-7-sonnet",
+            worker_pubkey=signed_clean.node_pubkey,
+            worker_signature=signed_clean.node_signature,
+            audited_at=signed_clean.audited_at.isoformat(),
+            ctx=ctx_a,
+        )
+    )
+    assert res_21["status"] == "rate_limited"
+
+    # Distinct IP and authenticated operator on the same IP are NOT blocked
+    res_b = json.loads(
+        await verify_fn(
+            url=url,
+            normalized_text=prose,
+            suspicion_score=0.0,
+            classification="CLEAN",
+            violations=[],
+            model_name="anthropic/claude-3-7-sonnet",
+            worker_pubkey=signed_clean.node_pubkey,
+            worker_signature=signed_clean.node_signature,
+            audited_at=signed_clean.audited_at.isoformat(),
+            ctx=ctx_b,
+        )
+    )
+    assert res_b["status"] == "anchored"
+
+    res_op = json.loads(
+        await verify_fn(
+            url=url,
+            normalized_text=prose,
+            suspicion_score=0.0,
+            classification="CLEAN",
+            violations=[],
+            ctx=ctx_op,
+        )
+    )
+    assert res_op["status"] == "anchored"

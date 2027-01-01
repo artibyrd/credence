@@ -488,8 +488,12 @@ async def test_vector11_slowloris_p1_interactive_lease_slicing(test_identity: No
 
 
 @pytest.mark.asyncio
-async def test_vector12_leaderboard_wash_auditing_and_token_inflation_blocked(test_identity: NodeIdentity):
+async def test_vector12_leaderboard_wash_auditing_and_token_inflation_blocked(
+    test_identity: NodeIdentity,
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Vector 12: Duplicate submission on completed job is rejected and tokens_donated is clamped."""
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", test_identity.public_key_hex)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         prose = "Genuine news prose with Target quote substring."
@@ -586,10 +590,19 @@ def test_vector14_corrupted_pem_injection_rejected(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_vector_15_zero_reputation_galileo_hijack_blocked(
-    tmp_path: Path, test_identity: NodeIdentity, secondary_identity: NodeIdentity
+    tmp_path: Path,
+    test_identity: NodeIdentity,
+    secondary_identity: NodeIdentity,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """Vector 15: Brand-new worker (Q_w=0.50) quoting benign sentence verbatim at score 95 cannot hijack clean quorum."""
     from credence.server.api.queue_guards import compute_consensus_verdict
+
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        f"{test_identity.public_key_hex},{secondary_identity.public_key_hex}",
+    )
 
     # 15a. Direct consensus check including confidence_score=1.0 bypass attempt
     direct_audits = [

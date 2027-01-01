@@ -25,9 +25,11 @@ from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
 from credence.pipeline.scoring import validate_score_and_classification_consistency
 from credence.pipeline.subagents import sanitize_untrusted_source_text, validate_grounded_quote
 from credence.server.api.queue_guards import MODEL_SLUG_REGEX, validate_violation_safety, validate_worker_pubkey
+from credence.server.api.queue_trust import check_public_anchor_rate_limit
 
 MAX_FUTURE_ANCHOR_SKEW = timedelta(minutes=5)
 MAX_PAST_ANCHOR_AGE = timedelta(days=365)
+MAX_ANCHOR_VIOLATIONS = 100
 
 
 def wrap_untrusted_mcp_text(value: Optional[str]) -> Optional[str]:
@@ -61,9 +63,19 @@ async def execute_verify_and_anchor(
     worker_pubkey: Optional[str] = None,
     worker_signature: Optional[str] = None,
     audited_at: Optional[str] = None,
+    http_request: Any = None,
 ) -> str:
     """Verify grounding, snapshot authenticity, and Ed25519 trust boundaries before anchoring."""
     can_sign_locally = is_stdio or is_operator
+    if not can_sign_locally and not check_public_anchor_rate_limit(http_request):
+        return json.dumps(
+            {
+                "status": "rate_limited",
+                "error": "Public anchor rate limit exceeded; retry later or authenticate as an operator.",
+            },
+            indent=2,
+        )
+
     clean_url = (url or "").strip()
 
     if not is_safe_url(clean_url, allow_local=is_stdio):
@@ -78,7 +90,17 @@ async def execute_verify_and_anchor(
     if not (0.0 <= float(suspicion_score) <= 100.0):
         return json.dumps({"status": "rejected", "error": "suspicion_score must be between 0.0 and 100.0"}, indent=2)
 
-    # 1. Validate violations: reject empty quotes, XSS markup, and ungrounded citations (G=1.00)
+    # 1. Validate violations: enforce count cap, reject empty quotes, XSS markup, and ungrounded citations (G=1.00)
+    if not isinstance(violations, list):
+        return json.dumps({"status": "rejected", "error": "violations must be a list"}, indent=2)
+    if len(violations) > MAX_ANCHOR_VIOLATIONS:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "error": f"violations list exceeds maximum allowed count ({MAX_ANCHOR_VIOLATIONS})",
+            },
+            indent=2,
+        )
     validated_violations: list[SpecialistViolationFinding] = []
     for v in violations:
         quote = str(v.get("quote_or_element", "") or "").strip()

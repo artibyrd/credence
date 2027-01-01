@@ -352,6 +352,7 @@ async def test_b1_pre_consensus_submission_does_not_leak_to_badge_history_or_pub
 ):
     """B1 regression: 1 anonymous key submitting grounded score 95 DECEPTIVE cannot poison badge SVG, history, reports, or Audit table before quorum 3."""
     w1, w2, w3 = admission_identities["w1"], admission_identities["w2"], admission_identities["w3"]
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", f"{w2.public_key_hex},{w3.public_key_hex}")
     url = "https://example.com/b1-pre-consensus-isolation"
     prose = (
         "City transit board approved the autumn bus timetable on Wednesday. "
@@ -713,9 +714,15 @@ async def test_vector_19_xff_spoofing_text_exemption_and_per_client_rate_limiter
 @pytest.mark.asyncio
 async def test_vector_17_and_18_mempool_expertise_telemetry_n4_n10_admission_gates(
     admission_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """Vectors 17 & 18 + N4 & N10: Quorum<3, text://, pre-consensus, and self-enqueued jobs block expertise/telemetry farming; anon enqueues ignore forged pubkeys; repeated FQDNs dedup."""
     w1, w2, w3 = admission_identities["w1"], admission_identities["w2"], admission_identities["w3"]
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        f"{w1.public_key_hex},{w2.public_key_hex},{w3.public_key_hex}",
+    )
     subject = "apiculture.equipment"
 
     async def _submit_clean_pass(
@@ -1127,3 +1134,499 @@ async def test_n3_dual_ingress_edge_auth_for_http_and_mempool_enqueue(
             },
         )
         assert res_unset_31.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_p0_s2_1_three_fresh_sybil_keys_cannot_finalize_public_quorum_or_mcp_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-S2-1 exact attack: 3 fresh Ed25519 keys x 3 model slugs on fastmcp-ide-session MUST NOT finalize consensus or serve completed on credence_check_url."""
+    monkeypatch.setattr(eval_tools_mod, "_MEMPOOL_WAIT_TIMEOUT_SECONDS", 0.05)
+
+    sybils = [load_or_create_node_identity(tmp_path / f"sybil_{i}.key") for i in range(3)]
+    url = "https://example.com/p0-s2-1-sybil-quorum"
+    prose = "Independent municipal audit confirms bridge repairs met safety standards."
+    sha = compute_content_sha256(prose)
+    simhash = compute_simhash(prose)
+
+    mcp_server = MCPServer(name="test_p0_s2_1_mcp")
+    _register_eval_tools(mcp_server, transport_mode="http", include_privileged=False)
+    check_fn = mcp_server._tool_manager._tools["credence_check_url"].fn
+    fake_req = Request(
+        {"type": "http", "method": "POST", "path": "/mcp", "headers": [], "client": ("198.51.100.91", 4321)}
+    )
+    fake_ctx = SimpleNamespace(_request_context=SimpleNamespace(request=fake_req))
+
+    with patch(
+        "credence.server.mcp.eval_tools.resolve_authoritative_enqueue_content",
+        new_callable=AsyncMock,
+        return_value=(prose, sha, None),
+    ):
+        enq_mcp = json.loads(await check_fn(url=url, ctx=fake_ctx))
+        assert enq_mcp["status"] == "queued"
+        job_id = enq_mcp["job_id"]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        slugs = ("openai/gpt-4o", "anthropic/claude-3-7-sonnet", "google/gemini-3.8-flash")
+        last_sub_payload: dict[str, Any] = {}
+        for ident, slug in zip(sybils, slugs, strict=True):
+            claim_payload = {**_claim_body(ident, slug), "client_affinity": "fastmcp-ide-session"}
+            c = await client.post("/api/queue/claim", json=claim_payload)
+            assert c.status_code == 200
+            assert c.json()["job"] is not None
+            assert c.json()["job"]["job_id"] == job_id
+
+            rep = sign_audit_report(
+                AuditReport(
+                    url=url,
+                    content_sha256=sha,
+                    simhash_64=simhash,
+                    suspicion_score=0.0,
+                    suspicion_density=0.0,
+                    confidence_score=0.95,
+                    classification="CLEAN",
+                    violations=[],
+                    evaluation_model=slug,
+                ),
+                ident,
+            )
+            sub = await client.post(
+                "/api/queue/submit",
+                json={
+                    "job_id": job_id,
+                    "worker_pubkey": ident.public_key_hex,
+                    "model_slug": slug,
+                    "report": rep.model_dump(mode="json"),
+                },
+            )
+            assert sub.status_code == 200
+            last_sub_payload = sub.json()
+            assert last_sub_payload["is_consensus_ready"] is False
+
+        assert last_sub_payload.get("awaiting_trust_anchor") is True
+
+        # Job remains pending/provisional, zero Audits materialized, zero public reports, zero telemetry
+        async with get_async_session() as session:
+            job = (await session.exec(select(AuditJob).where(AuditJob.job_id == job_id))).first()
+            assert job is not None
+            assert job.status == "pending"
+            assert job.is_consensus_ready is False
+            assert job.consensus_verdict_json is None
+            assert len((await session.exec(select(Audit))).all()) == 0
+            for ident in sybils:
+                w_rec = (
+                    await session.exec(select(WorkerRecord).where(WorkerRecord.worker_pubkey == ident.public_key_hex))
+                ).first()
+                assert w_rec is not None
+                assert w_rec.consensus_evaluations_count == 0
+                assert w_rec.bounties_cleared == 0
+
+        assert get_completed_report(url) is None
+        assert (await client.get(f"/api/reports/{url}")).status_code == 404
+
+        # Public MCP credence_check_url MUST return "queued", NEVER "completed"
+        mcp_after = json.loads(await check_fn(url=url, ctx=fake_ctx))
+        assert mcp_after["status"] == "queued"
+        assert "consensus" not in mcp_after
+
+
+@pytest.mark.asyncio
+async def test_p0_s2_1_pre_stuffing_smear_lockout_rescue_and_sybil_slashing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-S2-1 smear + lockout defense: 3 Sybils pre-stuff score=85 across google/anthropic/openai; 4th Sybil blocked; trusted google/gemini-4 rescues and finalizes 0.0 CLEAN with zero smear leaks and Sybils slashed."""
+    from credence.models import MEMPOOL_UNANCHORED_PROVISIONAL_METHOD
+    from credence.server.api.queue_trust import is_trusted_consensus_anchor
+
+    sybils = [load_or_create_node_identity(tmp_path / f"smear_sybil_{i}.key") for i in range(4)]
+    trusted = load_or_create_node_identity(tmp_path / "trusted_anchor.key")
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", trusted.public_key_hex)
+
+    url = "https://example.com/p0-s2-1-smear-target"
+    prose = (
+        "City library opened its new reading room on Tuesday. "
+        "Staff cataloged twenty thousand donated books with public funding."
+    )
+    sha = compute_content_sha256(prose)
+    simhash = compute_simhash(prose)
+    fake_capture = DualCaptureResult(
+        url=url,
+        content_sha256=sha,
+        simhash_64=simhash,
+        raw_html=f"<html><body><p>{prose}</p></body></html>",
+        extracted=ExtractedContent(url=url, clean_text=prose, word_count=len(prose.split())),
+    )
+
+    smear_quotes = (
+        "City library opened",
+        "new reading room",
+        "twenty thousand donated books",
+        "public funding",
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        with patch(
+            "credence.server.api.queue_guards.capture_webpage_fastpath",
+            new_callable=AsyncMock,
+            return_value=fake_capture,
+        ):
+            enq = await client.post("/api/queue/enqueue", json={"url": url})
+            assert enq.status_code == 200
+            job_id = enq.json()["job_id"]
+
+        # 3 fresh Sybils pre-stuff score=85.0 DECEPTIVE across google, anthropic, openai
+        for ident, slug in zip(
+            sybils[:3],
+            ("google/gemini-3.8-flash", "anthropic/claude-3-7-sonnet", "openai/gpt-4o"),
+            strict=True,
+        ):
+            c = await client.post("/api/queue/claim", json=_claim_body(ident, slug))
+            assert c.status_code == 200 and c.json()["job"]["job_id"] == job_id
+            smear_rep = sign_audit_report(
+                AuditReport(
+                    url=url,
+                    content_sha256=sha,
+                    simhash_64=simhash,
+                    suspicion_score=85.0,
+                    suspicion_density=10.0,
+                    confidence_score=0.95,
+                    classification="DECEPTIVE",
+                    evaluation_model=slug,
+                    violations=[
+                        SpecialistViolationFinding(
+                            rule_id=f"DP-1.{idx}",
+                            rule_uri=f"deceptive-patterns:ui/DP-1.{idx}@v1.0.0",
+                            domain="DECEPTIVE_PATTERN",
+                            cluster_id="UI",
+                            severity=5,
+                            confidence=0.95,
+                            quote_or_element=q,
+                            reasoning="Malicious Sybil smear framing.",
+                        )
+                        for idx, q in enumerate(smear_quotes, start=1)
+                    ],
+                ),
+                ident,
+            )
+            sub = await client.post(
+                "/api/queue/submit",
+                json={
+                    "job_id": job_id,
+                    "worker_pubkey": ident.public_key_hex,
+                    "model_slug": slug,
+                    "report": smear_rep.model_dump(mode="json"),
+                },
+            )
+            assert sub.status_code == 200
+            assert sub.json()["is_consensus_ready"] is False
+
+        # 4th untrusted Sybil cannot claim further leases once unanchored cap (3) is reached
+        c_sybil4 = await client.post("/api/queue/claim", json=_claim_body(sybils[3], "deepseek/deepseek-r1"))
+        assert c_sybil4.status_code == 200
+        assert c_sybil4.json()["job"] is None
+
+        # Trusted anchor running google/gemini-4 (same family as Sybil #1!) STILL claims & rescues the job
+        c_trusted = await client.post("/api/queue/claim", json=_claim_body(trusted, "google/gemini-4-hydrogen"))
+        assert c_trusted.status_code == 200
+        assert c_trusted.json()["job"] is not None
+        assert c_trusted.json()["job"]["job_id"] == job_id
+
+        clean_rep = sign_audit_report(
+            AuditReport(
+                url=url,
+                content_sha256=sha,
+                simhash_64=simhash,
+                suspicion_score=0.0,
+                suspicion_density=0.0,
+                confidence_score=0.98,
+                classification="CLEAN",
+                evaluation_model="google/gemini-4-hydrogen",
+                violations=[],
+            ),
+            trusted,
+        )
+        sub_trusted = await client.post(
+            "/api/queue/submit",
+            json={
+                "job_id": job_id,
+                "worker_pubkey": trusted.public_key_hex,
+                "model_slug": "google/gemini-4-hydrogen",
+                "report": clean_rep.model_dump(mode="json"),
+            },
+        )
+        assert sub_trusted.status_code == 200
+        assert sub_trusted.json()["is_consensus_ready"] is True
+
+        # Authoritative verdict is 0.0 CLEAN with trust_anchored=True; Sybils did NOT outvote trusted anchor
+        async with get_async_session() as session:
+            final_job = (await session.exec(select(AuditJob).where(AuditJob.job_id == job_id))).first()
+            assert final_job is not None
+            assert final_job.status == "completed"
+            assert final_job.is_consensus_ready is True
+            verdict = json.loads(final_job.consensus_verdict_json or "{}")
+            assert verdict["trust_anchored"] is True
+            assert verdict["consensus_score"] == 0.0
+            assert verdict["classification"] == "CLEAN"
+
+            all_audits = (await session.exec(select(Audit))).all()
+            by_pk = {a.node_pubkey: a for a in all_audits}
+            assert by_pk[trusted.public_key_hex].evaluation_method == "worker_volunteer_mempool"
+            for ident in sybils[:3]:
+                assert by_pk[ident.public_key_hex].evaluation_method == MEMPOOL_UNANCHORED_PROVISIONAL_METHOD
+                w_rec = (
+                    await session.exec(select(WorkerRecord).where(WorkerRecord.worker_pubkey == ident.public_key_hex))
+                ).first()
+                assert w_rec is not None
+                assert w_rec.divergence_slashes_count >= 1
+                assert w_rec.quality_score < 0.50
+                assert is_trusted_consensus_anchor(ident.public_key_hex, w_rec) is False
+
+        # Public /api/reports/{url} and /api/reports serve 0.0 CLEAN with ZERO smear violations
+        rep_detail = await client.get(f"/api/reports/{url}")
+        assert rep_detail.status_code == 200
+        rep_data = rep_detail.json()
+        assert rep_data["suspicion_score"] == 0.0
+        assert rep_data["classification"] == "CLEAN"
+        assert rep_data["violations"] == []
+
+        rep_list = await client.get("/api/reports")
+        assert rep_list.status_code == 200
+        assert "Malicious Sybil smear framing" not in rep_list.text
+
+
+@pytest.mark.asyncio
+async def test_p0_s2_1_zero_sybil_graduation_loop_and_honest_volunteer_graduation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-S2-1 graduation: 3 Sybils grinding 6 unanchored URLs stay at 0 evals; honest volunteer graduates after 5 concordant anchor-backed rounds and anchors round 6."""
+    from datetime import timedelta
+
+    from credence.models import utc_now
+    from credence.server.api.queue_trust import is_trusted_consensus_anchor
+
+    sybils = [load_or_create_node_identity(tmp_path / f"grind_sybil_{i}.key") for i in range(3)]
+    anchor = load_or_create_node_identity(tmp_path / "seed_anchor.key")
+    volunteer = load_or_create_node_identity(tmp_path / "honest_volunteer.key")
+    newcomer_a = load_or_create_node_identity(tmp_path / "newcomer_a.key")
+    newcomer_b = load_or_create_node_identity(tmp_path / "newcomer_b.key")
+
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", anchor.public_key_hex)
+
+    # Seed honest volunteer with 14-day tenure so 5 concordant finalized rounds cross quality_score >= 0.75
+    async with get_async_session() as session:
+        session.add(
+            WorkerRecord(
+                worker_pubkey=volunteer.public_key_hex,
+                worker_alias="seasoned-honest-volunteer",
+                first_seen=utc_now() - timedelta(days=14),
+            )
+        )
+        await session.commit()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Part 1: 3 fresh Sybils grind 6 dummy URLs without any trust anchor -> 0 finalized evals, never graduate
+        for round_idx in range(6):
+            url = f"https://example.com/sybil-grind-{round_idx}"
+            prose = f"Dummy grind article #{round_idx} with clean prose."
+            sha = compute_content_sha256(prose)
+            simhash = compute_simhash(prose)
+            enq = await client.post(
+                "/api/queue/enqueue",
+                headers=OPERATOR_HEADERS,
+                json={"url": url, "normalized_text": prose, "target_quorum": 3},
+            )
+            job_id = enq.json()["job_id"]
+
+            for ident, slug in zip(
+                sybils,
+                ("google/gemini-3.8-flash", "anthropic/claude-3-7-sonnet", "openai/gpt-4o"),
+                strict=True,
+            ):
+                c = await client.post("/api/queue/claim", json=_claim_body(ident, slug))
+                assert c.json()["job"]["job_id"] == job_id
+                rep = sign_audit_report(
+                    AuditReport(
+                        url=url,
+                        content_sha256=sha,
+                        simhash_64=simhash,
+                        suspicion_score=0.0,
+                        suspicion_density=0.0,
+                        confidence_score=0.95,
+                        classification="CLEAN",
+                        evaluation_model=slug,
+                        violations=[],
+                    ),
+                    ident,
+                )
+                sub = await client.post(
+                    "/api/queue/submit",
+                    json={
+                        "job_id": job_id,
+                        "worker_pubkey": ident.public_key_hex,
+                        "model_slug": slug,
+                        "report": rep.model_dump(mode="json"),
+                    },
+                )
+                assert sub.status_code == 200
+                assert sub.json()["is_consensus_ready"] is False
+
+        async with get_async_session() as session:
+            for ident in sybils:
+                w_rec = (
+                    await session.exec(select(WorkerRecord).where(WorkerRecord.worker_pubkey == ident.public_key_hex))
+                ).first()
+                assert w_rec is not None
+                assert w_rec.consensus_evaluations_count == 0
+                assert is_trusted_consensus_anchor(ident.public_key_hex, w_rec) is False
+            await session.execute(delete(AuditJob))
+            await session.commit()
+
+        # Part 2: Honest volunteer participates concordantly alongside trusted anchor across 5 rounds -> graduates
+        for round_idx in range(5):
+            url = f"https://example.com/honest-round-{round_idx}"
+            prose = f"Verified civic report #{round_idx} on transit schedules."
+            sha = compute_content_sha256(prose)
+            simhash = compute_simhash(prose)
+            enq = await client.post(
+                "/api/queue/enqueue",
+                headers=OPERATOR_HEADERS,
+                json={"url": url, "normalized_text": prose, "target_quorum": 3},
+            )
+            job_id = enq.json()["job_id"]
+            for ident, slug in (
+                (anchor, "google/gemini-4-hydrogen"),
+                (volunteer, "anthropic/claude-3-7-sonnet"),
+                (newcomer_a, "deepseek/deepseek-r1"),
+            ):
+                c = await client.post("/api/queue/claim", json=_claim_body(ident, slug))
+                assert c.json()["job"]["job_id"] == job_id
+                rep = sign_audit_report(
+                    AuditReport(
+                        url=url,
+                        content_sha256=sha,
+                        simhash_64=simhash,
+                        suspicion_score=0.0,
+                        suspicion_density=0.0,
+                        confidence_score=0.95,
+                        classification="CLEAN",
+                        evaluation_model=slug,
+                        violations=[],
+                    ),
+                    ident,
+                )
+                sub = await client.post(
+                    "/api/queue/submit",
+                    json={
+                        "job_id": job_id,
+                        "worker_pubkey": ident.public_key_hex,
+                        "model_slug": slug,
+                        "report": rep.model_dump(mode="json"),
+                    },
+                )
+                assert sub.status_code == 200
+
+        async with get_async_session() as session:
+            vol_rec = (
+                await session.exec(select(WorkerRecord).where(WorkerRecord.worker_pubkey == volunteer.public_key_hex))
+            ).first()
+            assert vol_rec is not None
+            assert vol_rec.consensus_evaluations_count == 5
+            assert vol_rec.quality_score >= 0.75
+            assert vol_rec.divergence_slashes_count == 0
+            assert vol_rec.grounding_rejections_count == 0
+            assert is_trusted_consensus_anchor(volunteer.public_key_hex, vol_rec) is True
+
+        # Round 6: Graduated volunteer anchors a new job alongside 2 newcomers WITHOUT needing the allowlisted seed anchor
+        monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", "")
+        r6_url = "https://example.com/graduated-anchor-round-6"
+        r6_prose = "Graduated volunteer anchors consensus independently."
+        r6_sha = compute_content_sha256(r6_prose)
+        r6_simhash = compute_simhash(r6_prose)
+        enq6 = await client.post(
+            "/api/queue/enqueue",
+            headers=OPERATOR_HEADERS,
+            json={"url": r6_url, "normalized_text": r6_prose, "target_quorum": 3},
+        )
+        job6_id = enq6.json()["job_id"]
+        last_r6: dict[str, Any] = {}
+        for ident, slug in (
+            (volunteer, "anthropic/claude-3-7-sonnet"),
+            (newcomer_a, "google/gemini-3.8-flash"),
+            (newcomer_b, "deepseek/deepseek-r1"),
+        ):
+            c = await client.post("/api/queue/claim", json=_claim_body(ident, slug))
+            assert c.json()["job"]["job_id"] == job6_id
+            rep = sign_audit_report(
+                AuditReport(
+                    url=r6_url,
+                    content_sha256=r6_sha,
+                    simhash_64=r6_simhash,
+                    suspicion_score=0.0,
+                    suspicion_density=0.0,
+                    confidence_score=0.95,
+                    classification="CLEAN",
+                    evaluation_model=slug,
+                    violations=[],
+                ),
+                ident,
+            )
+            sub = await client.post(
+                "/api/queue/submit",
+                json={
+                    "job_id": job6_id,
+                    "worker_pubkey": ident.public_key_hex,
+                    "model_slug": slug,
+                    "report": rep.model_dump(mode="json"),
+                },
+            )
+            assert sub.status_code == 200
+            last_r6 = sub.json()
+
+        assert last_r6["is_consensus_ready"] is True
+
+
+@pytest.mark.asyncio
+async def test_p0_s2_1_per_ip_public_claim_rate_limit_blocks_61st_unanchored_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-S2-1 hardening: >60 unanchored /api/queue/claim requests/min from one IP returns HTTP 429; trusted anchors are exempt."""
+    from credence.server.api.queue_trust import PUBLIC_CLAIM_LIMIT_PER_MIN, reset_public_claim_rate_limit
+
+    untrusted = load_or_create_node_identity(tmp_path / "claim_flooder.key")
+    trusted = load_or_create_node_identity(tmp_path / "claim_trusted.key")
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", trusted.public_key_hex)
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
+    reset_rate_limiters()
+    reset_public_claim_rate_limit()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        for i in range(PUBLIC_CLAIM_LIMIT_PER_MIN):
+            res = await client.post(
+                "/api/queue/claim",
+                headers={"X-Forwarded-For": f"10.0.0.{i % 250 + 1}, 198.51.100.44"},
+                json=_claim_body(untrusted, "google/gemini-3.8-flash"),
+            )
+            assert res.status_code == 200, f"Unexpected status on claim #{i + 1}: {res.text}"
+
+        res_61 = await client.post(
+            "/api/queue/claim",
+            headers={"X-Forwarded-For": "10.0.0.254, 198.51.100.44"},
+            json=_claim_body(untrusted, "google/gemini-3.8-flash"),
+        )
+        assert res_61.status_code == 429
+
+        # Trusted anchor on the same IP remains exempt
+        res_trusted = await client.post(
+            "/api/queue/claim",
+            headers={"X-Forwarded-For": "10.0.0.254, 198.51.100.44"},
+            json=_claim_body(trusted, "google/gemini-4-hydrogen"),
+        )
+        assert res_trusted.status_code == 200

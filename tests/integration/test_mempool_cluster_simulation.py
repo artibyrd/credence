@@ -244,8 +244,16 @@ async def test_scenario_04_soft_lease_reclamation(cluster_identities: dict[str, 
 
 
 @pytest.mark.asyncio
-async def test_scenario_05_fast_provisional_unblocking(cluster_identities: dict[str, NodeIdentity]):
+async def test_scenario_05_fast_provisional_unblocking(
+    cluster_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Scenario 5 (P1-3): Pre-quorum passes stay isolated; consensus finalization populates completion report."""
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        ",".join(cluster_identities[n].public_key_hex for n in ("alpha", "beta", "gamma")),
+    )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         prose = "Breaking story with target quote for scenario 5."
@@ -284,8 +292,16 @@ async def test_scenario_05_fast_provisional_unblocking(cluster_identities: dict[
 
 
 @pytest.mark.asyncio
-async def test_scenario_06_bayesian_consensus_convergence(cluster_identities: dict[str, NodeIdentity]):
+async def test_scenario_06_bayesian_consensus_convergence(
+    cluster_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Scenario 6: Three distinct model families submit passes and converge via BayesianConsensusAggregator."""
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        ",".join(cluster_identities[n].public_key_hex for n in ("alpha", "beta", "gamma")),
+    )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         prose = "Consensus story text with valid quote for scenario 6."
@@ -426,8 +442,16 @@ async def test_scenario_10_self_serve_affinity_routing(cluster_identities: dict[
 
 
 @pytest.mark.asyncio
-async def test_scenario_11_multi_model_audits_survive_init_db(cluster_identities: dict[str, NodeIdentity]):
+async def test_scenario_11_multi_model_audits_survive_init_db(
+    cluster_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Scenario 11: Multi-model quorum audits for the same URL survive repeated init_db() invocations."""
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        ",".join(cluster_identities[n].public_key_hex for n in ("alpha", "beta", "gamma")),
+    )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         prose = "Multi-model persistence regression test prose."
@@ -490,6 +514,11 @@ async def test_mempool_single_lineage_galileo_escalation(cluster_identities: dic
     from credence.config import settings
 
     monkeypatch.setattr(settings, "MEMPOOL_GALILEO_ESCALATION_ENABLED", True)
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        ",".join(cluster_identities[n].public_key_hex for n in ("alpha", "beta", "gamma", "delta")),
+    )
 
     prose = "Verified investigative prose containing Secret source claim inside article body."
     # Seed authoritative quality (Q_w = 0.85) for alpha so Galileo Rule legitimately activates
@@ -639,9 +668,16 @@ async def test_mempool_single_lineage_galileo_escalation(cluster_identities: dic
 @pytest.mark.asyncio
 async def test_mempool_worker_deviation_tracking_slashing_and_domain_wiring(
     cluster_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """Finalized jobs record worker deviations, slash sustained acceleration pivots, and update DomainMetric."""
     from credence.server.api.workers import compute_worker_quality_score
+
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        ",".join(cluster_identities[n].public_key_hex for n in ("alpha", "beta", "gamma")),
+    )
 
     # Verify divergence penalty math directly
     now = datetime.now(timezone.utc)
@@ -742,6 +778,11 @@ async def test_mempool_slow_drip_and_periodic_hijack_blocked_on_worker_record(
     """WorkerRecord baseline_deviation catches slow-drip (+0.5/eval) and 1-in-4 periodic hijacks in standard mempool."""
     # Disable single-lineage quorum expansion so 3-worker rounds finalize directly for deviation tracking
     monkeypatch.setattr(settings, "MEMPOOL_GALILEO_ESCALATION_ENABLED", False)
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        ",".join(cluster_identities[n].public_key_hex for n in ("beta", "gamma", "eps", "zeta")),
+    )
 
     # 1. Slow-drip (+0.5/eval) on WorkerRecord in standard mempool (subject_id=None) triggers slashing
     drip_worker = cluster_identities["alpha"]
