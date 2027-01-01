@@ -126,7 +126,9 @@ def parse_staged_by_pubkey(raw_json: Optional[str]) -> Dict[str, Dict[str, Any]]
         return {}
     if not isinstance(parsed, list):
         return {}
-    return {str(entry["worker_pubkey"]): entry for entry in parsed if isinstance(entry, dict) and entry.get("worker_pubkey")}
+    return {
+        str(entry["worker_pubkey"]): entry for entry in parsed if isinstance(entry, dict) and entry.get("worker_pubkey")
+    }
 
 
 def classify_trusted_participants(

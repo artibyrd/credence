@@ -72,11 +72,15 @@ def worker_identities(tmp_path: Path) -> dict[str, NodeIdentity]:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_enqueue_claim_and_submit_lifecycle(worker_identities: dict[str, NodeIdentity]):
+async def test_enqueue_claim_and_submit_lifecycle(
+    worker_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Verify complete end-to-end mempool lifecycle with signed claim proofs."""
     prose = "The article begins here. Secret sources said something outrageous. And here it concludes."
     sha = compute_content_sha256(prose)
     w1, w2, w3 = worker_identities["w1"], worker_identities["w2"], worker_identities["w3"]
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", f"{w1.public_key_hex},{w3.public_key_hex}")
 
     violation = SpecialistViolationFinding(
         rule_id="SPJ-1.1",
@@ -415,6 +419,7 @@ async def test_additive_db_migrations_add_mempool_and_domain_columns(tmp_path: P
 @pytest.mark.asyncio
 async def test_public_quorum_floor_and_pre_consensus_cache_isolation(
     worker_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """Public enqueues clamp quorum >= 3 across >= 2 families, never wedge legacy quorum-1 rows, and never leak pre-consensus Audit rows."""
     import json
@@ -422,6 +427,11 @@ async def test_public_quorum_floor_and_pre_consensus_cache_isolation(
     from sqlmodel import select
 
     w1, w2, w3 = worker_identities["w1"], worker_identities["w2"], worker_identities["w3"]
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        f"{w1.public_key_hex},{w2.public_key_hex},{w3.public_key_hex}",
+    )
     prose = "Verified municipal budget report with clean factual reporting throughout."
     sha = compute_content_sha256(prose)
     url = "https://example.com/public-quorum-floor"
@@ -540,11 +550,17 @@ async def test_public_quorum_floor_and_pre_consensus_cache_isolation(
 @pytest.mark.asyncio
 async def test_legacy_non_operator_quorum_1_row_never_wedges_and_requires_diversity(
     worker_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """A legacy non-operator job with target_quorum=1 remains claimable for 3 workers across >= 2 families."""
     from sqlmodel import select
 
     w1, w2, w3 = worker_identities["w1"], worker_identities["w2"], worker_identities["w3"]
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        f"{w1.public_key_hex},{w2.public_key_hex},{w3.public_key_hex}",
+    )
     prose = "Legacy mempool article prose for quorum floor verification."
     sha = compute_content_sha256(prose)
     url = "https://example.com/legacy-quorum-1"
@@ -871,8 +887,12 @@ def test_trust_anchor_resolution_graduation_and_rate_limit_primitives(
     # Per-IP claim (60/min) and anchor (20/min) sliding-window rate limits
     reset_public_claim_rate_limit()
     reset_public_anchor_rate_limit()
-    req_a = Request({"type": "http", "method": "POST", "path": "/api/queue/claim", "headers": [], "client": ("198.51.100.11", 1234)})
-    req_b = Request({"type": "http", "method": "POST", "path": "/api/queue/claim", "headers": [], "client": ("198.51.100.12", 1234)})
+    req_a = Request(
+        {"type": "http", "method": "POST", "path": "/api/queue/claim", "headers": [], "client": ("198.51.100.11", 1234)}
+    )
+    req_b = Request(
+        {"type": "http", "method": "POST", "path": "/api/queue/claim", "headers": [], "client": ("198.51.100.12", 1234)}
+    )
 
     for _ in range(PUBLIC_CLAIM_LIMIT_PER_MIN):
         assert check_public_claim_rate_limit(req_a) is True

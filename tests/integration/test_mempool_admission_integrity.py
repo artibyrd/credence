@@ -352,6 +352,7 @@ async def test_b1_pre_consensus_submission_does_not_leak_to_badge_history_or_pub
 ):
     """B1 regression: 1 anonymous key submitting grounded score 95 DECEPTIVE cannot poison badge SVG, history, reports, or Audit table before quorum 3."""
     w1, w2, w3 = admission_identities["w1"], admission_identities["w2"], admission_identities["w3"]
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", f"{w2.public_key_hex},{w3.public_key_hex}")
     url = "https://example.com/b1-pre-consensus-isolation"
     prose = (
         "City transit board approved the autumn bus timetable on Wednesday. "
@@ -713,9 +714,15 @@ async def test_vector_19_xff_spoofing_text_exemption_and_per_client_rate_limiter
 @pytest.mark.asyncio
 async def test_vector_17_and_18_mempool_expertise_telemetry_n4_n10_admission_gates(
     admission_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """Vectors 17 & 18 + N4 & N10: Quorum<3, text://, pre-consensus, and self-enqueued jobs block expertise/telemetry farming; anon enqueues ignore forged pubkeys; repeated FQDNs dedup."""
     w1, w2, w3 = admission_identities["w1"], admission_identities["w2"], admission_identities["w3"]
+    monkeypatch.setattr(
+        settings,
+        "CREDENCE_TRUSTED_WORKER_PUBKEYS",
+        f"{w1.public_key_hex},{w2.public_key_hex},{w3.public_key_hex}",
+    )
     subject = "apiculture.equipment"
 
     async def _submit_clean_pass(
