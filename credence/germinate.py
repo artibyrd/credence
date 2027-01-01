@@ -299,6 +299,9 @@ SYNTHETIC_FIXTURE_PATTERNS = (
 )
 
 
+DEFAULT_WEB_REPORT_DIR: Path = Path(__file__).resolve().parent.parent / "web" / "credence.report"
+
+
 async def export_catalog_to_disk(
     session: AsyncSession,
     output_dir: Optional[Path] = None,
@@ -306,7 +309,7 @@ async def export_catalog_to_disk(
 ) -> Path:
     """Export local database reports to static reports.json and genesis_attestations.json with reproducible signable_payloads."""
     if output_dir is None:
-        output_dir = Path(__file__).resolve().parent.parent / "web" / "credence.report"
+        output_dir = DEFAULT_WEB_REPORT_DIR
 
     output_dir.mkdir(parents=True, exist_ok=True)
     out_file = output_dir / "reports.json"
