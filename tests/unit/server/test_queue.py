@@ -793,3 +793,98 @@ def test_extract_client_ip_rightmost_hop_and_rate_limiter_bounds(monkeypatch: py
         ok, _ = limiter.check_and_record(client_id=f"198.51.100.{idx}")
         assert ok is True
     assert len(limiter._buckets) <= 4
+
+
+@pytest.mark.unit
+def test_trust_anchor_resolution_graduation_and_rate_limit_primitives(
+    worker_identities: dict[str, NodeIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Slice 1: Trust-anchor resolution, graduation gates, NON_AUTHORITATIVE_AUDIT_METHODS, and claim/anchor rate limits."""
+    from starlette.requests import Request
+
+    from credence.identity import GENESIS_NODE_PUBLIC_KEY_HEX
+    from credence.models import MEMPOOL_UNANCHORED_PROVISIONAL_METHOD, NON_AUTHORITATIVE_AUDIT_METHODS
+    from credence.server.api.queue_trust import (
+        PUBLIC_ANCHOR_LIMIT_PER_MIN,
+        PUBLIC_CLAIM_LIMIT_PER_MIN,
+        check_public_anchor_rate_limit,
+        check_public_claim_rate_limit,
+        is_trusted_consensus_anchor,
+        reset_public_anchor_rate_limit,
+        reset_public_claim_rate_limit,
+        resolve_trusted_worker_pubkeys,
+    )
+
+    assert MEMPOOL_UNANCHORED_PROVISIONAL_METHOD == "worker_unanchored_provisional"
+    assert MEMPOOL_UNANCHORED_PROVISIONAL_METHOD in NON_AUTHORITATIVE_AUDIT_METHODS
+    assert settings.CREDENCE_TRUSTED_WORKER_PUBKEYS == ""
+
+    w1, w2, w3 = worker_identities["w1"], worker_identities["w2"], worker_identities["w3"]
+    assert GENESIS_NODE_PUBLIC_KEY_HEX.lower() in resolve_trusted_worker_pubkeys()
+    assert load_or_create_node_identity().public_key_hex.lower() in resolve_trusted_worker_pubkeys()
+
+    # Fresh unknown worker is NOT trusted unless allowlisted or operator-submitted
+    assert is_trusted_consensus_anchor(w1.public_key_hex, None) is False
+    assert is_trusted_consensus_anchor(w1.public_key_hex, None, is_operator_submission=True) is True
+
+    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", f" {w1.public_key_hex.upper()} , invalid-key ")
+    assert w1.public_key_hex in resolve_trusted_worker_pubkeys()
+    assert is_trusted_consensus_anchor(w1.public_key_hex, None) is True
+    assert is_trusted_consensus_anchor(w2.public_key_hex, None) is False
+
+    # Graduation bar: >= 5 evals, quality >= 0.75, 0 slashes, 0 grounding rejections, concordant mean deviation
+    graduated = WorkerRecord(
+        worker_pubkey=w2.public_key_hex,
+        consensus_evaluations_count=5,
+        quality_score=0.75,
+        median_deviations_sum=10.0,
+        divergence_slashes_count=0,
+        grounding_rejections_count=0,
+    )
+    assert is_trusted_consensus_anchor(w2.public_key_hex, graduated) is True
+
+    for blocked_rec in (
+        WorkerRecord(worker_pubkey=w3.public_key_hex, consensus_evaluations_count=4, quality_score=0.90),
+        WorkerRecord(worker_pubkey=w3.public_key_hex, consensus_evaluations_count=5, quality_score=0.74),
+        WorkerRecord(
+            worker_pubkey=w3.public_key_hex,
+            consensus_evaluations_count=5,
+            quality_score=0.80,
+            divergence_slashes_count=1,
+        ),
+        WorkerRecord(
+            worker_pubkey=w3.public_key_hex,
+            consensus_evaluations_count=5,
+            quality_score=0.80,
+            grounding_rejections_count=1,
+        ),
+        WorkerRecord(
+            worker_pubkey=w3.public_key_hex,
+            consensus_evaluations_count=5,
+            quality_score=0.80,
+            median_deviations_sum=200.0,
+        ),
+    ):
+        assert is_trusted_consensus_anchor(w3.public_key_hex, blocked_rec) is False
+
+    # Per-IP claim (60/min) and anchor (20/min) sliding-window rate limits
+    reset_public_claim_rate_limit()
+    reset_public_anchor_rate_limit()
+    req_a = Request({"type": "http", "method": "POST", "path": "/api/queue/claim", "headers": [], "client": ("198.51.100.11", 1234)})
+    req_b = Request({"type": "http", "method": "POST", "path": "/api/queue/claim", "headers": [], "client": ("198.51.100.12", 1234)})
+
+    for _ in range(PUBLIC_CLAIM_LIMIT_PER_MIN):
+        assert check_public_claim_rate_limit(req_a) is True
+    assert check_public_claim_rate_limit(req_a) is False
+    assert check_public_claim_rate_limit(req_b) is True
+
+    for _ in range(PUBLIC_ANCHOR_LIMIT_PER_MIN):
+        assert check_public_anchor_rate_limit(req_a) is True
+    assert check_public_anchor_rate_limit(req_a) is False
+    assert check_public_anchor_rate_limit(req_b) is True
+
+    reset_public_claim_rate_limit()
+    reset_public_anchor_rate_limit()
+    assert check_public_claim_rate_limit(req_a) is True
+    assert check_public_anchor_rate_limit(req_a) is True

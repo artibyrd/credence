@@ -32,6 +32,17 @@ from credence.mesh.consensus import BayesianConsensusAggregator
 from credence.models import AuditJob, Snapshot, utc_now
 from credence.pipeline.schemas import AuditReport, SpecialistViolationFinding
 from credence.pipeline.scoring import classify_verdict
+from credence.server.api.queue_trust import (  # noqa: F401
+    PUBLIC_ANCHOR_LIMIT_PER_MIN,
+    PUBLIC_CLAIM_LIMIT_PER_MIN,
+    check_public_anchor_rate_limit,
+    check_public_claim_rate_limit,
+    is_graduated_volunteer_anchor,
+    is_trusted_consensus_anchor,
+    reset_public_anchor_rate_limit,
+    reset_public_claim_rate_limit,
+    resolve_trusted_worker_pubkeys,
+)
 from credence.server.middleware.rate_limit import compute_rate_limit_key, extract_client_ip
 from credence.server.middleware.security import get_auth_identity
 from credence.storage.base import get_blob_storage

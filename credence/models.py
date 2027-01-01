@@ -16,8 +16,13 @@ from sqlmodel import Field, Relationship, SQLModel, col
 
 REMOTE_WORKER_ANCHOR_METHOD = "fastmcp_remote_worker_anchor"
 MESH_UNVERIFIED_CONTRIBUTOR_METHOD = "mesh_unverified_contributor"
+MEMPOOL_UNANCHORED_PROVISIONAL_METHOD = "worker_unanchored_provisional"
 NON_AUTHORITATIVE_AUDIT_METHODS: frozenset[str] = frozenset(
-    {REMOTE_WORKER_ANCHOR_METHOD, MESH_UNVERIFIED_CONTRIBUTOR_METHOD}
+    {
+        REMOTE_WORKER_ANCHOR_METHOD,
+        MESH_UNVERIFIED_CONTRIBUTOR_METHOD,
+        MEMPOOL_UNANCHORED_PROVISIONAL_METHOD,
+    }
 )
 
 
