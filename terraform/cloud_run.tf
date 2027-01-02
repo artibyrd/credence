@@ -130,6 +130,13 @@ resource "google_cloud_run_v2_service" "credence" {
         name  = "STORAGE_BACKEND"
         value = "gcs"
       }
+      dynamic "env" {
+        for_each = trimspace(var.trusted_worker_pubkeys) != "" ? [1] : []
+        content {
+          name  = "CREDENCE_TRUSTED_WORKER_PUBKEYS"
+          value = var.trusted_worker_pubkeys
+        }
+      }
 
       startup_probe {
         initial_delay_seconds = 0

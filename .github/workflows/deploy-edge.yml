@@ -62,12 +62,17 @@ jobs:
           ZONE_ID=$(echo "${ZONES_RESP}" | jq -r '.result[0].id // empty')
           if [ -n "${ZONE_ID}" ]; then
             echo "Purging Cloudflare edge cache for zone credence.run (${ZONE_ID})..."
-            PURGE_RESP=$(curl -s -X POST "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/purge_cache" \
+            PURGE_RESP=$(curl -s --retry 3 --retry-delay 2 -X POST "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/purge_cache" \
               -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
               -H "Content-Type: application/json" \
-              --data '{"purge_everything":true}')
+              --data '{"purge_everything":true}' || echo "{}")
             echo "Purge response: ${PURGE_RESP}"
-            echo "✅ Cloudflare edge cache purged successfully."
+            PURGE_OK=$(echo "${PURGE_RESP}" | jq -r '.success // false' 2>/dev/null || echo "false")
+            if [ "${PURGE_OK}" = "true" ]; then
+              echo "✅ Cloudflare edge cache purged successfully."
+            else
+              echo "::warning::Cloudflare edge cache purge returned success=false; verify Zone:Cache Purge:Purge permission on CLOUDFLARE_API_TOKEN."
+            fi
           else
             echo "⚠️ Could not retrieve Zone ID for credence.run; skipping cache purge."
           fi

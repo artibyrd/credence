@@ -103,12 +103,9 @@ jobs:
           REGION: ${{ inputs.region || 'us-central1' }}
           SERVICE: ${{ inputs.service_name || 'credence-dev' }}
           PROFILE: ${{ inputs.profile || 'economy' }}
+          TRUSTED_WORKER_PUBKEYS: ${{ vars.CREDENCE_DEV_TRUSTED_WORKER_PUBKEYS || vars.CREDENCE_TRUSTED_WORKER_PUBKEYS }}
         run: |
-          SECRETS="GEMINI_API_KEY=credence-gemini-api-key:latest,CREDENCE_ADMIN_API_KEY=credence-admin-api-key:latest"
-          if gcloud secrets describe credence-edge-origin-secret --project="${PROJECT_ID}" >/dev/null 2>&1 && \
-             gcloud secrets versions describe latest --secret="credence-edge-origin-secret" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-            SECRETS="${SECRETS},CREDENCE_EDGE_ORIGIN_SECRET=credence-edge-origin-secret:latest"
-          fi
+          SECRETS="GEMINI_API_KEY=credence-gemini-api-key:latest,CREDENCE_ADMIN_API_KEY=credence-admin-api-key:latest,CREDENCE_EDGE_ORIGIN_SECRET=credence-edge-origin-secret:latest"
           CRON_SA_EMAIL="credence-boredom-cron-sa@${PROJECT_ID}.iam.gserviceaccount.com"
           EXISTING_URL=$(gcloud run services describe "${SERVICE}" --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.url)" 2>/dev/null || true)
           SCHEDULER_URI=$(gcloud scheduler jobs describe credence-boredom-tick-cron --location="${REGION}" --project="${PROJECT_ID}" --format="value(httpTarget.uri)" 2>/dev/null || true)
@@ -119,6 +116,10 @@ jobs:
           if [ -n "${SCHEDULER_URI}" ] && [ "${SCHEDULER_URI}" != "${EXISTING_URL}/cron/boredom" ] && [ "${SCHEDULER_URI}" != "https://dev.credence.run/cron/boredom" ]; then
             CRON_AUDIENCE="${SCHEDULER_URI}|${CRON_AUDIENCE}"
           fi
+          ENV_VARS="ENV=development;CREDENCE_PROFILE=${PROFILE};CREDENCE_BACKUP_BUCKET=${PROJECT_ID}-seeds-nexus;STORAGE_BACKEND=gcs;TRUSTED_PROXY_HOPS=1;CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL=${CRON_SA_EMAIL};CREDENCE_CRON_AUDIENCE=${CRON_AUDIENCE};CREDENCE_SENTINEL_FEEDS=https://inmaricopa.com/feed/"
+          if [ -n "${TRUSTED_WORKER_PUBKEYS}" ]; then
+            ENV_VARS="${ENV_VARS};CREDENCE_TRUSTED_WORKER_PUBKEYS=${TRUSTED_WORKER_PUBKEYS}"
+          fi
           gcloud run deploy "${SERVICE}" \
             --image="gcr.io/${PROJECT_ID}/${SERVICE}:latest" \
             --region="${REGION}" \
@@ -128,7 +129,7 @@ jobs:
             --execution-environment="gen2" \
             --cpu-boost \
             --set-secrets="${SECRETS}" \
-            --set-env-vars="ENV=development,CREDENCE_PROFILE=${PROFILE},CREDENCE_BACKUP_BUCKET=${PROJECT_ID}-seeds-nexus,STORAGE_BACKEND=gcs,TRUSTED_PROXY_HOPS=1,CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL=${CRON_SA_EMAIL},CREDENCE_CRON_AUDIENCE=${CRON_AUDIENCE},CREDENCE_SENTINEL_FEEDS=https://inmaricopa.com/feed/" \
+            --set-env-vars="^;^${ENV_VARS}" \
             --allow-unauthenticated
 
       - name: Verify Live Dev Service Health

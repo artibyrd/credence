@@ -194,4 +194,10 @@ variable "oauth_google_client_id" {
   default     = ""
 }
 
+variable "trusted_worker_pubkeys" {
+  type        = string
+  description = "Optional comma-separated 64-hex Ed25519 worker public keys trusted as mempool consensus anchors."
+  default     = ""
+}
+
 
