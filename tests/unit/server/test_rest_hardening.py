@@ -448,7 +448,7 @@ async def test_domain_reputation_read_only_and_appeal_auth_and_real_enqueue(
 
 @pytest.mark.unit
 def test_deploy_workflows_and_terraform_n3_and_cron_oidc_wiring() -> None:
-    """P1-5: Deploy workflows are valid YAML with conditional N3 secret mount & OIDC cron env vars."""
+    """P1-5 + v2.35.4: Deploy workflows unconditionally mount N3 secret, wire OIDC cron + trusted workers, and check purge."""
     import yaml
 
     repo_root = Path(__file__).resolve().parents[3]
@@ -457,11 +457,20 @@ def test_deploy_workflows_and_terraform_n3_and_cron_oidc_wiring() -> None:
         raw = wf_path.read_text(encoding="utf-8")
         parsed = yaml.safe_load(raw)
         assert isinstance(parsed, dict) and "jobs" in parsed
-        assert 'gcloud secrets describe credence-edge-origin-secret --project="${PROJECT_ID}"' in raw
+        # Least-privilege secretAccessor SAs lack secretmanager.secrets.get; never hide N3 mount behind describe
+        assert "gcloud secrets describe credence-edge-origin-secret" not in raw
         assert "CREDENCE_EDGE_ORIGIN_SECRET=credence-edge-origin-secret:latest" in raw
         assert "CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL=" in raw
         assert "CREDENCE_CRON_AUDIENCE=" in raw
         assert "gcloud scheduler jobs describe credence-boredom-tick-cron" in raw
+        assert "CREDENCE_TRUSTED_WORKER_PUBKEYS" in raw
+        assert '--set-env-vars="^;^${ENV_VARS}"' in raw
+
+    edge_wf_raw = (repo_root / ".github" / "workflows" / "deploy-edge.yml").read_text(encoding="utf-8")
+    edge_parsed = yaml.safe_load(edge_wf_raw)
+    assert isinstance(edge_parsed, dict) and "jobs" in edge_parsed
+    assert ".success // false" in edge_wf_raw
+    assert "::warning::" in edge_wf_raw
 
     secret_tf = (repo_root / "terraform" / "secret_manager.tf").read_text(encoding="utf-8")
     assert 'resource "google_secret_manager_secret" "edge_origin_secret"' in secret_tf
@@ -473,3 +482,7 @@ def test_deploy_workflows_and_terraform_n3_and_cron_oidc_wiring() -> None:
     assert "google_secret_manager_secret.edge_origin_secret.secret_id" in cloud_run_tf
     assert 'name  = "CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL"' in cloud_run_tf
     assert 'name  = "CREDENCE_CRON_AUDIENCE"' in cloud_run_tf
+    assert 'name  = "CREDENCE_TRUSTED_WORKER_PUBKEYS"' in cloud_run_tf
+
+    vars_tf = (repo_root / "terraform" / "variables.tf").read_text(encoding="utf-8")
+    assert 'variable "trusted_worker_pubkeys"' in vars_tf
