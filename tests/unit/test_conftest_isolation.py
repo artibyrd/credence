@@ -32,7 +32,7 @@ async def test_default_catalog_export_isolated_from_tracked_web_files(db_session
 
 
 def test_cron_and_edge_security_vars_scrubbed_in_unit_tests() -> None:
-    """Cron OIDC and edge-origin secret settings must start scrubbed in hermetic unit runs."""
+    """Cron OIDC, edge-origin secret, and trust-anchor settings must start scrubbed in offline tests."""
     for var_name in (
         "CREDENCE_CRON_AUDIENCE",
         "CREDENCE_CRON_SERVICE_ACCOUNT_EMAIL",
@@ -40,3 +40,11 @@ def test_cron_and_edge_security_vars_scrubbed_in_unit_tests() -> None:
     ):
         assert var_name not in os.environ
         assert getattr(settings, var_name) is None
+    assert "CREDENCE_TRUSTED_WORKER_PUBKEYS" not in os.environ
+    assert settings.CREDENCE_TRUSTED_WORKER_PUBKEYS == ""
+
+
+def test_conftest_scrubs_security_vars_across_non_e2e_tiers() -> None:
+    """P3: conftest.py scrubs _AMBIENT_SECURITY_VARS for all offline tiers (not gated behind 'unit' only)."""
+    conftest_src = (_REPO_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
+    assert 'get_closest_marker("e2e")' in conftest_src

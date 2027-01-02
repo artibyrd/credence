@@ -248,3 +248,78 @@ def test_manage_pr_merge_all_or_nothing_blocks_before_merging_any_repo(monkeypat
         mod.merge_pr("", force=False)
     assert exc.value.code == 1
     assert merge_calls == [], "All-or-nothing preflight must block before merging credence-docs!"
+
+
+def test_release_and_vcs_recipes_normalize_optional_v_prefix_and_expose_tag_push() -> None:
+    """P1 & P4: sync-version, git-tag, tag-push, and release strip optional leading 'v' and validate X.Y.Z."""
+    release_just = (REPO_ROOT / "just" / "release.just").read_text(encoding="utf-8")
+    vcs_just = (REPO_ROOT / "just" / "vcs.just").read_text(encoding="utf-8")
+    quality_just = (REPO_ROOT / "just" / "quality.just").read_text(encoding="utf-8")
+
+    # Leading-v normalization present in sync-version, tag-push, release, and git-tag
+    assert release_just.count("#v}") >= 3, "sync-version, tag-push, and release must strip optional leading 'v'"
+    assert "#v}" in vcs_just, "git-tag in just/vcs.just must strip optional leading 'v'"
+    assert "tag-push version:" in release_just, "just/release.just must expose sandbox-clean 'tag-push' recipe"
+    assert "just tag-push" in release_just, "release recipe must delegate topological tag push to 'just tag-push'"
+    assert "just sync-version <vX.Y.Z>" not in quality_just, "quality.just hint must not suggest '<vX.Y.Z>'"
+
+    # P1 Demotion Highway check: manual Bare Semver Argument Format warning pruned from overlay
+    overlay_path = REPO_ROOT / ".agents" / "overrides" / "release-lifecycle.md"
+    assert "Bare Semver Argument Format" not in overlay_path.read_text(encoding="utf-8")
+
+
+def test_manage_pr_body_file_passthrough_and_zero_repo_tempfiles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2: manage_pr supports --body-file, uses tempfile outside tracked repos, and replaces stale FastAPI label."""
+    if not MANAGE_PR_PATH.exists():
+        pytest.skip("credence-agent not present in standalone repository CI runner")
+
+    mod = _load_module("manage_pr", MANAGE_PR_PATH)
+    assert "FastAPI" not in mod.REPO_DESCRIPTIONS["credence"]
+    assert "Starlette" in mod.REPO_DESCRIPTIONS["credence"]
+
+    fake_repos = {name: tmp_path / name for name in mod.MERGE_ORDER}
+    for path in fake_repos.values():
+        path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(mod, "REPOS", fake_repos)
+    monkeypatch.setattr(mod, "validate_triad_version_parity", lambda _title: [])
+    monkeypatch.setattr(mod, "get_branch_name", lambda _p: "fix/v2-35-3-test")
+    monkeypatch.setattr(mod, "get_commits_for_branch", lambda _p, _b: [("abc1234", "fix(ops): sample")])
+    monkeypatch.setattr(mod, "get_authorized_codeowners", lambda _p: {"artibyrd"})
+
+    observed_bodies: list[str] = []
+    observed_body_paths: list[Path] = []
+
+    def fake_run_cmd(args: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        if args[:3] == ["gh", "pr", "view"]:
+            return (1, "", "no pr")
+        if args[:3] == ["gh", "pr", "create"]:
+            bf_idx = args.index("--body-file") + 1
+            bf_path = Path(args[bf_idx])
+            observed_body_paths.append(bf_path)
+            observed_bodies.append(bf_path.read_text(encoding="utf-8"))
+            return (0, "https://example.com/pr/1", "")
+        return (0, "", "")
+
+    monkeypatch.setattr(mod, "run_cmd", fake_run_cmd)
+
+    # 1. Explicit --body-file passthrough
+    custom_body = tmp_path / "custom_pr_brief.md"
+    custom_body.write_text("## Summary\nCustom PR Brief Body\n", encoding="utf-8")
+    mod.create_or_update_prs("[v2.35.3] fix(ops): test body file", body_file=str(custom_body))
+    assert len(observed_bodies) == 3
+    assert all("Custom PR Brief Body" in body for body in observed_bodies)
+
+    # 2. Fallback generated body MUST NOT create .pr_body_tmp.md inside any tracked repo directory
+    observed_bodies.clear()
+    observed_body_paths.clear()
+    mod.create_or_update_prs("[v2.35.3] fix(ops): test fallback tempfile")
+    assert len(observed_body_paths) == 3
+    for bf_path in observed_body_paths:
+        for repo_dir in fake_repos.values():
+            assert not bf_path.resolve().is_relative_to(repo_dir.resolve()), (
+                f"Temporary PR body must live outside tracked repo, got {bf_path}"
+            )
+            assert not (repo_dir / ".pr_body_tmp.md").exists()

@@ -61,17 +61,21 @@ def isolate_static_web_catalog_exports(
 
 @pytest.fixture(autouse=True)
 def auto_hermetic_unit_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Scrub ambient LLM env vars and pre-loaded settings singleton fields during unit tests ($0.00, offline)."""
+    """Scrub ambient security/allowlist vars across all offline tiers and LLM env vars during unit tests."""
     from credence.config import settings
 
-    # Scrub trust-anchor allowlist across all test tiers so local .env never leaks into mempool tests
-    monkeypatch.delenv("CREDENCE_TRUSTED_WORKER_PUBKEYS", raising=False)
-    monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", "")
+    # Scrub ambient security & trust-anchor vars across every non-e2e test tier (unit + offline integration)
+    if request.node.get_closest_marker("e2e") is None:
+        monkeypatch.delenv("CREDENCE_TRUSTED_WORKER_PUBKEYS", raising=False)
+        monkeypatch.setattr(settings, "CREDENCE_TRUSTED_WORKER_PUBKEYS", "")
+        for var in _AMBIENT_SECURITY_VARS:
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.setattr(settings, var, None)
 
     if request.node.get_closest_marker("unit") is not None:
-        for var in (*_AMBIENT_LLM_KEY_VARS, *_AMBIENT_SECURITY_VARS):
+        for var in _AMBIENT_LLM_KEY_VARS:
             monkeypatch.delenv(var, raising=False)
-        for attr in (*_AMBIENT_LLM_SETTINGS_ATTRS, *_AMBIENT_SECURITY_VARS):
+        for attr in _AMBIENT_LLM_SETTINGS_ATTRS:
             monkeypatch.setattr(settings, attr, None)
 
 
